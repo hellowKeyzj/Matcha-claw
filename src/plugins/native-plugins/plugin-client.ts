@@ -1,12 +1,23 @@
-import { hostApiFetch } from '@/lib/host-api';
+import { hostApiFetchDecoded } from '@/lib/host-api';
 import { waitForCall } from '@/lib/call-log-await';
-import type { CallReceipt } from '@/types/call-log';
-import type { PluginCallOutcome } from '@/types/call-log/plugins';
-import { isCallId } from '@/types/call-log/decode';
-import { pluginRuntime, type PluginScope } from '@/types/plugins';
+import type { CallStatus } from '@/types/call-log';
+import { decodeCallReceipt } from '@/types/call-log/receipt';
+import type { PluginCallOutcome, PluginConfigurationOutcome } from '@/types/call-log/plugins';
+import { pluginRuntime, type PluginConfigurationInput, type PluginOperationInput, type PluginScope } from '@/types/plugins';
 
-export async function configurePlugin(pluginId: string, enabled: boolean, scope?: PluginScope): Promise<PluginCallOutcome> {
-  return mutate('/api/plugins/configuration', { runtime: pluginRuntime(scope), ...(scope === undefined ? {} : { scope }), pluginId, enabled }, 'configuration');
+export async function configurePlugin(pluginId: string, enabled: boolean, scope?: PluginScope): Promise<PluginConfigurationOutcome> {
+  const input = { runtime: pluginRuntime(scope), ...(scope === undefined ? {} : { scope }), pluginId, enabled };
+  const { command, status, detail } = await mutate('/api/plugins/configuration', input);
+  const requiresPluginId = input.runtime === 'openclaw' && (status === 'succeeded' || status === 'failed');
+  if (command !== 'plugins.setEnabled' || detail.kind !== 'configuration' || detail.enabled !== enabled
+    || ((requiresPluginId || detail.pluginId !== null) && detail.pluginId !== pluginId)) {
+    throw new Error('Invalid plugin configuration identity');
+  }
+  if (detail.outcome === 'defaultsUnconfirmed') {
+    if (status !== 'failed' || input.runtime !== 'openclaw') throw new Error('Invalid plugin terminal outcome');
+    return detail.outcome;
+  }
+  return terminalOutcome(status, detail.outcome);
 }
 
 export async function operatePlugin(
@@ -14,35 +25,22 @@ export async function operatePlugin(
   operation: 'install' | 'update' | 'uninstall',
   scope?: PluginScope,
 ): Promise<PluginCallOutcome> {
-  return mutate('/api/plugins/operation', { runtime: pluginRuntime(scope), ...(scope === undefined ? {} : { scope }), pluginId, operation }, 'operation');
+  const input = { runtime: pluginRuntime(scope), ...(scope === undefined ? {} : { scope }), pluginId, operation };
+  const { status, detail } = await mutate('/api/plugins/operation', input);
+  if (detail.kind !== 'operation' || (detail.pluginId !== null && detail.pluginId !== pluginId) || detail.operation !== operation) {
+    throw new Error('Invalid plugin operation identity');
+  }
+  return terminalOutcome(status, detail.outcome);
 }
 
-async function mutate(
-  path: string,
-  input: Record<string, unknown>,
-  kind: 'configuration' | 'operation',
-): Promise<PluginCallOutcome> {
-  const response = await hostApiFetch<unknown>(path, { method: 'POST', body: JSON.stringify(input) });
-  if (typeof response !== 'object' || response === null || Array.isArray(response)
-    || Object.keys(response).length !== 2 || !Object.hasOwn(response, 'callId')
-    || !Object.hasOwn(response, 'accepted')) throw new Error('Invalid plugin admission');
-  const receipt = response as Record<string, unknown>;
-  if (!isCallId(receipt.callId) || receipt.accepted !== true) throw new Error('Invalid plugin admission');
-  const record = await waitForCall({ callId: receipt.callId, accepted: true } satisfies CallReceipt, 'plugins');
-  const detail = record.detail;
-  if (detail.kind !== kind || (detail.kind !== 'configuration' && detail.kind !== 'operation')) {
-    throw new Error('Invalid plugin call detail');
-  }
-  if ((detail.pluginId !== null && detail.pluginId !== input.pluginId)
-    || (detail.kind === 'configuration' && detail.enabled !== input.enabled)
-    || (detail.kind === 'operation' && detail.operation !== input.operation)) {
-    throw new Error('Invalid plugin call identity');
-  }
-  if (record.status === 'unknown') return 'unknown';
-  if (detail.outcome === null) throw new Error('Plugin terminal outcome is unavailable');
-  if ((record.status === 'succeeded' && detail.outcome !== 'configured')
-    || (record.status === 'rejected' && detail.outcome !== 'rejected')) {
-    throw new Error('Invalid plugin terminal outcome');
-  }
-  return detail.outcome;
+async function mutate(path: string, input: PluginConfigurationInput | PluginOperationInput) {
+  const receipt = await hostApiFetchDecoded(path, decodeCallReceipt, { method: 'POST', body: JSON.stringify(input) });
+  return waitForCall(receipt, 'plugins');
+}
+
+function terminalOutcome(status: CallStatus, outcome: PluginCallOutcome | null): PluginCallOutcome {
+  if (status === 'unknown') return 'unknown';
+  if (status === 'succeeded' && outcome === 'configured') return outcome;
+  if (status === 'rejected' && outcome === 'rejected') return outcome;
+  throw new Error('Invalid plugin terminal outcome');
 }

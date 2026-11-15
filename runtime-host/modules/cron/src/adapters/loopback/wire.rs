@@ -131,6 +131,8 @@ struct CreateInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct UpdateInput {
     job_id: String,
+    #[serde(default, deserialize_with = "deserialize_non_null_string")]
+    expected_config_revision: Option<String>,
     name: Option<String>,
     agent_id: Option<String>,
     message: Option<String>,
@@ -139,6 +141,13 @@ struct UpdateInput {
     schedule: Option<ScheduleInput>,
     delivery: Option<DeliveryInput>,
     enabled: Option<bool>,
+}
+
+fn deserialize_non_null_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
 }
 
 fn deserialize_model_patch<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
@@ -537,6 +546,7 @@ fn decode_update(value: Value) -> Result<CronRequest, DecodeError> {
     }
     CronUpdateCommand::try_new(
         request.input.job_id,
+        request.input.expected_config_revision,
         request.input.name,
         request.input.agent_id,
         request.input.message,
@@ -599,6 +609,7 @@ fn decode_toggle(value: Value) -> Result<CronRequest, DecodeError> {
         None,
         None,
         None,
+        None,
         Some(request.input.enabled),
     )
     .map(CronRequest::Update)
@@ -636,7 +647,8 @@ pub fn list_body(outcome: CronListOutcome) -> (u16, Value) {
             let jobs = jobs
                 .jobs
                 .into_iter()
-                .filter_map(project_legacy_renderer_job)
+                .filter(|job| !job.system_managed || job.enabled)
+                .filter_map(|job| JobResponse::try_from(job).ok().map(project_job_response))
                 .collect::<Vec<_>>();
             (
                 200,
@@ -712,10 +724,6 @@ pub fn trigger_body(
     }
 }
 
-fn project_legacy_renderer_job(job: crate::model::CronJobView) -> Option<Value> {
-    JobResponse::try_from(job).ok().map(project_job_response)
-}
-
 fn unavailable() -> (u16, Value) {
     fixed(503, "Cron service is unavailable")
 }
@@ -742,6 +750,10 @@ mod tests {
             id: "job-1".into(),
             name: "Morning reminder".into(),
             agent_id: Some("main".into()),
+            effective_agent_id: None,
+            config_revision: None,
+            session_bound: false,
+            form_read_only: false,
             message: Some("Review the dashboard.".into()),
             model: Some("model-primary".into()),
             schedule: crate::model::CronScheduleView::Cron {
@@ -749,9 +761,9 @@ mod tests {
                 tz: Some("UTC".into()),
             },
             delivery: crate::model::CronDeliveryView::Announce {
-                channel: "telegram".into(),
-                to: "recipient".into(),
-                account_id: "account".into(),
+                channel: Some("telegram".into()),
+                to: Some("recipient".into()),
+                account_id: Some("account".into()),
             },
             enabled: true,
             system_managed: false,
@@ -772,10 +784,13 @@ mod tests {
         let mut ui_no_delivery_job = job();
         ui_no_delivery_job.id = "job-no-delivery".into();
         ui_no_delivery_job.delivery = crate::model::CronDeliveryView::None;
+        ui_no_delivery_job.enabled = false;
         let mut native_system_job = job();
         native_system_job.id = "job-system".into();
         native_system_job.agent_id = None;
         native_system_job.message = None;
+        native_system_job.system_managed = true;
+        native_system_job.enabled = false;
 
         crate::model::CronListView {
             jobs: vec![job(), ui_no_delivery_job, native_system_job],
@@ -985,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn list_projection_returns_the_legacy_snapshot_and_skips_non_ui_jobs() {
+    fn list_projection_returns_the_legacy_snapshot_and_hides_disabled_system_jobs() {
         let (status, snapshot) = list_body(CronListOutcome::Listed(jobs()));
 
         assert_eq!(status, 200);
@@ -1039,13 +1054,15 @@ mod tests {
             jobs: vec![native_without_agent],
         }));
         assert_eq!(status, 200);
-        assert!(snapshot["jobs"].as_array().unwrap().is_empty());
+        assert_eq!(snapshot["jobs"][0]["id"], "job-native-command");
+        assert!(snapshot["jobs"][0].get("agentId").is_none());
+        assert!(snapshot["jobs"][0].get("message").is_none());
     }
 
     #[test]
     fn applied_mutation_with_an_unprojectable_job_is_outcome_unknown() {
         let mut invalid = job();
-        invalid.message = None;
+        invalid.created_at_ms = u64::MAX;
 
         assert_eq!(
             result_body(ResultRead::Completed(MutationResult::job(

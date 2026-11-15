@@ -2,7 +2,7 @@ import { useCallback, useEffectEvent, useLayoutEffect, useMemo, useRef, useState
 import type { WorkspaceLayout, WorkspacePanelProps, WorkspacePaneStyle } from '@/plugins/workspace/extensions';
 import { cn } from '@/lib/utils';
 import { CHAT_LAYOUT_TOKENS } from '@/plugins/chat/chat-layout-tokens';
-import { CHAT_WORKSPACE_LAYOUT } from '@/app/layout/workspace';
+import { CHAT_WORKSPACE_LAYOUT, clampChatSidePanelWidth } from '@/app/layout/workspace';
 import type { ChatSidePanelMode, ChatWindowDockPhase } from '@/app/layout/workspace';
 
 const CHAT_THREAD_BOTTOM_GAP_PX = 12;
@@ -73,11 +73,23 @@ export function ChatShell({
   const panelLayoutActive = sidePanelMode === 'docked'
     && sidePanelPhase !== 'closed';
   const panelOnly = panelLayoutActive && (panelLayout.fullscreen || panelLayout.position === 'full');
-  const panelComposerDocked = panelOnly && panelLayout.composer === 'dock';
   const composerCentered = isEmptyState && !panelOnly;
   const panelTop = panelLayoutActive && !panelOnly && panelLayout.position === 'top';
   const panelBeforeChat = panelLayoutActive && !panelOnly && panelLayout.position === 'left';
-  const stageHidden = panelOnly ? !panelComposerDocked : mainPageActive;
+  const stageHidden = panelOnly || mainPageActive;
+  const resolvedSidePanelVisible = sidePanelVisible ?? sidePanelPhase === 'open';
+  const dockedSidePanelMounted = sidePanelMode === 'docked'
+    && (sidePanelPhase === 'opening' || sidePanelPhase === 'open' || sidePanelPhase === 'closing');
+  const overlaySidePanelMounted = sidePanelMode === 'overlay'
+    && sidePanelPhase === 'open';
+  const splitColumns = dockedSidePanelMounted && !panelOnly && !panelTop;
+  // Keep native window transitions from squeezing the main pane before the resize completes.
+  const transitionMainWidth = splitColumns && (sidePanelPhase === 'opening' || sidePanelPhase === 'closing')
+    ? sidePanelMainWidth
+    : null;
+  const renderedSidePanelWidth = splitColumns && transitionMainWidth == null
+    ? clampChatSidePanelWidth(sidePanelWidth, containerWidth)
+    : overlaySidePanelMounted ? Math.min(sidePanelWidth, Math.max(0, containerWidth - 24)) : sidePanelWidth;
 
   const shouldLetNestedScrollableConsumeWheel = (event: WheelEvent<HTMLElement>): boolean => {
     const target = event.target;
@@ -200,8 +212,8 @@ export function ChatShell({
       cursor: document.body.style.cursor,
       userSelect: document.body.style.userSelect,
       startX: event.clientX,
-      startWidth: sidePanelWidth,
-      width: sidePanelWidth,
+      startWidth: renderedSidePanelWidth,
+      width: renderedSidePanelWidth,
       frame: null,
       commit: panelTop ? undefined : onSidePanelResizeCommit,
     };
@@ -245,24 +257,17 @@ export function ChatShell({
     if (resizeGestureRef.current?.pointerId === event.pointerId) finishSidePanelResize();
   };
 
-  const resolvedSidePanelVisible = sidePanelVisible ?? sidePanelPhase === 'open';
-  const dockedSidePanelMounted = sidePanelMode === 'docked'
-    && (sidePanelPhase === 'opening' || sidePanelPhase === 'open' || sidePanelPhase === 'closing');
-  const overlaySidePanelMounted = sidePanelMode === 'overlay'
-    && sidePanelPhase === 'open';
-  const splitColumns = dockedSidePanelMounted && !panelOnly && !panelTop;
-  const mainTrack = sidePanelMainWidth != null ? `${sidePanelMainWidth}px` : 'minmax(0, 1fr)';
-  const panelTrack = sidePanelMainWidth != null ? 'minmax(0, 1fr)' : 'var(--chat-side-panel-width)';
+  const mainTrack = transitionMainWidth != null ? `${transitionMainWidth}px` : 'minmax(0, 1fr)';
   const gridTemplateColumns = splitColumns
     ? panelBeforeChat
-      ? `${panelTrack} var(--chat-side-panel-resizer-width) ${mainTrack}`
-      : `${mainTrack} var(--chat-side-panel-resizer-width) ${panelTrack}`
+      ? `${renderedSidePanelWidth}px var(--chat-side-panel-resizer-width) ${mainTrack}`
+      : `${mainTrack} var(--chat-side-panel-resizer-width) ${renderedSidePanelWidth}px`
     : 'minmax(0, 1fr)';
   const mainColumn = panelBeforeChat ? 3 : 1;
   const mainHeaderRow = panelTop ? 4 : 1;
   const mainVisible = !panelOnly;
   const mainWidth = splitColumns
-    ? sidePanelMainWidth ?? Math.max(1, containerWidth - sidePanelWidth - CHAT_WORKSPACE_LAYOUT.paneResizerWidth)
+    ? transitionMainWidth ?? Math.max(0, containerWidth - renderedSidePanelWidth - CHAT_WORKSPACE_LAYOUT.paneResizerWidth)
     : containerWidth;
   const mainStyle = useMemo<WorkspacePaneStyle>(() => ({
     header: { gridColumn: mainColumn, gridRow: mainHeaderRow, display: mainVisible ? undefined : 'none' },
@@ -274,29 +279,30 @@ export function ChatShell({
       zIndex: 30,
     },
   }), [mainColumn, mainHeaderRow, mainVisible, panelOnly]);
+  const overlayWidth = overlaySidePanelMounted ? renderedSidePanelWidth : null;
   const sideStyle = useMemo<WorkspacePaneStyle>(() => {
     const sidePlacement: CSSProperties = {
       gridColumn: splitColumns && !panelBeforeChat ? 3 : 1,
       display: dockedSidePanelMounted || overlaySidePanelMounted ? undefined : 'none',
       visibility: resolvedSidePanelVisible ? undefined : 'hidden',
       pointerEvents: resolvedSidePanelVisible ? undefined : 'none',
-      ...(overlaySidePanelMounted ? { justifySelf: 'end', width: sidePanelWidth, maxWidth: 'calc(100% - 1.5rem)', marginRight: 12, zIndex: 20 } : {}),
+      ...(overlayWidth != null ? { justifySelf: 'end', width: overlayWidth, maxWidth: 'calc(100% - 1.5rem)', marginRight: 12, zIndex: 20 } : {}),
     };
     return {
       header: { ...sidePlacement, gridRow: 1, ...(overlaySidePanelMounted ? { marginTop: 12 } : {}) },
       body: { ...sidePlacement, gridRow: 2, ...(overlaySidePanelMounted ? { marginBottom: 12, height: 'auto' } : {}) },
       dropTarget: { ...sidePlacement, gridRow: '1 / 3', ...(overlaySidePanelMounted ? { marginTop: 12, marginBottom: 12 } : {}), zIndex: 30 },
     };
-  }, [dockedSidePanelMounted, overlaySidePanelMounted, panelBeforeChat, resolvedSidePanelVisible, sidePanelWidth, splitColumns]);
+  }, [dockedSidePanelMounted, overlaySidePanelMounted, overlayWidth, panelBeforeChat, resolvedSidePanelVisible, splitColumns]);
   const workspace = useMemo(() => renderWorkspace({
     visible: resolvedSidePanelVisible,
-    width: splitColumns || overlaySidePanelMounted ? sidePanelWidth : containerWidth,
+    width: splitColumns || overlaySidePanelMounted ? renderedSidePanelWidth : containerWidth,
     mainVisible,
     mainWidth,
     mainActions: header,
     mainStyle,
     sideStyle,
-  }), [containerWidth, header, mainStyle, mainVisible, mainWidth, overlaySidePanelMounted, renderWorkspace, resolvedSidePanelVisible, sidePanelWidth, sideStyle, splitColumns]);
+  }), [containerWidth, header, mainStyle, mainVisible, mainWidth, overlaySidePanelMounted, renderedSidePanelWidth, renderWorkspace, resolvedSidePanelVisible, sideStyle, splitColumns]);
 
   return (
     <div
@@ -309,7 +315,6 @@ export function ChatShell({
         gridTemplateRows: panelTop
           ? `auto minmax(0, ${panelHeightPercent}fr) var(--chat-side-panel-resizer-width) auto minmax(0, ${100 - panelHeightPercent}fr)`
           : 'auto minmax(0, 1fr)',
-        ['--chat-side-panel-width' as string]: `${sidePanelWidth}px`,
         ['--chat-side-panel-resizer-width' as string]: `${CHAT_WORKSPACE_LAYOUT.paneResizerWidth}px`,
       }}
     >
@@ -317,7 +322,7 @@ export function ChatShell({
         ref={stageRef}
         inert={stageHidden}
         aria-hidden={stageHidden}
-        className={cn(CHAT_LAYOUT_TOKENS.stageSurface, 'chat-scroll-sync', panelComposerDocked && 'pointer-events-none z-10 bg-transparent')}
+        className={cn(CHAT_LAYOUT_TOKENS.stageSurface, 'chat-scroll-sync')}
         style={{ ...CHAT_STAGE_CSS_VARS,
           visibility: stageHidden ? 'hidden' : undefined,
           gridColumn: mainColumn,
@@ -345,16 +350,14 @@ export function ChatShell({
             <div
               ref={composerOverlayRef}
               inert={isOffline}
-              className={isOffline ? 'hidden' : panelComposerDocked
-                ? 'pointer-events-none relative z-20 mt-auto shrink-0 px-3 pb-2.5 md:px-4 md:pb-3'
-                : composerCentered
-                  ? 'flex min-h-0 flex-1 flex-col overflow-y-auto px-5 pb-12 pt-20 sm:px-8 md:pb-20'
-                  : CHAT_LAYOUT_TOKENS.composerOverlay}
+              className={isOffline ? 'hidden' : composerCentered
+                ? 'flex min-h-0 flex-1 flex-col overflow-y-auto px-5 pb-12 pt-20 sm:px-8 md:pb-20'
+                : CHAT_LAYOUT_TOKENS.composerOverlay}
             >
               <div className={composerCentered ? 'mx-auto my-auto w-full min-w-0 max-w-[44rem] py-8 text-left' : undefined}>
                 {composerCentered ? emptyState : null}
                 <div
-                  className={cn('pointer-events-auto chat-scroll-sync-input', composerCentered && 'mt-7 w-full', panelComposerDocked && CHAT_LAYOUT_TOKENS.inputRail)}
+                  className={cn('pointer-events-auto chat-scroll-sync-input', composerCentered && 'mt-7 w-full')}
                   onWheelCapture={composerCentered || panelOnly ? undefined : handleComposerWheelCapture}
                 >
                   {input}

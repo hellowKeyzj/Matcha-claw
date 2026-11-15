@@ -56,11 +56,8 @@ export async function prepareMatchaRipgrep(platform, arch) {
   }
   const extracted = mkdtempSync(join(tmpdir(), 'matcha-ripgrep-'));
   try {
-    const result = extension === 'zip' && process.platform === 'win32'
-      ? spawnSync('powershell.exe', ['-NoProfile', '-Command',
-        `Expand-Archive -LiteralPath '${archive.replace(/'/g, "''")}' -DestinationPath '${extracted.replace(/'/g, "''")}'`], { stdio: 'inherit' })
-      : spawnSync(process.platform === 'win32' ? join(process.env.SystemRoot, 'System32', 'tar.exe') : 'tar',
-        ['-xf', archive, '-C', extracted], { stdio: 'inherit' });
+    const tar = process.platform === 'win32' ? join(process.env.SystemRoot, 'System32', 'tar.exe') : 'tar';
+    const result = spawnSync(tar, ['-xf', archive, '-C', extracted], { stdio: 'inherit' });
     if (result.error) throw result.error;
     if (result.status !== 0) throw new Error(`Ripgrep extraction failed: ${filename}`);
     const binary = platform === 'win32' ? 'rg.exe' : 'rg';

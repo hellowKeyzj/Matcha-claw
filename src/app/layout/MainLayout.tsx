@@ -6,10 +6,9 @@ import { useEffect, useMemo } from 'react';
 import { Outlet, useLocation } from 'react-router-dom';
 import { Sidebar } from './Sidebar';
 import { TitleBar } from './TitleBar';
-import { NAVIGATION_RAIL_WIDTH } from './workspace';
 import { invokeIpc } from '@/lib/api-client';
 import { StableScrollArea } from '@/components/scroll';
-import { useLayoutStore } from './store';
+import { selectViewportMainFlexWidth, useLayoutStore } from './store';
 import { useLocalLicenseLocked } from '@/plugins/account/stores/license';
 import { applicationPages } from '@/app/extensions';
 import { resolvePageContribution } from '@/app/routes';
@@ -23,7 +22,7 @@ const PAGE_VIEWPORT_CLASS_NAME = {
 export function MainLayout() {
   const location = useLocation();
   const viewportTakeover = useLayoutStore((state) => state.viewportTakeover);
-  const viewportRightDockLayout = useLayoutStore((state) => state.viewportRightDockLayout);
+  const nativeViewportMainFlexWidth = useLayoutStore(selectViewportMainFlexWidth);
   const clearViewportTakeover = useLayoutStore((state) => state.clearViewportTakeover);
   const licenseLocked = useLocalLicenseLocked();
   const pages = useContributions(applicationPages);
@@ -32,14 +31,11 @@ export function MainLayout() {
   ), [pages, location.pathname]);
   const customViewportActive = !licenseLocked && pageViewportMode === 'custom';
   const viewportTakeoverActive = customViewportActive && viewportTakeover;
-  const activeRightDockLayout = customViewportActive ? viewportRightDockLayout : null;
   // The Chat Host owns the sessions column inside main; only the global rail sits outside it.
-  const viewportMainFlexWidth = activeRightDockLayout && activeRightDockLayout.dockWidth > 0
-    ? Math.max(1, activeRightDockLayout.baseWidth - (viewportTakeoverActive ? 0 : NAVIGATION_RAIL_WIDTH) + activeRightDockLayout.dockWidth)
-    : null;
+  const viewportMainFlexWidth = customViewportActive ? nativeViewportMainFlexWidth : null;
   const mainStyle = viewportMainFlexWidth == null
     ? undefined
-    : { flex: `0 0 ${viewportMainFlexWidth}px` };
+    : { flex: `1 1 ${viewportMainFlexWidth}px` };
 
   useEffect(() => {
     if (customViewportActive) {

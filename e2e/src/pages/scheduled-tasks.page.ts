@@ -8,6 +8,7 @@ const createDialog = panel.element(By.role('dialog', { name: /^(Create Task|创�
 const editDialog = panel.element(By.role('dialog', { name: /^(Edit Task|编辑任务)$/i }));
 const confirmation = panel.element(By.role('dialog', { name: /^(Confirm|确认)$/i }));
 const card = (selector: Answerable<string>) => panel.element(By.css(selector));
+const statusFilter = (name: RegExp) => panel.element(By.role('button', { name, exact: true }));
 
 export const ScheduledTasksPage = {
   navigation: PageElement.located(By.css('aside nav a[href="#/tasks"]')),
@@ -16,6 +17,13 @@ export const ScheduledTasksPage = {
   dialogs: PageElements.located(By.role('dialog')),
   openClawChoice: header.element(By.role('radio', { name: /OpenClaw/i })),
   openClawOnly: header.element(By.role('img', { name: /OpenClaw/i })),
+  matchaChoice: header.element(By.role('radio', { name: /Matcha Agent/i })),
+  statusFilter,
+  statusCount: (name: RegExp) => statusFilter(name).element(By.css('span:nth-child(2)')),
+  pressedFilters: panel.elements(By.css('button[aria-pressed="true"]')),
+  jobRows: panel.elements(By.css('div[data-testid^="cron-job-card-"]:has(> div > div > [data-testid^="cron-job-card-title-"])')),
+  noMatches: panel.elements(By.role('heading', { level: 3, name: /^(没有匹配当前筛选的定时任务|No scheduled tasks match this filter\.)$/ })),
+  empty: panel.elements(By.role('heading', { level: 3, name: /^(暂无定时任务|No scheduled tasks)$/ })),
   selectedRuntime: header.element(By.role('radio', { checked: true })),
   runtime: (name: Answerable<string>) => header.element(By.role('radio', { name, exact: true })),
   all: panel.element(By.role('button', { name: /^(All|全部)$/i })),
@@ -25,8 +33,15 @@ export const ScheduledTasksPage = {
   editDialog,
   createName: createDialog.element(By.id('name')),
   createMessage: createDialog.element(By.id('message')),
+  createCustom: createDialog.element(By.role('button', { name: /^(Custom Cron|自定义 Cron|カスタムCron|Свой cron)$/i })),
+  createCron: createDialog.element(By.id('cron-expr')),
+  createCronInputs: createDialog.elements(By.id('cron-expr')),
+  createSchedulePreview: createDialog.element(By.xpath('.//h3[normalize-space(.)="调度计划" or normalize-space(.)="Schedule plan" or normalize-space(.)="スケジュール計画" or normalize-space(.)="План расписания"]/following-sibling::p')),
+  createPeriodic: createDialog.element(By.role('button', { name: /^(Recurring|周期|Повтор)$/i })),
   createOnce: createDialog.element(By.role('button', { name: /^(One-time|单次)$/i })),
   createDate: createDialog.element(By.id('once-date')),
+  createDateInputs: createDialog.elements(By.id('once-date')),
+  validationMessages: PageElements.located(By.css('li[data-sonner-toast][data-type="error"][data-visible="true"] [data-title]')),
   createTime: createDialog.element(By.id('once-time')),
   createSubmit: createDialog.element(By.role('button', { name: /^(Create Task|创建任务)$/i })),
   createCancel: createDialog.element(By.role('button', { name: /^(Cancel|取消)$/i })),

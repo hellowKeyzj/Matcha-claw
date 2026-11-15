@@ -31,8 +31,18 @@ impl OrganizationStore {
         let run_id = draft.run_id.clone();
         let mut replayed = false;
         let result = self.transact(|facts| {
-            crate::application::design::guard(facts, team_id, &run_id, epoch, generation, None)?;
-            let run = facts.run(&run_id).ok_or(StoreFault::InvalidFacts)?;
+            // MCP generation authorizes graph access, including replay.
+            let run = if generation.is_some() {
+                crate::application::design::guard(facts, team_id, &run_id, epoch, generation)?
+            } else {
+                let run = facts
+                    .run(&run_id)
+                    .ok_or(StoreFault::Design(super::DesignError::UnknownRun))?;
+                if run.team() != team_id {
+                    return Err(StoreFault::Design(super::DesignError::TeamMismatch));
+                }
+                run
+            };
             let command = draft.command(run.graph().definition())?;
             let existing = facts
                 .events()
@@ -48,14 +58,12 @@ impl OrganizationStore {
                 replayed = true;
                 return Ok(());
             }
-            crate::application::design::guard(
-                facts,
-                team_id,
-                &run_id,
-                epoch,
-                generation,
-                Some(version),
-            )?;
+            if generation.is_none() {
+                crate::application::design::guard(facts, team_id, &run_id, epoch, generation)?;
+            }
+            if super::codec::graph_version(run.graph().definition())? != version {
+                return Err(StoreFault::Design(super::DesignError::StaleGraphVersion));
+            }
             let patch = draft.resolve(run.graph().definition(), run.runtime().map_or(&[], |runtime| runtime.bindings()))?;
             platform::trace::runtime_trace("runtime.team_run.graph_write.request", || serde_json::json!({
                 "operation": "design_patch", "runHash": platform::trace::identifier_hash(run_id.as_str()),

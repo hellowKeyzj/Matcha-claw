@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use crate::{ProviderModel, llm_client::LlmCredential};
 
 use super::{
-    Capabilities, Content, Failure, Kind, MAX_OUTPUT_BYTES, Output, RemoteVideo, Request,
-    VideoStatus, wire,
+    Capabilities, Content, Failure, ImageInput, Kind, MAX_OUTPUT_BYTES, Output, RemoteVideo,
+    Request, VideoStatus, wire,
 };
 
 // Native schema: https://docs.volcengine.com/docs/ark/image-generation-api?lang=zh
@@ -15,81 +15,79 @@ pub(super) fn capabilities(model: &ProviderModel, kind: Kind) -> Result<Capabili
     if model.quality().is_some() {
         return Err(Failure::Unsupported);
     }
-    let name = model_name(model.model_id());
     let mut limits = Capabilities {
         max_images: 0,
+        image_inputs: None,
         max_count: 1,
         mask: false,
+        endpoint_validates_options: true,
         pixel_size: false,
         pixel_size_limits: None,
         sizes: None,
         durations_seconds: None,
         storyboard: false,
     };
-    let sizes: &[&str] = match kind {
+    match kind {
         Kind::Image => {
             if model.aspect_ratio().is_some() {
                 return Err(Failure::Unsupported);
             }
-            match name {
-                "doubao-seedream-5-0-pro" | "doubao-seedream-5-0-flash" => {
-                    limits.max_images = 10;
-                    &["1K", "1.5K", "2K"]
-                }
-                "doubao-seedream-5-0" | "doubao-seedream-5-0-lite" => {
-                    limits.max_images = 14;
-                    &["2K", "3K", "4K"]
-                }
-                "doubao-seedream-4-5" => {
-                    limits.max_images = 14;
-                    &["2K", "4K"]
-                }
-                "doubao-seedream-4-0" => {
-                    limits.max_images = 14;
-                    &["1K", "2K", "4K"]
-                }
-                _ => &[],
-            }
+            limits.max_images = 16;
         }
         Kind::Video => {
-            let (sizes, durations, max_images): (&[&str], _, _) = match name {
-                "doubao-seedance-2-5" => (&["480p", "720p", "1080p"], 4..=30, 2),
-                "doubao-seedance-2-0" => (&["480p", "720p", "1080p", "4k"], 4..=15, 2),
-                "doubao-seedance-2-0-fast" | "doubao-seedance-2-0-mini" => {
-                    (&["480p", "720p"], 4..=15, 2)
+            let reference_images = reference_image_limit(model.model_id());
+            limits.max_images = reference_images.unwrap_or_else(|| {
+                if is_first_frame_only(model.model_id()) {
+                    1
+                } else {
+                    2
                 }
-                "doubao-seedance-1-0-pro" => (&["480p", "720p", "1080p"], 2..=12, 2),
-                "doubao-seedance-1-0-pro-fast" => (&["480p", "720p", "1080p"], 2..=12, 1),
-                // Custom Endpoint IDs remain selectable, without inferred image/option support.
-                _ => (&[], 0..=0, 0),
-            };
-            limits.max_images = max_images;
-            if !sizes.is_empty() {
-                limits.durations_seconds = Some(durations.collect());
+            });
+            let mut image_inputs = vec![ImageInput::FirstFrame];
+            if !is_first_frame_only(model.model_id()) {
+                image_inputs.push(ImageInput::FirstLastFrame);
             }
-            if model.aspect_ratio().is_some_and(|ratio| {
-                sizes.is_empty()
-                    || !matches!(
-                        ratio,
-                        "16:9" | "4:3" | "1:1" | "3:4" | "9:16" | "21:9" | "adaptive"
-                    )
-            }) {
-                return Err(Failure::Unsupported);
+            if reference_images.is_some() {
+                image_inputs.push(ImageInput::Reference);
             }
-            sizes
+            limits.image_inputs = Some(image_inputs);
         }
         _ => return Err(Failure::Unsupported),
-    };
-    if model
-        .resolution()
-        .is_some_and(|size| !sizes.contains(&size))
-    {
-        return Err(Failure::Unsupported);
-    }
-    if !sizes.is_empty() {
-        limits.sizes = Some(sizes.iter().map(|size| (*size).to_owned()).collect());
     }
     Ok(limits)
+}
+
+// Native IDs from https://ark.volcengine.com/region:cn-beijing/docs/model-list.
+// The public request still caps image inputs at 16; a native 30-image limit does not raise it.
+fn reference_image_limit(model: &str) -> Option<u8> {
+    match model {
+        "doubao-seedance-2-0"
+        | "doubao-seedance-2-0-260128"
+        | "doubao-seedance-2-0-fast"
+        | "doubao-seedance-2-0-fast-260128"
+        | "doubao-seedance-2-0-mini"
+        | "doubao-seedance-2-0-mini-260615" => Some(9),
+        "doubao-seedance-2-5" | "doubao-seedance-2-5-260628" => Some(16),
+        "doubao-seedance-2-5-flash" | "doubao-seedance-2-5-flash-261115" => Some(10),
+        _ => None,
+    }
+}
+
+fn is_seedance_2_5(model: &str) -> bool {
+    matches!(
+        model,
+        "doubao-seedance-2-5"
+            | "doubao-seedance-2-5-260628"
+            | "doubao-seedance-2-5-flash"
+            | "doubao-seedance-2-5-flash-261115"
+    )
+}
+
+fn is_first_frame_only(model: &str) -> bool {
+    matches!(
+        model,
+        "doubao-seedance-1-0-pro-fast" | "doubao-seedance-1-0-pro-fast-251015"
+    )
 }
 
 pub(super) fn validate(model: &ProviderModel, request: &Request) -> Result<(), Failure> {
@@ -100,18 +98,22 @@ pub(super) fn validate(model: &ProviderModel, request: &Request) -> Result<(), F
         || request.language.is_some()
         || request.count.unwrap_or(1) != 1
         || request.images.len() > usize::from(limits.max_images)
-        || request.size.as_ref().is_some_and(|size| {
-            !limits
-                .sizes
-                .as_ref()
-                .is_some_and(|sizes| sizes.contains(size))
-        })
-        || request.duration_seconds.is_some_and(|duration| {
-            !limits
-                .durations_seconds
-                .as_ref()
-                .is_some_and(|durations| durations.contains(&duration))
-        })
+        || request.kind == Kind::Image && request.duration_seconds.is_some()
+        || request.kind == Kind::Video
+            && request.image_input != Some(ImageInput::Reference)
+            && request.images.len()
+                > if is_first_frame_only(model.model_id()) {
+                    1
+                } else {
+                    2
+                }
+        || request.kind == Kind::Video
+            && !request.images.is_empty()
+            && request.image_input != Some(ImageInput::Reference)
+            && is_seedance_2_5(model.model_id())
+            && model
+                .aspect_ratio()
+                .is_some_and(|ratio| ratio != "adaptive")
     {
         return Err(Failure::Unsupported);
     }
@@ -123,17 +125,6 @@ pub(super) fn validate(model: &ProviderModel, request: &Request) -> Result<(), F
         .any(|image| image.data.len() >= 40 * 1024 * 1024)
     {
         return Err(Failure::InvalidRequest);
-    }
-    if request.kind == Kind::Video {
-        let name = model_name(model.model_id());
-        if model.aspect_ratio().is_some_and(|ratio| {
-            name == "doubao-seedance-2-5" && !request.images.is_empty() && ratio != "adaptive"
-                || name.starts_with("doubao-seedance-1-0-")
-                    && request.images.is_empty()
-                    && ratio == "adaptive"
-        }) {
-            return Err(Failure::Unsupported);
-        }
     }
     Ok(())
 }
@@ -231,8 +222,14 @@ pub(super) async fn submit_video(
         return Err(Failure::InvalidRequest);
     }
     let mut content = vec![json!({"type": "text", "text": request.prompt})];
-    // SDK images are an ordered first-frame / last-frame pair here, never reference_image.
-    for (image, role) in request.images.iter().zip(["first_frame", "last_frame"]) {
+    for (index, image) in request.images.iter().enumerate() {
+        let role = if request.image_input == Some(ImageInput::Reference) {
+            "reference_image"
+        } else if index == 0 {
+            "first_frame"
+        } else {
+            "last_frame"
+        };
         content.push(json!({
             "type": "image_url",
             "image_url": {"url": image_uri(image)},
@@ -245,6 +242,11 @@ pub(super) async fn submit_video(
     }
     if let Some(ratio) = model.aspect_ratio() {
         body["ratio"] = json!(ratio);
+    } else if !request.images.is_empty()
+        && request.image_input != Some(ImageInput::Reference)
+        && is_seedance_2_5(model.model_id())
+    {
+        body["ratio"] = json!("adaptive");
     }
     if let Some(duration) = request.duration_seconds {
         body["duration"] = json!(duration);
@@ -348,18 +350,17 @@ fn observation(response: &Value) -> Result<RemoteVideo, Failure> {
         .and_then(Value::as_str)
         .filter(|id| is_remote_id(id))
         .ok_or(Failure::InvalidResponse)?;
-    let status = if has_error(response) {
-        VideoStatus::Failed
-    } else {
-        match response.get("status").and_then(Value::as_str) {
-            Some("queued") => VideoStatus::Queued,
-            Some("running") => VideoStatus::InProgress,
-            Some("succeeded") => VideoStatus::Completed,
-            Some("failed" | "cancelled" | "expired") => VideoStatus::Failed,
-            Some(_) => VideoStatus::Unknown,
-            None => return Err(Failure::InvalidResponse),
-        }
+    let status = match response.get("status").and_then(Value::as_str) {
+        Some("queued") => VideoStatus::Queued,
+        Some("running") => VideoStatus::InProgress,
+        Some("succeeded") => VideoStatus::Completed,
+        Some("failed" | "cancelled" | "expired") => VideoStatus::Failed,
+        Some(_) => VideoStatus::Unknown,
+        None => return Err(Failure::InvalidResponse),
     };
+    if has_error(response) && !matches!(status, VideoStatus::Failed) {
+        return Err(Failure::InvalidResponse);
+    }
     Ok(RemoteVideo {
         id: id.to_owned(),
         status,
@@ -373,14 +374,6 @@ pub(super) fn is_remote_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-}
-
-fn model_name(id: &str) -> &str {
-    id.rsplit_once('-')
-        .filter(|(_, version)| {
-            version.len() == 6 && version.bytes().all(|byte| byte.is_ascii_digit())
-        })
-        .map_or(id, |(name, _)| name)
 }
 
 fn image_uri(image: &Content) -> String {

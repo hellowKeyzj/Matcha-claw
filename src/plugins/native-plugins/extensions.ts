@@ -20,7 +20,7 @@ export interface NativePluginManagerContribution {
   selectScope: (endpoint: RuntimeEndpointRef | null, agentScope: AgentScope | null) => PluginScope | null;
   requiresRuntimeStatus: boolean;
   supportsKindFilter: boolean;
-  card: (plugin: PluginCatalogItem, enabledPluginIds: ReadonlySet<string>, t: TFunction) => NativePluginCard | null;
+  card: (plugin: PluginCatalogItem, t: TFunction) => NativePluginCard | null;
 }
 
 // These adapters manage native plugins; they do not load Renderer extensions.

@@ -328,8 +328,15 @@ export type QueuedCommand = {
    * the queue instead of calling `onQuery` directly.
    */
   isMeta?: boolean
+  taskNotification?: {
+    taskId: string
+    toolUseId?: string
+    requestMessageId?: string
+  }
   nativeBudget?: { maxTurns?: number }
   nativeExecution?: import('../world/investigation.js').AcceptedInputScope
+  teamInput?: import('../services/mcp/team-context.js').TeamInput
+  systemProvenanceReceipt?: string
   /** Raw SDK input retained only until its IO runs in the accepted-input scope. */
   nativeInputMessage?: import('../entrypoints/agentSdkTypes.js').SDKUserMessage
   /**

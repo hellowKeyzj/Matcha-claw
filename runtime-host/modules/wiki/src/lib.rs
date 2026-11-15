@@ -84,6 +84,7 @@ pub use domain::{
     WikiSelectionTask, WikiSelectionTaskInput, WikiSelectionTurn,
 };
 pub use owner::actor::WikiOwnerInput;
+pub use owner::relocation::relocate_storage;
 pub use ports::{
     WikiFuture, WikiIngestImageCaptionRequest, WikiIngestImageCaptionResponse, WikiIngestLlm,
     WikiIngestLlmDeltaSink, WikiIngestLlmMessage, WikiIngestLlmModelLimits, WikiIngestLlmOptions,

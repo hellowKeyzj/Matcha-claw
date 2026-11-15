@@ -236,6 +236,10 @@ impl OpenClawConfigDocument {
         self.0.get(key)
     }
 
+    pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+        self.0.get_mut(key)
+    }
+
     pub(crate) fn as_value(&self) -> Value {
         Value::Object(self.0.clone())
     }

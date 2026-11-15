@@ -247,6 +247,7 @@
       "apiKeyConfigured": "An API key is already stored for this provider.",
       "apiKeyMissing": "No API key is stored for this provider yet.",
       "apiKeyStored": "Your API key is stored locally on your machine.",
+      "klingApiKeyHelp": "Use a current Kling API Key (Bearer), not a legacy AK/SK pair. Leave blank when editing to keep the stored key.",
       "replaceApiKey": "Replace API Key",
       "replaceApiKeyHelp": "Leave this field empty if you want to keep the currently stored API key.",
       "baseUrl": "Base URL",
@@ -296,7 +297,8 @@
       "openaiCompletions": "OpenAI Completions",
       "openaiResponses": "OpenAI Responses",
       "anthropic": "Anthropic Compatible",
-      "google": "Google Gemini"
+      "google": "Google Gemini",
+      "kling": "Kling"
     },
     "card": {
       "configured": "Configured",
@@ -434,6 +436,23 @@
     "storedKeyFailed": "Cannot load license key, please refresh",
     "operationFailed": "Validation incomplete, please retry",
     "clearFailed": "Failed to clear license, please retry"
+  },
+  "storage": {
+    "title": "Data location",
+    "directories": {
+      "root": "Data folder",
+      "desktop": "Desktop app",
+      "host": "Application services",
+      "openClaw": "OpenClaw",
+      "matchaAgent": "Matcha Agent"
+    },
+    "openFolder": "Open folder",
+    "openDirectory": "Open folder: {{name}}",
+    "opening": "Opening…",
+    "loading": "Loading data location",
+    "readFailed": "Could not load the data location.",
+    "retry": "Try again",
+    "openFailed": "Could not open the folder. Try again or open the path shown manually."
   },
   "diagnostics": {
     "title": "Diagnostics",

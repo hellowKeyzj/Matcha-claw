@@ -2,6 +2,7 @@ import type { Answerable } from '@serenity-js/core';
 import { By, PageElement, PageElements } from '@serenity-js/web';
 
 const dialog = PageElement.located(By.role('dialog', { name: '新增连接器', exact: true }));
+const editDialog = PageElement.located(By.role('dialog', { name: '编辑连接器', exact: true }));
 const card = (name: Answerable<string>) => PageElement.located(By.css('article')).closestTo(
   PageElement.located(By.role('heading', { level: 3, name, exact: true })),
 );
@@ -17,6 +18,21 @@ export const ExternalConnectorsPage = {
   heading: PageElement.located(By.role('heading', { level: 1, name: /^(连接器|Connectors)$/ })),
   add: PageElements.located(By.role('button', { name: '新增连接器', exact: true })).first(),
   dialog,
+  dialogs: PageElements.located(By.role('dialog', { name: /^(新增连接器|编辑连接器)$/, exact: true })),
+  editDialog,
+  edit: (name: Answerable<string>) => card(name).element(By.xpath('.//button[./h3]')),
+  editId: editDialog.element(By.css('#connector-id')),
+  editKind: editDialog.element(By.css('#connector-kind')),
+  editName: editDialog.element(By.css('#connector-name')),
+  editDescription: editDialog.element(By.css('#connector-description')),
+  editBaseUrl: editDialog.element(By.css('#connector-base-url')),
+  editHeaders: editDialog.element(By.css('#connector-headers')),
+  editSecretHeaders: editDialog.element(By.css('#connector-secretHeaders')),
+  editEnabled: editDialog.elements(By.role('switch')).first(),
+  replaceHeaders: editDialog.element(By.xpath('.//label[contains(normalize-space(.),"替换 headers")]//*[@role="switch"]')),
+  editSave: editDialog.element(By.role('button', { name: '保存修改', exact: true })),
+  editCancel: editDialog.element(By.role('button', { name: '取消', exact: true })),
+  closeDialog: PageElement.located(By.role('button', { name: '关闭连接器配置', exact: true })),
   id: dialog.element(By.css('#connector-id')),
   kind: dialog.element(By.css('#connector-kind')),
   name: dialog.element(By.css('#connector-name')),
@@ -29,6 +45,9 @@ export const ExternalConnectorsPage = {
   kindFilter: PageElement.located(By.role('combobox', { name: '协议类型', exact: true })),
   statusFilter: PageElement.located(By.role('combobox', { name: '启用状态', exact: true })),
   card,
+  names: (name: Answerable<string>) => PageElements.located(By.role('heading', { level: 3, name, exact: true })),
+  toggle: (name: Answerable<string>) => card(name).element(By.role('switch')),
+  description: (name: Answerable<string>) => card(name).elements(By.css('p.line-clamp-2[title]')),
   idForName: (name: Answerable<string>) => card(name).element(By.css('p[title]')),
   nameForName: (name: Answerable<string>) => card(name).element(By.role('heading', { level: 3 })),
   enabled: (name: Answerable<string>) => card(name).element(By.xpath('.//span[normalize-space(.)="已启用"]')),

@@ -37,6 +37,7 @@ impl fmt::Debug for TeamRecoveryRoleId {
 pub(crate) struct TeamRecoveryRole {
     role: TeamRecoveryRoleId,
     agent: TeamAgentId,
+    ownership: organization::RoleMaterializationOwnership,
 }
 
 impl TeamRecoveryRole {
@@ -52,7 +53,13 @@ impl TeamRecoveryRole {
         Ok(Self {
             role: TeamRecoveryRoleId(role),
             agent: TeamAgentId::new(agent),
+            ownership: organization::RoleMaterializationOwnership::Managed,
         })
+    }
+
+    pub(crate) fn with_ownership(mut self, ownership: organization::RoleMaterializationOwnership) -> Self {
+        self.ownership = ownership;
+        self
     }
 }
 
@@ -166,12 +173,8 @@ pub(crate) fn recover_agents(
     request: TeamRecoveryRequest,
 ) -> TeamRecoveryOutcome {
     let mut agent_ids = std::collections::BTreeSet::new();
-    let mut workspaces = std::collections::BTreeSet::new();
     for agent in agents {
-        let Some(workspace) = agent.workspace() else {
-            return TeamRecoveryOutcome::Unknown;
-        };
-        if !agent_ids.insert(agent.id().as_str()) || !workspaces.insert(workspace.as_str()) {
+        if agent.workspace().is_none() || !agent_ids.insert(agent.id().as_str()) {
             return TeamRecoveryOutcome::Unknown;
         }
     }
@@ -188,6 +191,11 @@ pub(crate) fn recover_agents(
         let Some(workspace) = agent.workspace().cloned() else {
             return TeamRecoveryOutcome::Unknown;
         };
+        if requested.ownership == organization::RoleMaterializationOwnership::Managed
+            && agents.iter().any(|other| other.id() != agent.id() && other.workspace() == Some(&workspace))
+        {
+            return TeamRecoveryOutcome::Unknown;
+        }
         recovered_roles.push(RecoveredTeamRole {
             role: requested.role,
             agent: requested.agent,

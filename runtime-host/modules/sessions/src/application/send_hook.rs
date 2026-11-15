@@ -1,6 +1,6 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use super::{SessionHandle, send::SessionSendCommand};
+use super::send::{SessionSendCommand, SessionSendOutcome};
 
 pub type SessionSendHookFuture<'a> =
     Pin<Box<dyn Future<Output = Result<SessionSendHookPrepared, ()>> + Send + 'a>>;
@@ -14,7 +14,10 @@ pub trait SessionSendHook: Send + Sync {
 }
 
 pub trait SessionSendHookState: Send {
-    fn after_queued(self: Box<Self>, session: SessionHandle, native_run_id: String);
+    fn after_send<'a>(
+        self: Box<Self>,
+        outcome: &'a SessionSendOutcome,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ()>> + Send + 'a>>;
 }
 
 pub struct SessionSendHookPrepared {
@@ -77,14 +80,14 @@ impl SessionSendHookSet {
         Ok(PreparedSessionSend { command, states })
     }
 
-    pub fn after_queued(
+    pub async fn after_send(
         &self,
         states: Vec<Box<dyn SessionSendHookState>>,
-        session: SessionHandle,
-        native_run_id: String,
-    ) {
+        outcome: &SessionSendOutcome,
+    ) -> Result<(), ()> {
         for state in states {
-            state.after_queued(session.clone(), native_run_id.clone());
+            state.after_send(outcome).await?;
         }
+        Ok(())
     }
 }

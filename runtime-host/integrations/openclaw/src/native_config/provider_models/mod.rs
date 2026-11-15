@@ -1133,7 +1133,9 @@ fn media_protocol(protocol: ProviderMediaApiProtocol) -> Option<media_models::Pr
         ProviderMediaApiProtocol::Google => Some(media_models::Protocol::Google),
         ProviderMediaApiProtocol::OpenAi => Some(media_models::Protocol::OpenAi),
         ProviderMediaApiProtocol::OpenRouter => Some(media_models::Protocol::OpenRouter),
-        ProviderMediaApiProtocol::DashScope | ProviderMediaApiProtocol::Ark => None,
+        ProviderMediaApiProtocol::DashScope
+        | ProviderMediaApiProtocol::Ark
+        | ProviderMediaApiProtocol::Kling => None,
     }
 }
 

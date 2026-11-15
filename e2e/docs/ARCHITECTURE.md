@@ -48,7 +48,7 @@ Scenario ──→ Fixture ──→ Ability ──→ Config
 - `licensed` 固定使用 `e2e/.profiles/licensed/`，user-data 在该目录下。保留此专用 profile 自己生成的身份、许可密文和缓存，成功或失败均不删除，绝不复制日常 profile。激活与测试共用目录排他锁防并发；锁存在即 fail-fast，包括残留锁，不自动抢占。
 - `unlicensed` 每 run 创建临时 profile，成功后清理，不借用持久 profile 的授权状态。
 
-固定配置为 `workers: 1`、`retries: 0`、`maxFailures: 1`、`fullyParallel: false`。测试 worker fixture 是唯一生命周期入口；Ability 执行资源操作，Actor 只借用已有 Electron，不在场景结束时关闭、重启或更换它。公开 browser fixture 必须连接该 Electron 的真实 CDP 端点，不启动辅助浏览器、不伪造 browser、不调用 Serenity 私有实现。
+固定配置为 `workers: 1`、`retries: 0`、`maxFailures: 1`、`fullyParallel: false`。测试 worker fixture 是唯一生命周期入口；Ability 执行资源操作，Actor 只借用已有 Electron，不在场景结束时关闭、重启或更换它。Electron以选定构建的应用目录启动，清单保留name/version/main与CommonJS边界；启动时验证真实app路径／名称／版本与清单一致，逐例继续核同一身份。公开 browser fixture 必须连接该 Electron 的真实 CDP 端点，不启动辅助浏览器、不伪造 browser、不调用 Serenity 私有实现。
 
 `license:activate` 是一次性准备入口，通过本机 bundled Bun 加载既有 TS owner，在正常 UI 中激活同一专用持久 profile，不建立另一套资源 owner。key 只从 stdin 读取，不写入源码、报告、命令行或环境变量；激活流程不录 trace、screenshots 或 raw console。后续测试仅复用原生授权，不逐 run 重新激活，也不添加 license/auth/mock 放行路径。
 

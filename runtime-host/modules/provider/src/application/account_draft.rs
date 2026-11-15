@@ -304,6 +304,7 @@ fn provider_media_api_protocol(
         "openRouter" => Ok(ProviderMediaApiProtocol::OpenRouter),
         "dashScope" => Ok(ProviderMediaApiProtocol::DashScope),
         "ark" => Ok(ProviderMediaApiProtocol::Ark),
+        "kling" => Ok(ProviderMediaApiProtocol::Kling),
         _ => Err(InvalidProviderAccountDraft),
     }
 }
@@ -315,6 +316,7 @@ fn provider_media_api_protocol_name(value: ProviderMediaApiProtocol) -> &'static
         ProviderMediaApiProtocol::OpenRouter => "openRouter",
         ProviderMediaApiProtocol::DashScope => "dashScope",
         ProviderMediaApiProtocol::Ark => "ark",
+        ProviderMediaApiProtocol::Kling => "kling",
     }
 }
 

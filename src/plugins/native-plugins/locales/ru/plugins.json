@@ -73,6 +73,8 @@
   "errors": {
     "loadFailed": "Failed to load plugin center data",
     "togglePluginFailed": "Failed to switch plugin enablement",
+    "togglePluginUnconfirmed": "Пока не удалось подтвердить, включён ли плагин.",
+    "defaultsUnconfirmed": "Положение переключателя сохранено, но пока не удалось подтвердить, вступили ли в силу связанные настройки.",
     "restartFailed": "Failed to restart Runtime Host"
   }
 }

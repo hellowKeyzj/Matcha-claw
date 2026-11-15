@@ -123,9 +123,9 @@ pub(super) fn job(value: Value) -> Result<CronJobView, ()> {
         Some("announce") => {
             let delivery = &definition["delivery"];
             CronDeliveryView::Announce {
-                channel: text(delivery, "channel")?.into(),
-                to: text(delivery, "to")?.into(),
-                account_id: text(delivery, "accountId")?.into(),
+                channel: Some(text(delivery, "channel")?.into()),
+                to: Some(text(delivery, "to")?.into()),
+                account_id: Some(text(delivery, "accountId")?.into()),
             }
         }
         _ => return Err(()),
@@ -155,6 +155,10 @@ pub(super) fn job(value: Value) -> Result<CronJobView, ()> {
         id: text(&value, "id")?.into(),
         name: text(definition, "name")?.into(),
         agent_id: Some(text(definition, "agentId")?.into()),
+        effective_agent_id: None,
+        config_revision: optional_text(&value, "revision")?,
+        session_bound: false,
+        form_read_only: false,
         message: Some(text(definition, "prompt")?.into()),
         model: optional_text(definition, "model")?,
         schedule,

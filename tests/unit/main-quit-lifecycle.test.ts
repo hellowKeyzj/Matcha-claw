@@ -32,7 +32,7 @@ const hoisted = vi.hoisted(() => {
     once: vi.fn(),
   };
   const electronAppMock = {
-    commandLine: { appendSwitch: vi.fn() },
+    commandLine: { appendSwitch: vi.fn(), hasSwitch: vi.fn(() => false) },
     disableHardwareAcceleration: vi.fn(),
     setDesktopName: vi.fn(),
     setPath: vi.fn(),
@@ -45,6 +45,11 @@ const hoisted = vi.hoisted(() => {
       handlers.push(handler);
       appHandlers.set(eventName, handlers);
     }),
+    once: vi.fn((eventName: string, handler: (...args: unknown[]) => void) => {
+      const handlers = appHandlers.get(eventName) ?? [];
+      handlers.push(handler);
+      appHandlers.set(eventName, handlers);
+    }),
     setAppUserModelId: vi.fn(),
     quit: vi.fn(),
     isPackaged: false,
@@ -53,11 +58,16 @@ const hoisted = vi.hoisted(() => {
   };
   const hostEventBusInstances: Array<{ closeAll: ReturnType<typeof vi.fn> }> = [];
   const closeApplicationMock = vi.fn(async () => undefined);
-  const bootstrapMainApplicationMock = vi.fn(() => ({
+  const applicationMock = {
     mainWindow: mainWindowMock,
     ready: Promise.resolve(),
+    prepareQuit: vi.fn(async () => undefined),
+    cancelQuit: vi.fn(),
     close: closeApplicationMock,
-  }));
+    forceClose: vi.fn(async () => undefined),
+    readShutdownStage: vi.fn(() => 'bootstrap'),
+  };
+  const bootstrapMainApplicationMock = vi.fn(() => applicationMock);
   const loggerMock = {
     debug: vi.fn(),
     info: vi.fn(),
@@ -71,6 +81,7 @@ const hoisted = vi.hoisted(() => {
     mainWindowMock,
     hostEventBusInstances,
     closeApplicationMock,
+    applicationMock,
     bootstrapMainApplicationMock,
     loggerMock,
   };
@@ -81,6 +92,8 @@ vi.mock('electron', () => ({
   BrowserWindow: {
     getAllWindows: vi.fn(() => []),
   },
+  ipcMain: { handle: vi.fn(), removeHandler: vi.fn() },
+  protocol: { registerSchemesAsPrivileged: vi.fn() },
 }));
 
 vi.mock('@electron/utils/logger', () => ({
@@ -104,6 +117,10 @@ vi.mock('@electron/main/app-bootstrap', () => ({
 vi.mock('@electron/main/desktop/main-window', () => ({
   createMainWindow: vi.fn(),
   loadMainWindowContent: vi.fn(),
+}));
+
+vi.mock('@electron/main/storage', () => ({
+  getStorageBootstrapDirectory: () => '/tmp/matchaclaw',
 }));
 
 vi.mock('@electron/main/lifecycle/instance-lock', () => ({
@@ -137,17 +154,19 @@ function restoreProcessListeners(snapshot: ProcessListenerSnapshot): void {
 
 async function importMainIndex(): Promise<ProcessListenerSnapshot> {
   const processListeners = snapshotProcessListeners();
-  await import('@electron/main/index');
+  await import('@electron/main/composition/application');
   await Promise.resolve();
   await Promise.resolve();
   return processListeners;
 }
 
-function dispatchBeforeQuit(): { preventDefault: ReturnType<typeof vi.fn> } {
+async function dispatchBeforeQuit(): Promise<{ preventDefault: ReturnType<typeof vi.fn> }> {
   const handler = hoisted.appHandlers.get('before-quit')?.[0];
   expect(handler).toBeTypeOf('function');
   const event = { preventDefault: vi.fn() };
   handler?.(event);
+  await Promise.resolve();
+  await Promise.resolve();
   return event;
 }
 
@@ -218,6 +237,7 @@ describe('main quit lifecycle coordination', () => {
     process.env.MATCHACLAW_E2E = '1';
     const failure = new Error('C:\\private\\runtime-host.exe token');
     hoisted.bootstrapMainApplicationMock.mockImplementationOnce(() => ({
+      ...hoisted.applicationMock,
       mainWindow: hoisted.mainWindowMock,
       ready: Promise.reject(failure),
       close: hoisted.closeApplicationMock,
@@ -235,7 +255,7 @@ describe('main quit lifecycle coordination', () => {
     hoisted.closeApplicationMock.mockReturnValue(new Promise<void>((resolve) => { resolveClose = resolve; }));
     processListeners = await importMainIndex();
 
-    const event = dispatchBeforeQuit();
+    const event = await dispatchBeforeQuit();
 
     expect(event.preventDefault).toHaveBeenCalledTimes(1);
     expect(hoisted.hostEventBusInstances[0]?.closeAll).toHaveBeenCalledTimes(1);
@@ -251,10 +271,10 @@ describe('main quit lifecycle coordination', () => {
     hoisted.closeApplicationMock.mockRejectedValue(failure);
     processListeners = await importMainIndex();
 
-    dispatchBeforeQuit();
+    await dispatchBeforeQuit();
     await vi.waitFor(() => expect(hoisted.electronAppMock.quit).toHaveBeenCalledTimes(1));
     expect(hoisted.loggerMock.warn).toHaveBeenCalledWith('Failed to close main application during quit:', failure);
-    const secondEvent = dispatchBeforeQuit();
+    const secondEvent = await dispatchBeforeQuit();
 
     expect(secondEvent.preventDefault).not.toHaveBeenCalled();
     expect(hoisted.closeApplicationMock).toHaveBeenCalledTimes(1);
@@ -266,8 +286,8 @@ describe('main quit lifecycle coordination', () => {
     hoisted.closeApplicationMock.mockReturnValue(new Promise<void>((resolve) => { resolveClose = resolve; }));
     processListeners = await importMainIndex();
 
-    const firstEvent = dispatchBeforeQuit();
-    const secondEvent = dispatchBeforeQuit();
+    const firstEvent = await dispatchBeforeQuit();
+    const secondEvent = await dispatchBeforeQuit();
 
     expect(firstEvent.preventDefault).toHaveBeenCalledTimes(1);
     expect(secondEvent.preventDefault).toHaveBeenCalledTimes(1);
@@ -276,7 +296,7 @@ describe('main quit lifecycle coordination', () => {
 
     resolveClose();
     await vi.waitFor(() => expect(hoisted.electronAppMock.quit).toHaveBeenCalledTimes(1));
-    const thirdEvent = dispatchBeforeQuit();
+    const thirdEvent = await dispatchBeforeQuit();
 
     expect(thirdEvent.preventDefault).not.toHaveBeenCalled();
     expect(hoisted.hostEventBusInstances[0]?.closeAll).toHaveBeenCalledTimes(1);

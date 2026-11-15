@@ -24,6 +24,8 @@ pub(crate) struct Bootstrap {
     app_version: String,
     app_log_dir: PathBuf,
     runtime_host_state_dir: PathBuf,
+    product_state_dir: PathBuf,
+    runtime_local_dir: PathBuf,
     world_postgres: Option<runtime_host::WorldPostgresConfig>,
     world_storage_targets: Vec<runtime_host::WorldPostgresConfig>,
     world_source_access: Option<runtime_host::WorldSourceAccessConfig>,
@@ -51,7 +53,7 @@ pub(crate) struct BootstrapParts {
 }
 
 impl Bootstrap {
-    pub(crate) fn into_parts(self) -> Result<BootstrapParts, BootstrapError> {
+    pub(crate) fn into_parts(self) -> Result<BootstrapParts, StartupError> {
         let state_dir =
             CanonicalStateDir::provision(&self.open_claw.state_dir).map_err(|_| BootstrapError)?;
         let runtime_host_state_dir =
@@ -63,8 +65,8 @@ impl Bootstrap {
         let metadata =
             GatewayClientMetadata::try_new(self.app_version, std::env::consts::OS.into())
                 .map_err(|_| BootstrapError)?;
-        let organization_store =
-            open_organization_store(&runtime_host_state_dir).map_err(|_| BootstrapError)?;
+        let organization_store = open_organization_store(&runtime_host_state_dir)
+            .map_err(StartupError::Organization)?;
 
         let verifier = CapabilityDecisionVerifier::try_new(&self.delivery_verification_key)
             .map_err(|_| BootstrapError)?;
@@ -110,6 +112,8 @@ impl Bootstrap {
                 open_claw_secret,
                 organization_store,
                 runtime_state_dir: runtime_host_state_dir,
+                product_state_dir: self.product_state_dir,
+                runtime_local_dir: self.runtime_local_dir,
                 world_postgres: self.world_postgres,
                 world_storage_targets: self.world_storage_targets,
                 world_source_access: self.world_source_access,
@@ -190,6 +194,8 @@ pub(crate) fn decode(mut input: Vec<u8>) -> Result<Bootstrap, BootstrapError> {
         app_version,
         app_log_dir: absolute(wire.app_log_dir)?,
         runtime_host_state_dir,
+        product_state_dir: absolute(wire.product_state_dir)?,
+        runtime_local_dir: absolute(wire.runtime_local_dir)?,
         world_postgres: wire.world_postgres.map(|value| {
             runtime_host::WorldPostgresConfig::new(value.storage_id, value.connection_string)
         }),
@@ -253,6 +259,8 @@ struct Wire {
     app_version: String,
     app_log_dir: String,
     runtime_host_state_dir: String,
+    product_state_dir: String,
+    runtime_local_dir: String,
     #[serde(default)]
     world_postgres: Option<WorldPostgresWire>,
     #[serde(default)]
@@ -414,6 +422,43 @@ fn runtime_secret() -> Result<String, BootstrapError> {
     let mut bytes = Zeroizing::new([0_u8; 48]);
     getrandom::fill(&mut *bytes).map_err(|_| BootstrapError)?;
     Ok(URL_SAFE_NO_PAD.encode(&*bytes))
+}
+
+pub(crate) enum StartupError {
+    Bootstrap(BootstrapError),
+    Organization(organization::StoreFault),
+}
+
+impl From<BootstrapError> for StartupError {
+    fn from(error: BootstrapError) -> Self {
+        Self::Bootstrap(error)
+    }
+}
+
+impl fmt::Display for StartupError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bootstrap(error) => error.fmt(formatter),
+            Self::Organization(error) => {
+                write!(formatter, "runtime-host organization startup failed: {error}")
+            }
+        }
+    }
+}
+
+impl fmt::Debug for StartupError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, formatter)
+    }
+}
+
+impl std::error::Error for StartupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Bootstrap(error) => Some(error),
+            Self::Organization(error) => Some(error),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]

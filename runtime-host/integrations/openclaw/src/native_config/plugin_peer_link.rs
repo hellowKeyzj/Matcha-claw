@@ -19,14 +19,7 @@ pub(crate) fn repair_channel_peer_link(
     }
     let target = extensions.join(plugin_id);
     let package = read_metadata_file(&target.join("package.json"), MAX_METADATA_BYTES)?;
-    let declares_host = ["peerDependencies", "dependencies"].iter().any(|key| {
-        package
-            .get(*key)
-            .and_then(|value| value.get("openclaw"))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|spec| !spec.is_empty())
-    });
-    if !declares_host {
+    if !declares_openclaw(&package) {
         return Ok(true);
     }
     // Installation and ownership failures above are fatal. Only host-link repair
@@ -55,6 +48,16 @@ pub(crate) fn repair_channel_peer_link(
         }
         Err(error) => Err(PluginReconcileError::Io(error)),
     }
+}
+
+pub(super) fn declares_openclaw(package: &serde_json::Map<String, serde_json::Value>) -> bool {
+    ["peerDependencies", "dependencies"].iter().any(|key| {
+        package
+            .get(*key)
+            .and_then(|value| value.get("openclaw"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|spec| !spec.is_empty())
+    })
 }
 
 fn link_error(error: PluginReconcileError) -> io::Error {

@@ -135,6 +135,29 @@ opt-level = 2
 [profile.dev.package.wasmtime-internal-cranelift]
 opt-level = 2
 
+# Keep diagnostics log sanitization and Deflate compression responsive in dev builds without
+# optimizing shared workspace dependencies like serde_json.
+[profile.dev.package.adler2]
+opt-level = 2
+
+[profile.dev.package.crc32fast]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.simd-adler32]
+opt-level = 2
+
+[profile.dev.package.zip]
+opt-level = 2
+
+[profile.dev.package.diagnostics]
+opt-level = 2
+
 [profile.release]
 opt-level = "s"
 lto = true

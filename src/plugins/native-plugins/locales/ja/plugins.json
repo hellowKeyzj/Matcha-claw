@@ -70,6 +70,8 @@
   "errors": {
     "loadFailed": "プラグインセンターの読み込みに失敗しました",
     "togglePluginFailed": "プラグイン有効化の切り替えに失敗しました",
+    "togglePluginUnconfirmed": "プラグインがオンかオフか確認できませんでした。",
+    "defaultsUnconfirmed": "プラグインのオン・オフ設定は保存されましたが、関連する設定が反映されたかはまだ確認できていません。",
     "restartFailed": "Runtime Host の再起動に失敗しました"
   }
 }

@@ -1,4 +1,3 @@
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { app } from 'electron';
 import type { HostEventBus } from '../../api/event-bus';
@@ -14,11 +13,9 @@ import { createRuntimeHostDeliveryIssuer, type RuntimeHostDeliveryIssuer } from 
 import { createParentCallbackReceiver, type ParentCallbackReceiver } from '../runtime-host-delivery/parent-callback';
 import { createProviderPrivateCredentialAdapter, migrateLegacyProviderPrivateAuth } from '../providers/private-auth';
 import { startPrivateCredentialResolver, type PrivateCredentialResolver } from '../../api/private-credentials';
+import { getProductStateDir } from '../../utils/paths';
 
 const isE2EMode = process.env.MATCHACLAW_E2E === '1';
-const legacyRuntimeHostDataDir = process.env.MATCHACLAW_RUNTIME_HOST_DATA_DIR?.trim()
-  || process.env.OPENCLAW_CONFIG_DIR?.trim()
-  || join(homedir(), '.openclaw');
 const e2eStartupOutcomeKey = '__matchaclawE2EStartupOutcome';
 
 type E2EProcess = typeof process & {
@@ -143,13 +140,15 @@ function runtimeHostLaunchEnvironment(): Readonly<Record<string, string>> {
 }
 
 function providerStoreMigrationEnvironment(): Readonly<Record<string, string>> {
+  // This root selects legacy import inputs; canonical stores still use productStateDir.
+  const root = process.env.MATCHACLAW_RUNTIME_HOST_DATA_DIR?.trim() || getProductStateDir();
   return {
     MATCHACLAW_RUNTIME_HOST_PROVIDER_STORE_FILE: process.env.MATCHACLAW_RUNTIME_HOST_PROVIDER_STORE_FILE
-      || join(legacyRuntimeHostDataDir, 'matchaclaw-provider-accounts.json'),
+      || join(root, 'matchaclaw-provider-accounts.json'),
     MATCHACLAW_RUNTIME_HOST_PROVIDER_MODELS_STORE_FILE: process.env.MATCHACLAW_RUNTIME_HOST_PROVIDER_MODELS_STORE_FILE
-      || join(legacyRuntimeHostDataDir, 'matchaclaw-provider-models.json'),
+      || join(root, 'matchaclaw-provider-models.json'),
     MATCHACLAW_RUNTIME_HOST_CAPABILITY_ROUTING_STORE_FILE: process.env.MATCHACLAW_RUNTIME_HOST_CAPABILITY_ROUTING_STORE_FILE
-      || join(legacyRuntimeHostDataDir, 'matchaclaw-capability-routing.json'),
+      || join(root, 'matchaclaw-capability-routing.json'),
   };
 }
 

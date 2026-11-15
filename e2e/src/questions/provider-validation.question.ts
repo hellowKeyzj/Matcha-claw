@@ -26,14 +26,22 @@ export const ProviderValidationKeyCount = () => ProviderValidationPage.apiKeys.c
 export const ProviderValidationKeyType = () => Attribute.called('type').of(ProviderValidationPage.apiKey);
 export const ProviderValidationKeyValue = () => Value.of(ProviderValidationPage.apiKey);
 export const ProviderValidationKeyLabelCount = () => ProviderValidationPage.apiKeyLabels.count();
-export const ProviderValidationSavedModelValue = () => Value.of(ProviderValidationPage.modelInputs(ProviderValidationLabel()).first());
+export const ProviderValidationSavedModelValue = () => Value.of(ProviderValidationPage.modelInputs.first());
+export const ProviderValidationSavedModelSummary = () => Text.of(ProviderValidationPage.modelSummary(ProviderValidationLabel()));
+export const ProviderValidationSavedModelCount = () => ProviderValidationPage.modelInputs.count();
+export const ProviderValidationChatIsSelected = () => Attribute.called('aria-pressed').of(ProviderValidationPage.lastModelChat);
 export const ProviderValidationBodyText = () => Text.of(ProviderValidationPage.body);
-export const ProviderValidationInvalidKeyIsVisible = () => ProviderValidationPage.invalidKey.isVisible();
-export const ProviderValidationSubmissionHasSettled = () => Question.about('the provider form closed or a product add failure is visible', async actor =>
-  !(await actor.answer(ProviderValidationPage.dialog.isVisible())) || await actor.answer(ProviderValidationPage.addFailure.isVisible()),
+export const ProviderValidationInvalidKeyIsVisible = () => Question.about('the unified form has exactly the empty API key error', async actor => {
+  if (await actor.answer(ProviderValidationPage.formErrors.count()) !== 1) return false;
+  const error = await actor.answer(Text.of(ProviderValidationPage.invalidKey));
+  return error === '无效的 API 密钥' || error === 'Invalid API key';
+});
+export const ProviderValidationSubmissionHasSettled = () => Question.about('the unified provider form closed or retained a product validation error', async actor =>
+  await actor.answer(ProviderValidationPage.dialogs.count()) === 0 || await actor.answer(ProviderValidationPage.formErrors.count()) > 0,
 );
-export const ProviderValidationDuplicateWasRejected = () => Question.about('the duplicate model ID has the exact validation error', async actor => {
+export const ProviderValidationDuplicateWasRejected = () => Question.about('the duplicate model ID has the exact unified form validation error', async actor => {
+  if (await actor.answer(ProviderValidationPage.formErrors.count()) !== 1) return false;
   const modelId = await actor.answer(ProviderValidationModelId());
-  const error = await actor.answer(Text.of(ProviderValidationPage.modelError(ProviderValidationLabel())));
+  const error = await actor.answer(Text.of(ProviderValidationPage.invalidKey));
   return error === `模型 ID "${modelId}" 重复` || error === `Model ID "${modelId}" appears twice`;
 });

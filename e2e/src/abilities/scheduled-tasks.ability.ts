@@ -1,14 +1,15 @@
 import { Ability } from '@serenity-js/core';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { UseElectron } from './use-electron.ability.js';
 
 const endpoint = { kind: 'native-runtime', runtimeAdapterId: 'openclaw', runtimeInstanceId: 'local' } as const;
 const scope = { kind: 'runtime-instance', endpoint } as const;
-const jobsPath = `/api/cron/jobs?scope=${encodeURIComponent(JSON.stringify(scope))}`;
+type ScheduledRuntime = 'openclaw' | 'matcha-agent';
+const jobsPath = (runtimeAdapterId: ScheduledRuntime) => `/api/cron/jobs?scope=${encodeURIComponent(JSON.stringify({ ...scope, endpoint: { ...endpoint, runtimeAdapterId } }))}`;
 const privateFields = /(?:authorization|bearer|token|secret|apiKey|password|configDir|workspaceDir|sessionKey|sourcePath)/i;
 const privateCanary = 'cron-e2e-private-canary';
-type ScheduledJob = { id: string; name: string; message: string; enabled: boolean; schedule: { kind: string; at?: string; expr?: string }; delivery?: { mode: string }; lastRun?: { time: string; success: boolean }; runningAt?: string };
+type ScheduledJob = { id: string; name: string; message: string; enabled: boolean; systemManaged: boolean; schedule: { kind: string; at?: string; expr?: string }; delivery?: { mode: string }; lastRun?: { time: string; success: boolean }; runningAt?: string };
 type TriggerCall = { callId: string; module: string; command: string; status: string; revision: number; detail: { jobId?: string; runId?: string; outcome?: string; executionStatus?: string } };
 
 function record(value: unknown): Record<string, unknown> {
@@ -64,6 +65,29 @@ export class ScheduledTasks extends Ability {
     const jobs = await this.waitForSnapshot(() => true);
     if (jobs.some(job => job.name === this.initialName || job.name === this.updatedName)) throw new Error('Scheduled-task UUID is not independent');
     this.originalJobIds = new Set(jobs.map(job => job.id));
+  }
+
+  async readDraftInventory() {
+    const { jobIds, requestedAt, receivedAt, sha256 } = await this.readInventory('openclaw');
+    return { requestedAt, receivedAt, jobIds, sha256 };
+  }
+
+  async readScheduledInventory(runtime: ScheduledRuntime) {
+    const read = await this.readInventory(runtime);
+    const jobs = read.jobs.map(({ id, enabled, systemManaged, runningAt, lastRun }) => {
+      if (typeof systemManaged !== 'boolean' || (runningAt !== undefined && !Number.isFinite(Date.parse(runningAt)))
+        || (lastRun !== undefined && typeof lastRun.success !== 'boolean')) throw new Error('Public Cron job has an invalid status');
+      return { id, enabled, systemManaged, runningAt: runningAt ?? null, lastRunSucceeded: lastRun?.success ?? null };
+    });
+    if (new Set(read.jobIds).size !== jobs.length) throw new Error('Public Cron inventory repeats a job ID');
+    return { requestedAt: read.requestedAt, receivedAt: read.receivedAt, jobIds: read.jobIds, sha256: read.sha256, jobs };
+  }
+
+  private async readInventory(runtime: ScheduledRuntime) {
+    const requestedAt = Date.now();
+    const jobs = await this.waitForSnapshot(() => true, runtime);
+    const ordered = jobs.slice().sort((left, right) => left.id.localeCompare(right.id));
+    return { requestedAt, receivedAt: Date.now(), jobIds: ordered.map(job => job.id), sha256: createHash('sha256').update(JSON.stringify(ordered)).digest('hex'), jobs };
   }
 
   markSubmission(operation: 'create' | 'update' | 'toggle' | 'delete'): void {
@@ -237,10 +261,11 @@ export class ScheduledTasks extends Ability {
     throw new Error('Cron call correlation exceeded its bounded 4000-record lookup');
   }
 
-  private async waitForSnapshot(predicate: (jobs: ScheduledJob[]) => boolean): Promise<ScheduledJob[]> {
+  private async waitForSnapshot(predicate: (jobs: ScheduledJob[]) => boolean, runtime: ScheduledRuntime = 'openclaw'): Promise<ScheduledJob[]> {
     const deadline = Date.now() + 30_000;
+    const path = jobsPath(runtime);
     while (Date.now() < deadline) {
-      const reply = await this.electron.fetchHostApi({ method: 'GET', path: jobsPath, timeoutMs: 3_000 });
+      const reply = await this.electron.fetchHostApi({ method: 'GET', path, timeoutMs: 3_000 });
       if (!reply.ok || reply.data.status !== 200 || !reply.data.ok) throw new Error(`Cron provider precondition failed: ${reply.ok ? `HTTP ${reply.data.status}` : `IPC ${reply.error.code}`}`);
       if (privateFields.test(JSON.stringify(reply)) || JSON.stringify(reply).includes(privateCanary)) throw new Error('Public Cron snapshot exposed a forbidden field or private canary');
       const body = record(reply.data.json);

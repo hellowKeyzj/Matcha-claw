@@ -13,7 +13,7 @@ use sessions_module::{
     },
     question::{
         PendingQuestionsCommand, PendingQuestionsOutcome, QuestionAvailability, QuestionDelivery,
-        QuestionTarget, SessionQuestionCommand, SessionQuestionOutcome,
+        QuestionReceipt, QuestionTarget, SessionQuestionCommand, SessionQuestionOutcome,
     },
 };
 
@@ -50,22 +50,34 @@ pub(super) async fn answer(
     if command.validate().is_err() {
         return SessionQuestionOutcome::rejected();
     }
-    if let Err(error) =
-        rpc::bound(client, &command.identity, Some(&command.target.session_id)).await
-    {
-        return question_failure(error, &command.target, false);
+    let result = async {
+        rpc::bound(client, &command.identity, Some(&command.target.session_id))
+            .await
+            .map_err(|failure| native::ResponseFailure {
+                failure,
+                attempted: false,
+                receipt: None,
+            })?;
+        native::respond_to_question(client, command.target.clone(), command.answer).await
     }
-    match native::respond_to_question(client, command.target.clone(), command.answer).await {
+    .await;
+    match result {
         Ok(receipt) => SessionQuestionOutcome::Responded { receipt },
-        Err(error) => question_failure(error.failure, &command.target, error.attempted),
+        Err(error) => question_failure(
+            error.failure,
+            &command.target,
+            error.attempted,
+            error.receipt,
+        ),
     }
 }
 fn question_failure(
     error: Failure,
     target: &QuestionTarget,
     attempted: bool,
+    receipt: Option<QuestionReceipt>,
 ) -> SessionQuestionOutcome {
-    let receipt = error.data().and_then(|data| native::receipt(data, target));
+    let receipt = receipt.or_else(|| error.data().and_then(|data| native::receipt(data, target)));
     let response_attempt_delivery = if !attempted {
         Some(QuestionDelivery::NotSent)
     } else {

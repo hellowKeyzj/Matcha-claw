@@ -338,7 +338,7 @@ pub(in crate::composition::host) struct RuntimeOwnerInput {
     pub(in crate::composition::host) world_native: super::super::ports::world_native::Verifiers,
     pub(in crate::composition::host) world_investigation: super::super::ports::world_investigation::HostWorldInvestigation,
     pub(in crate::composition::host) verifier: crate::module_registry::CapabilityVerifier,
-    pub(in crate::composition::host) diagnostics_state_root: CanonicalStateDir,
+    pub(in crate::composition::host) product_state_root: CanonicalStateDir,
     pub(in crate::composition::host) runtime_host_mcp_executable: std::path::PathBuf,
     pub(in crate::composition::host) runtime_host_mcp_state_dir: std::path::PathBuf,
     pub(in crate::composition::host) provider_cascade: provider_module::ProviderCascade,
@@ -378,7 +378,7 @@ pub(in crate::composition::host) fn spawn_runtime_owners(
         world_native,
         world_investigation,
         verifier,
-        diagnostics_state_root,
+        product_state_root,
         runtime_host_mcp_executable,
         runtime_host_mcp_state_dir,
         provider_cascade,
@@ -444,7 +444,7 @@ pub(in crate::composition::host) fn spawn_runtime_owners(
     let (security, security_task) = security::spawn_owner(
         &owner_runtime_system,
         security::SecurityOwnerInput {
-            state_dir: diagnostics_state_root.as_path().to_path_buf(),
+            state_dir: product_state_root.as_path().to_path_buf(),
             runtime_directory: runtime_directory.clone(),
         },
     )
@@ -461,7 +461,7 @@ pub(in crate::composition::host) fn spawn_runtime_owners(
     let (connector, connector_task) = connectors::spawn_owner(
         &owner_runtime_system,
         connectors::ConnectorOwnerInput {
-            state_dir: diagnostics_state_root.as_path().to_path_buf(),
+            state_dir: product_state_root.as_path().to_path_buf(),
             runtime_directory: runtime_directory.clone(),
             runtime_host_mcp_executable,
             runtime_host_mcp_state_dir,
@@ -473,7 +473,7 @@ pub(in crate::composition::host) fn spawn_runtime_owners(
     let (settings, settings_task) = settings::spawn_owner(
         &owner_runtime_system,
         settings::SettingsOwnerInput {
-            state_dir: diagnostics_state_root.as_path().to_path_buf(),
+            state_dir: product_state_root.as_path().to_path_buf(),
             runtime_directory: runtime_directory.clone(),
         },
     )
@@ -490,7 +490,7 @@ pub(in crate::composition::host) fn spawn_runtime_owners(
     let provider_module = provider_module
         .with_call_recorder(calls.clone())
         .with_recovery_store(provider_module::ProviderRecoveryStore::new(
-            diagnostics_state_root.as_path(),
+            product_state_root.as_path(),
         ));
     let provider_handle = provider_module.handle().clone();
 
@@ -514,6 +514,7 @@ pub(in crate::composition::host) fn spawn_runtime_owners(
     let session_terminal = Arc::new(
         super::super::ports::organization::OrganizationSessionTerminal::start(
             organization_handle.clone(),
+            runtime_directory.clone(),
             runtime_observation.sink(),
         ),
     );
@@ -546,6 +547,8 @@ pub(in crate::composition::host) fn spawn_runtime_owners(
     let session_handle = session_module.handle().clone();
     session_terminal.bind_repair_session(super::super::ports::organization::repair_port(
         session_handle.clone(),
+        organization_handle.clone(),
+        runtime_directory.clone(),
     ));
 
     let (board, board_task) = board::spawn_owner(
@@ -611,6 +614,10 @@ pub(in crate::composition::host) fn spawn_runtime_owners(
         workspace::WorkspaceOwnerInput {
             admission: admission.clone(),
             runtime_directory: runtime_directory.clone(),
+            team_runs: Arc::new(super::super::ports::TeamRunFiles::new(
+                organization_handle.clone(),
+                runtime_directory.clone(),
+            )),
         },
     );
     let vector_index =
@@ -648,6 +655,7 @@ pub(in crate::composition::host) fn spawn_runtime_owners(
         Arc::clone(&admission),
         session_handle.clone(),
         Arc::clone(&runtime_directory),
+        organization_handle.clone(),
     ));
     let team_run_coordinator_handle = organization_runtime.start_coordinator(
         organization::TeamRunCoordinatorInput {

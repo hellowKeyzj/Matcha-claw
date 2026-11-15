@@ -21,7 +21,7 @@
 import { createRequire } from 'node:module';
 import { promisify } from 'node:util';
 import { chmod, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { homedir } from 'node:os';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { larkLogger } from './lark-logger';
@@ -125,7 +125,11 @@ const darwinBackend: KeychainBackend = {
 // Storage path: ${XDG_DATA_HOME:-~/.local/share}/openclaw-feishu-uat/
 // ---------------------------------------------------------------------------
 
-const LINUX_UAT_DIR = join(process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share'), 'openclaw-feishu-uat');
+const managedUatDir = process.env.MATCHA_LARK_UAT_DIR;
+if (managedUatDir !== undefined && (!isAbsolute(managedUatDir) || managedUatDir.includes('\0'))) {
+  throw new Error('MATCHA_LARK_UAT_DIR must be an absolute directory path');
+}
+const LINUX_UAT_DIR = managedUatDir ?? join(process.env.XDG_DATA_HOME || join(homedir(), '.local', 'share'), 'openclaw-feishu-uat');
 const MASTER_KEY_PATH = join(LINUX_UAT_DIR, 'master.key');
 const MASTER_KEY_BYTES = 32; // AES-256
 const IV_BYTES = 12; // GCM recommended
@@ -231,7 +235,7 @@ const linuxBackend: KeychainBackend = {
 // Storage path: %LOCALAPPDATA%\openclaw-feishu-uat\
 // ---------------------------------------------------------------------------
 
-const WIN32_UAT_DIR = join(
+const WIN32_UAT_DIR = managedUatDir ?? join(
   process.env.LOCALAPPDATA ?? join(process.env.USERPROFILE ?? homedir(), 'AppData', 'Local'),
   KEYCHAIN_SERVICE,
 );

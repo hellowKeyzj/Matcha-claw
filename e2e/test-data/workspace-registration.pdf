@@ -1,0 +1,79 @@
+%PDF-1.3
+%‚„œ”
+1 0 obj
+<<
+/Producer (pypdf)
+/Title (Tea workshop registration)
+>>
+endobj
+2 0 obj
+<<
+/Type /Pages
+/Count 1
+/Kids [ 4 0 R ]
+>>
+endobj
+3 0 obj
+<<
+/Type /Catalog
+/Pages 2 0 R
+>>
+endobj
+4 0 obj
+<<
+/Type /Page
+/Resources <<
+/Font <<
+/F1 <<
+/Type /Font
+/Subtype /Type1
+/BaseFont /Helvetica
+>>
+>>
+>>
+/MediaBox [ 0.0 0.0 360 280 ]
+/Contents 5 0 R
+/Parent 2 0 R
+>>
+endobj
+5 0 obj
+<<
+/Length 576
+>>
+stream
+q
+0.95 0.97 0.96 rg 20 23 320 234 re f
+0.10 0.20 0.17 rg
+BT /F1 23 Tf 38 217 Td (Tea workshop registration) Tj ET
+BT /F1 11 Tf 38 196 Td (Saturday, 12 December 2026) Tj ET
+0.11765 0.6 0.39608 rg 38 112 130 72 re f
+0.80392 0.25490 0.50196 rg 192 112 130 72 re f
+1 1 1 rg
+BT /F1 17 Tf 52 149 Td (Morning) Tj ET
+BT /F1 11 Tf 52 131 Td (10:00 - 11:30) Tj ET
+BT /F1 17 Tf 206 149 Td (Afternoon) Tj ET
+BT /F1 11 Tf 206 131 Td (14:00 - 15:30) Tj ET
+0.10 0.20 0.17 rg
+BT /F1 11 Tf 38 83 Td (Meet at the tea studio.) Tj ET
+BT /F1 10 Tf 38 42 Td (Bring your registration slip.) Tj ET
+Q
+
+endstream
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000015 00000 n 
+0000000089 00000 n 
+0000000148 00000 n 
+0000000197 00000 n 
+0000000378 00000 n 
+trailer
+<<
+/Size 6
+/Root 3 0 R
+/Info 1 0 R
+>>
+startxref
+1005
+%%EOF

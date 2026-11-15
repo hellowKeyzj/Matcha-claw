@@ -4,6 +4,9 @@ import { messageParts, resolveMessagePartRenderer } from '@/plugins/message-rend
 import { Suspense, useCallback, useEffect, useMemo, useState, memo, useReducer, type ReactNode } from 'react';
 import { useReplyDuration, type ReplyTiming } from '@/plugins/chat/reply-timing';
 import { useTranslation } from 'react-i18next';
+import i18next from 'i18next';
+import { toast } from 'sonner';
+import { refreshVideoTask } from '@/plugins/chat/video-tasks';
 import type { ChatAssistantTurnItem } from '@/plugins/message-rendering/chat-render-item-model';
 import { buildAssistantTurnView } from '@/plugins/chat/assistant-turn-view';
 import { buildToolGroupPlan } from '@/plugins/chat/tool-group-plan';
@@ -29,6 +32,7 @@ import { isOpenClawSurfaceSessionIdentity } from '@/types/openclaw-runtime-surfa
 import { openChatRuntimeSurface, type ChatRuntimeSurfaceDescriptor } from '@/plugins/surfaces/chat/runtime-surfaces';
 import { useArtifactRefExtractor } from '@/plugins/chat/artifact-paths';
 import { getSessionTextModel } from '@/plugins/chat/store/session-presentation';
+import { useMessageTagEnvironment } from '@/plugins/message-rendering/message-tag-environment';
 import type { WorkspaceFileContext } from '@/lib/host-api';
 import { isSessionTraceEnabled, logSessionTrace, summarizeIdentifier, summarizeRenderItem, summarizeSessionIdentity, summarizeText } from '@/lib/session-trace';
 import { validateSessionIdentity, type SessionIdentity } from '@/types/desktop/runtime-address';
@@ -169,18 +173,27 @@ export const ChatAssistantTurn = memo(function ChatAssistantTurn({
 
   const partRenderers = useContributions(messageParts);
   const textModel = getSessionTextModel(sessionIdentity);
+  const tagEnvironment = useMessageTagEnvironment();
   const resolvedToolSlots = useMemo(() => toolSlots ?? buildToolGroupPlan([item]).get(item.key), [item, toolSlots]);
-  const view = useMemo(() => projectedView ?? buildAssistantTurnView(item, showThinking, textModel.assistant, resolvedToolSlots),
-    [projectedView, item, showThinking, textModel, resolvedToolSlots]);
-  const { segments, attachedFiles, messageRenderTextByKey, pendingMode, plainText, visible } = view;
+  const view = useMemo(() => projectedView ?? buildAssistantTurnView(item, showThinking, textModel.assistant, resolvedToolSlots, tagEnvironment),
+    [projectedView, item, showThinking, textModel, resolvedToolSlots, tagEnvironment]);
+  const { segments, attachedFiles, messageRenderTextByKey, tagViews, projectMessageText, pendingMode, plainText, visible } = view;
   const hasContentSegments = segments.length > 0;
-  const toolSessionIdentity = sessionIdentity && !validateSessionIdentity(sessionIdentity)
+  const toolSessionIdentity = useMemo(() => sessionIdentity && !validateSessionIdentity(sessionIdentity)
     && item.sessionKey === sessionIdentity.sessionKey
-    && (item.agentId === undefined || item.agentId === sessionIdentity.agentId) ? sessionIdentity : undefined;
+    && (item.agentId === undefined || item.agentId === sessionIdentity.agentId)
+    ? Object.freeze({ ...sessionIdentity, endpoint: Object.freeze({ ...sessionIdentity.endpoint }) }) : undefined,
+  [sessionIdentity, item.sessionKey, item.agentId]);
+  const onRefreshMediaTask = useMemo(() => toolSessionIdentity && isOpenClawSurfaceSessionIdentity(toolSessionIdentity)
+    ? async (taskId: string): Promise<void> => {
+      const result = await refreshVideoTask(toolSessionIdentity, taskId);
+      if ('errorCode' in result) throw new Error(i18next.t(`chat:videoTask.${result.errorCode}`));
+      if (result.status === 'queued' || result.status === 'running') toast.message(i18next.t('chat:videoTask.stillRunning'));
+    } : undefined, [toolSessionIdentity]);
 
   const rawPlainText = getAssistantTurnPlainText(item);
   const extractArtifactRefs = useArtifactRefExtractor();
-  const messageFileRefs = useMemo(() => extractArtifactRefs(rawPlainText).filter((file) => file.filePath), [extractArtifactRefs, rawPlainText]);
+  const messageFileRefs = useMemo(() => extractArtifactRefs(plainText).filter((file) => file.filePath), [extractArtifactRefs, plainText]);
   const markdownAttachedFiles = useMemo(() => [
     ...attachedFiles,
     ...segments.flatMap((segment) => segment.kind === 'media'
@@ -233,6 +246,8 @@ export const ChatAssistantTurn = memo(function ChatAssistantTurn({
               itemKey={item.key}
               createdAt={item.createdAt}
               renderText={messageRenderTextByKey.get(segment.key)}
+              tagView={tagViews.get(segment.key)}
+              projectText={segment.kind === 'message' && segment.largeText ? (text, complete) => projectMessageText(segment.key, text, complete) : undefined}
               attachedFiles={markdownAttachedFiles}
               isStreaming={isStreaming}
               showThinking={showThinking}
@@ -250,6 +265,7 @@ export const ChatAssistantTurn = memo(function ChatAssistantTurn({
               onOpenToolSurface={openToolSurface}
               onRuntimeSendMessage={onRuntimeSendMessage}
               onRuntimeOpenLink={onRuntimeOpenLink}
+              onRefreshMediaTask={onRefreshMediaTask}
             />
           </Suspense>
         </div>

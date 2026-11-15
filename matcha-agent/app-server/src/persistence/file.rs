@@ -24,6 +24,20 @@ pub async fn atomic_write(path: &Path, bytes: &[u8]) -> rpc::Result<()> {
     .map_err(worker_error)?
 }
 
+/// Streams a native file rewrite through the same permission-preserving,
+/// durable replacement and unknown-commit handling as atomic_write.
+pub(crate) async fn atomic_rewrite(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()> + Send + 'static,
+) -> rpc::Result<()> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || {
+        platform::write_path_with(&path, write).map_err(Failure::project)
+    })
+    .await
+    .map_err(worker_error)?
+}
+
 /// Commits relative to the held directory, including on systems without /proc.
 #[cfg(unix)]
 pub async fn atomic_write_at(

@@ -1,0 +1,58 @@
+import type { Answerable } from '@serenity-js/core';
+import { By, PageElement } from '@serenity-js/web';
+
+const main = PageElement.located(By.css('main'));
+const confirmation = main.element(By.role('region', { name: /^(待确认的插件包|Plugin package to confirm)$/ }));
+const item = (index: number) => main.element(By.xpath(`(.//section[@aria-label]/ul/li)[${index + 1}]`));
+const itemTitle = 'button[id*="-plugin-"]:not([aria-haspopup])';
+
+export const ApplicationPluginPage = {
+  navigation: PageElement.located(By.css('aside a[href="#/applications"]')),
+  add: main.element(By.role('button', { name: /^(添加插件|Add plugin|プラグインを追加|Добавить плагин)$/ })),
+  make: PageElement.located(By.role('menuitem', { name: /^(让 Agent 制作|Ask an agent to build|エージェントに作成を依頼|Поручить создание агенту)$/ })),
+  search: main.element(By.role('searchbox', { name: /^(搜索已安装插件|Search installed plugins|インストール済みプラグインを検索|Поиск установленных плагинов)$/ })),
+  refresh: main.element(By.role('button', { name: /^(刷新插件列表|Refresh plugin list|プラグイン一覧を更新|Обновить список плагинов)$/ })),
+  heading: main.element(By.css('h1')),
+  installedCount: main.element(By.css('section[aria-label] > div > h2 > span')),
+  items: main.elements(By.css('section[aria-label] > ul > li')),
+  itemTitle: (index: number) => item(index).element(By.css(itemTitle)),
+  itemDescription: (index: number) => item(index).elements(By.css('p')),
+  itemMetadata: (index: number) => item(index).elements(By.css('div.mt-3.flex.flex-wrap > span:not([aria-hidden])')),
+  itemLinks: (index: number) => item(index).elements(By.css('a')),
+  back: main.element(By.role('button', { name: /^(返回插件列表|Back to plugin list|プラグイン一覧に戻る|Назад к списку плагинов)$/ })),
+  detailOrigin: main.element(By.css('dl > div:nth-child(2) dd')),
+  detailDescription: main.elements(By.css('h2 + p')),
+  detailCapabilities: main.elements(By.css('section.border-t ul > li')),
+  noMatches: main.elements(By.role('heading', { level: 3, name: /^(未找到匹配的插件|No matching plugins|一致するプラグインはありません|Подходящие плагины не найдены)$/ })),
+  clearSearch: main.element(By.role('button', { name: /^(清除搜索|Clear search|検索をクリア|Очистить поиск)$/ })),
+  focusedTitles: main.elements(By.css(`section[aria-label] > ul > li ${itemTitle}:focus`)),
+  focusedSearch: main.elements(By.css('input[type="search"]:focus')),
+  update: main.element(By.role('button', { name: /^(更新插件|Update plugin)$/ })),
+  import: main.element(By.role('button', { name: /^(导入插件|Import plugin)$/ })),
+  cancel: main.element(By.role('button', { name: /^(取消|Cancel)$/ })),
+  confirmDisable: main.element(By.role('button', { name: /^(停用插件|Disable plugin)$/ })),
+  confirmUninstall: main.element(By.role('button', { name: /^(卸载插件|Uninstall plugin)$/ })),
+  confirmRollback: main.element(By.role('button', { name: /^(恢复上一版|Restore previous version)$/ })),
+  restorePrevious: PageElement.located(By.role('menuitem', { name: /^(恢复 v1\.0\.0|Restore v1\.0\.0)$/ })),
+  rollbackOptions: PageElement.located(By.css('body')).elements(By.role('menuitem', { name: /^(恢复 v|Restore v)/ })),
+  rollbackTarget: confirmation.element(By.role('heading', { level: 3 })),
+  replacement: main.element(By.xpath('.//p[starts-with(normalize-space(.),"替换同 ID 插件") or starts-with(normalize-space(.),"Replaces the plugin with the same ID")]')),
+  confirmation,
+  confirmations: main.elements(By.role('region', { name: /^(待确认的插件包|Plugin package to confirm)$/ })),
+  confirmationName: confirmation.element(By.role('heading', { level: 2 })),
+  confirmationVersion: confirmation.element(By.css('h2 + p')),
+  confirmationId: confirmation.element(By.css('p.font-mono')),
+  detailId: main.element(By.css('dl > div.col-span-2 dd')),
+  detailVersion: main.element(By.css('dl > div:first-child dd')),
+  detailName: main.element(By.role('heading', { level: 2 })),
+  enabled: main.element(By.role('switch')),
+  more: main.element(By.xpath('.//h2/parent::div/parent::div/button[@aria-haspopup="menu"]')),
+  menus: PageElement.located(By.css('body')).elements(By.role('menu')),
+  closeApplication: main.element(By.css('[role="tablist"] button[aria-label]')),
+  uninstall: PageElement.located(By.role('menuitem', { name: /^(卸载插件|Uninstall plugin)$/ })),
+  open: main.element(By.role('link', { name: /^(打开应用|Open application)$/ })),
+  named: (name: Answerable<string>) => main.elements(By.role('button', { name, exact: true })),
+  plugin: (name: Answerable<string>) => main.element(By.role('button', { name, exact: true })),
+  errors: main.elements(By.role('alert')),
+  frames: main.elements(By.css('iframe')),
+};

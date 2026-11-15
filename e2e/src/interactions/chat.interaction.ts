@@ -30,8 +30,9 @@ export const ExpandSessionBuckets = () => Interaction.where('#actor expands only
 
 export const PrepareWorkspaceAgent = () => Interaction.where('#actor records existing Agent IDs and chooses a unique name', async actor => {
   const previousIds = await actor.answer(Text.ofAll(AgentPage.ids));
-  const name = UseChat.as(actor).prepareWorkspaceAgent(previousIds);
-  await notes<{ workspaceAgentName: string }>().set('workspaceAgentName', name).performAs(actor);
+  const prepared = await UseChat.as(actor).prepareWorkspaceAgent(previousIds);
+  await notes<{ workspaceAgentName: string }>().set('workspaceAgentName', prepared.name).performAs(actor);
+  await notes<{ workspaceAgentModel: string }>().set('workspaceAgentModel', prepared.model).performAs(actor);
 });
 
 export const SubmitWorkspaceAgent = () => Interaction.where('#actor submits Workspace Agent creation exactly once', async actor => {

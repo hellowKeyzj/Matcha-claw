@@ -3,8 +3,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use futures_util::future::BoxFuture;
 use platform::mcp::arguments;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
 
 use super::{
     design::DesignOperation,
@@ -13,14 +15,237 @@ use super::{
 use crate::{
     ApprovalDecision, EvidenceId, EvidenceRecord, EvidenceReference, EvidenceReferenceKind,
     GraphPatchOperation, GraphRunId, OrganizationHandle, RecordOutcome, RequestAdmissionClosed,
-    RoleSessionIdentityResolver, TeamDecisionCommand, TeamDecisionType, TeamGraphContextQuery,
-    TeamGraphContextResult, TeamGraphContextView, TeamId, TeamNodeEvent, TeamNodeEventOutcome,
-    TeamNodeEventProducer,
+    RoleSessionIdentityResolver, TeamDecisionCommand, TeamDecisionType,
+    TeamGraphContextQuery, TeamGraphContextResult, TeamGraphContextView, TeamId, TeamNodeEvent,
+    TeamNodeEventOutcome, TeamNodeEventProducer,
     run::{
         approval::{HumanDecisionCommand, HumanDecisionOutcome},
         event::OpaqueId,
     },
 };
+
+use crate::store::{BoundTeamMcpMutation, BoundTeamMcpOutcome};
+
+pub(crate) async fn execute_bound(
+    owner: &OrganizationHandle,
+    name: &str,
+    args: Value,
+    invocation: crate::TeamMcpInvocation,
+    resolver: Arc<dyn RoleSessionIdentityResolver>,
+) -> Result<Value, RequestAdmissionClosed> {
+    use crate::TeamToolScope;
+    let Some(mut args) = args.as_object().cloned() else {
+        return Ok(invalid());
+    };
+    let allowed: &[&str] = match name {
+        "team_graph_context" => &["view"],
+        "team_graph_patch" => &["operations", "expectedGraphVersion"],
+        "team_node_event" => &["event", "approvalAction", "summary", "risk", "artifactIds"],
+        "team_approval_resolve" => &["approvalId", "decision", "note"],
+        "team_run_decision_submit" => &["stageId", "decision", "note"],
+        "team_evidence_record" => &["reference", "label"],
+        _ => return Ok(invalid()),
+    };
+    if let Err(error) = require_exact_keys(&args, allowed) {
+        return Ok(error);
+    }
+    let binding = &invocation.binding;
+    match (name, &binding.scope) {
+        ("team_graph_patch", TeamToolScope::Observation)
+        | (
+            "team_node_event" | "team_evidence_record",
+            TeamToolScope::Observation | TeamToolScope::Design { .. },
+        ) => {
+            return Ok(bound_rejected(crate::StoreFault::InvalidFacts));
+        }
+        ("team_graph_context", TeamToolScope::Observation)
+            if args.get("view").and_then(Value::as_str) != Some("graph_summary") =>
+        {
+            return Ok(invalid_field(
+                "view",
+                "Observation permits only graph_summary.",
+            ));
+        }
+        ("team_graph_context", TeamToolScope::Design { .. })
+            if args.get("view").and_then(Value::as_str) == Some("run_prompts") =>
+        {
+            return Ok(invalid_field(
+                "view",
+                "Use graph_summary or current_node to read the current design.",
+            ));
+        }
+        _ => {}
+    }
+    if let Err(error) = owner
+        .validate_team_mcp_invocation(invocation.clone(), resolver.clone())
+        .await?
+    {
+        return Ok(bound_rejected(error));
+    }
+    let Some(now) = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|time| u64::try_from(time.as_millis()).ok())
+    else {
+        return Ok(rejected());
+    };
+    // Identity is native-call based, not payload based: transport replays reuse it, new calls do not.
+    let mut digest = Sha256::new();
+    for part in [
+        binding.request_id.as_str(),
+        binding.team_id.as_str(),
+        binding.run_id.as_str(),
+        name,
+        invocation.tool_call_id.as_str(),
+    ] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    let operation_id = format!("tmcp-{:x}", digest.finalize());
+    args.insert("runId".to_owned(), json!(binding.run_id));
+    match name {
+        "team_graph_context" | "team_graph_patch" => {
+            args.insert("teamId".to_owned(), json!(binding.team_id));
+            match &binding.scope {
+                TeamToolScope::Design {
+                    design_epoch,
+                    prompt_generation,
+                } => {
+                    args.insert("designEpoch".to_owned(), json!(design_epoch));
+                    args.insert("promptGeneration".to_owned(), json!(prompt_generation));
+                }
+                TeamToolScope::Node {
+                    node_id,
+                    node_execution_id,
+                    ..
+                } => {
+                    args.insert("nodeExecutionId".to_owned(), json!(node_execution_id));
+                    if name == "team_graph_patch"
+                        || args.get("view").and_then(Value::as_str) == Some("run_prompts")
+                    {
+                        args.insert("nodeId".to_owned(), json!(node_id));
+                    }
+                }
+                TeamToolScope::Observation => {}
+            }
+            if name == "team_graph_patch" {
+                args.insert("idempotencyKey".to_owned(), json!(operation_id));
+                match &binding.scope {
+                    TeamToolScope::Design { .. } => {
+                        let mut creates_session = false;
+                        if let Some(operations) = args.get("operations").and_then(Value::as_array) {
+                            for (index, operation) in operations.iter().enumerate() {
+                                match operation.get("op").and_then(Value::as_str) {
+                                    Some("set_node_prompt") => {
+                                        return Ok(invalid_field(
+                                            &format!("operations[{index}].op"),
+                                            "The run is in the design phase; use replace_node to update node.config.prompt while preserving the node's other configuration.",
+                                        ));
+                                    }
+                                    Some("create_role_session") => creates_session = true,
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if creates_session {
+                            return crate::future::boxed(|| role_session_create(owner, &args)).await;
+                        }
+                        args.insert("commandId".to_owned(), json!(operation_id));
+                        return crate::future::boxed(|| design_graph_patch(owner, &args, resolver))
+                            .await;
+                    }
+                    TeamToolScope::Node { .. } => {
+                        args.insert("commandId".to_owned(), json!(operation_id));
+                        return crate::future::boxed(|| runtime_graph_patch(owner, &args, now)).await;
+                    }
+                    TeamToolScope::Observation => unreachable!(),
+                }
+            }
+            return dispatch(owner, name, &args, resolver, now).await;
+        }
+        "team_node_event" => {
+            let TeamToolScope::Node {
+                node_execution_id, ..
+            } = &binding.scope
+            else {
+                unreachable!()
+            };
+            args.insert("nodeExecutionId".to_owned(), json!(node_execution_id));
+            args.insert("roleId".to_owned(), json!(binding.role_id));
+            args.insert("commandId".to_owned(), json!(operation_id));
+            args.insert("idempotencyKey".to_owned(), json!(operation_id));
+        }
+        "team_approval_resolve" | "team_run_decision_submit" => {
+            args.insert("idempotencyKey".to_owned(), json!(operation_id));
+        }
+        "team_evidence_record" => {
+            let TeamToolScope::Node {
+                node_execution_id, ..
+            } = &binding.scope
+            else {
+                unreachable!()
+            };
+            args.insert("nodeExecutionId".to_owned(), json!(node_execution_id));
+            args.insert("evidenceId".to_owned(), json!(operation_id));
+            args.insert("referenceKind".to_owned(), json!("artifact"));
+        }
+        _ => unreachable!(),
+    }
+    let mutation = match name {
+        "team_node_event" => parse_node_event(&args, now).map(|event| {
+            let (command, event) = event.into_parts();
+            BoundTeamMcpMutation::NodeEvent { command, event }
+        }),
+        "team_approval_resolve" => {
+            parse_approval_resolve(&args, now).map(BoundTeamMcpMutation::Approval)
+        }
+        "team_run_decision_submit" => {
+            parse_decision_submit(&args, now).map(BoundTeamMcpMutation::Decision)
+        }
+        "team_evidence_record" => {
+            parse_evidence_record(&args, now).map(BoundTeamMcpMutation::Evidence)
+        }
+        _ => unreachable!(),
+    };
+    match mutation {
+        Ok(mutation) => {
+            let outcome = owner
+                .bound_team_mcp_mutation(invocation.binding, mutation)
+                .await?;
+            Ok(match outcome {
+                Ok(BoundTeamMcpOutcome::NodeEvent(result)) => node_event_result(result),
+                Ok(
+                    BoundTeamMcpOutcome::Approval(Err(error @ crate::StoreFault::Design(_)))
+                    | BoundTeamMcpOutcome::Decision(Err(error @ crate::StoreFault::Design(_))),
+                ) => bound_rejected(error),
+                Ok(BoundTeamMcpOutcome::Approval(result)) => approval_result(result),
+                Ok(BoundTeamMcpOutcome::Decision(result)) => decision_result(result),
+                Ok(BoundTeamMcpOutcome::Evidence(result)) => evidence_result(result),
+                Err(error) => bound_rejected(error),
+            })
+        }
+        Err(error) => Ok(error),
+    }
+}
+
+pub(crate) fn bound_rejected(fault: crate::StoreFault) -> Value {
+    match fault {
+        crate::StoreFault::Design(_) => design_rejected(fault),
+        crate::StoreFault::RuntimeGraph(_) => runtime_graph_rejected(fault),
+        crate::StoreFault::InvalidFacts => design_error(
+            "team_invocation_rejected",
+            "The original tool invocation is not authorized for this team operation; stop using this context.",
+            None,
+            None,
+        ),
+        _ => design_error(
+            "team_invocation_unavailable",
+            "The original team invocation could not be verified; retry the same tool call when available.",
+            None,
+            None,
+        ),
+    }
+}
 
 pub(crate) async fn execute(
     owner: &OrganizationHandle,
@@ -38,11 +263,40 @@ pub(crate) async fn execute(
     else {
         return Ok(rejected());
     };
+    if name == "team_graph_patch"
+        && !args
+            .get("operations")
+            .and_then(Value::as_array)
+            .is_some_and(|operations| {
+                operations.iter().any(|operation| {
+                    matches!(
+                        operation.get("op").and_then(Value::as_str),
+                        Some("set_node_prompt" | "create_role_session")
+                    )
+                })
+            })
+    {
+        for key in ["baseGraphId", "baseWorkflowPlanId"] {
+            if let Err(error) = required_string(args, key) {
+                return Ok(error);
+            }
+        }
+    }
+    dispatch(owner, name, args, resolver, now).await
+}
+
+fn dispatch<'a>(
+    owner: &'a OrganizationHandle,
+    name: &str,
+    args: &'a Map<String, Value>,
+    resolver: Arc<dyn RoleSessionIdentityResolver>,
+    now: u64,
+) -> BoxFuture<'a, Result<Value, RequestAdmissionClosed>> {
     match name {
         "team_graph_context" if args.get("view").and_then(Value::as_str) == Some("run_prompts") => {
-            runtime_graph_context(owner, args).await
+            crate::future::boxed(move || runtime_graph_context(owner, args))
         }
-        "team_graph_context" => graph_context(owner, args, resolver).await,
+        "team_graph_context" => crate::future::boxed(move || graph_context(owner, args, resolver)),
         "team_graph_patch"
             if args.get("operations").and_then(Value::as_array).is_some_and(|operations| {
                 operations.iter().any(|operation| {
@@ -50,14 +304,14 @@ pub(crate) async fn execute(
                 })
             }) =>
         {
-            runtime_graph_patch(owner, args, now).await
+            crate::future::boxed(move || runtime_graph_patch(owner, args, now))
         }
-        "team_graph_patch" => graph_patch(owner, args, resolver).await,
-        "team_node_event" => node_event(owner, args, now).await,
-        "team_approval_resolve" => approval_resolve(owner, args, now).await,
-        "team_run_decision_submit" => decision_submit(owner, args, now).await,
-        "team_evidence_record" => evidence_record(owner, args, now).await,
-        _ => Ok(invalid()),
+        "team_graph_patch" => graph_patch(owner, args, resolver),
+        "team_node_event" => crate::future::boxed(move || node_event(owner, args, now)),
+        "team_approval_resolve" => crate::future::boxed(move || approval_resolve(owner, args, now)),
+        "team_run_decision_submit" => crate::future::boxed(move || decision_submit(owner, args, now)),
+        "team_evidence_record" => crate::future::boxed(move || evidence_record(owner, args, now)),
+        _ => Box::pin(std::future::ready(Ok(invalid()))),
     }
 }
 
@@ -240,31 +494,45 @@ async fn graph_context(
         }
     })();
     let (design, query) = match parsed { Ok(value) => value, Err(error) => return Ok(error) };
-    if let Some(operation) = design {
-        return Ok(owner
-            .design_operation(operation, resolver)
-            .await?
-            .unwrap_or_else(design_rejected));
-    }
-    Ok(context_result(
-        owner
-            .graph_context(query.expect("running context has a query"))
-            .await?,
-    ))
+    let execution: BoxFuture<'_, Result<Value, RequestAdmissionClosed>> = if let Some(operation) = design {
+        Box::pin(async move {
+            Ok(owner
+                .design_operation(operation, resolver)
+                .await?
+                .unwrap_or_else(design_rejected))
+        })
+    } else {
+        Box::pin(async move {
+            Ok(context_result(
+                owner
+                    .graph_context(query.expect("running context has a query"))
+                    .await?,
+            ))
+        })
+    };
+    execution.await
 }
 
-async fn graph_patch(
-    owner: &OrganizationHandle,
-    args: &Map<String, Value>,
+fn graph_patch<'a>(
+    owner: &'a OrganizationHandle,
+    args: &'a Map<String, Value>,
     resolver: Arc<dyn RoleSessionIdentityResolver>,
-) -> Result<Value, RequestAdmissionClosed> {
+) -> BoxFuture<'a, Result<Value, RequestAdmissionClosed>> {
     if args.get("operations").and_then(Value::as_array).is_some_and(|operations| {
         operations.iter().any(|operation| {
             operation.get("op").and_then(Value::as_str) == Some("create_role_session")
         })
     }) {
-        return role_session_create(owner, args).await;
+        return Box::pin(role_session_create(owner, args));
     }
+    Box::pin(design_graph_patch(owner, args, resolver))
+}
+
+async fn design_graph_patch(
+    owner: &OrganizationHandle,
+    args: &Map<String, Value>,
+    resolver: Arc<dyn RoleSessionIdentityResolver>,
+) -> Result<Value, RequestAdmissionClosed> {
     let parsed = (|| {
         require_exact_keys(
             args,
@@ -281,8 +549,12 @@ async fn graph_patch(
                 "operations",
             ],
         )?;
-        let team_id = TeamId::try_new(required_string(args, "teamId")?)
-            .map_err(|_| invalid_field("teamId", "Use a valid team identifier from current context."))?;
+        let team_id = TeamId::try_new(required_string(args, "teamId")?).map_err(|_| {
+            invalid_field(
+                "teamId",
+                "Use a valid team identifier from current context.",
+            )
+        })?;
         let run_id = opaque(args, "runId")?;
         let epoch = required_string(args, "designEpoch")?.to_owned();
         let generation = required_string(args, "promptGeneration")?.to_owned();
@@ -292,10 +564,16 @@ async fn graph_patch(
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         {
-            return Err(invalid_field("expectedGraphVersion", "Use the 64-character lowercase hexadecimal graphVersion from current context."));
+            return Err(invalid_field(
+                "expectedGraphVersion",
+                "Use the 64-character lowercase hexadecimal graphVersion from current context.",
+            ));
         }
-        required_string(args, "baseGraphId")?;
-        required_string(args, "baseWorkflowPlanId")?;
+        for key in ["baseGraphId", "baseWorkflowPlanId"] {
+            if args.contains_key(key) {
+                required_string(args, key)?;
+            }
+        }
         let patch = decode_team_graph_patch_value(
             &Value::Object(args.clone()),
             GraphRunId::new(run_id.as_str()),
@@ -307,8 +585,14 @@ async fn graph_patch(
             super::team_runtime::TeamRuntimeDecodeError::GraphDefinition(reason) => {
                 definition_rejected(&reason)
             }
-            super::team_runtime::TeamRuntimeDecodeError::InvalidField { field_path, message } => invalid_field(&field_path, message),
-            _ => invalid_field("operations", "Check graph operations against the tool schema."),
+            super::team_runtime::TeamRuntimeDecodeError::InvalidField {
+                field_path,
+                message,
+            } => invalid_field(&field_path, message),
+            _ => invalid_field(
+                "operations",
+                "Check graph operations against the tool schema.",
+            ),
         })?;
         if patch.operations.iter().any(|operation| {
             matches!(
@@ -316,7 +600,10 @@ async fn graph_patch(
                 GraphPatchDraftOperation::Graph(GraphPatchOperation::SetNodePosition { .. })
             )
         }) {
-            return Err(invalid_field("operations", "MCP graph patches cannot set layout positions; omit set_node_position."));
+            return Err(invalid_field(
+                "operations",
+                "MCP graph patches cannot set layout positions; omit set_node_position.",
+            ));
         }
         Ok(DesignOperation::Patch {
             team_id,
@@ -405,12 +692,11 @@ async fn role_session_create(
     Ok(json!({"success": false, "errorCode": code, "error": message}))
 }
 
-async fn node_event(
-    owner: &OrganizationHandle,
+fn parse_node_event(
     args: &Map<String, Value>,
     now: u64,
-) -> Result<Value, RequestAdmissionClosed> {
-    let parsed = (|| {
+) -> Result<crate::TeamNodeNonTerminalEvent, Value> {
+    (|| {
         require_exact_keys(
             args,
             &[
@@ -421,6 +707,9 @@ async fn node_event(
                 "roleId",
                 "event",
                 "approvalAction",
+                "summary",
+                "risk",
+                "artifactIds",
             ],
         )?;
         let run_id = opaque(args, "runId")?;
@@ -430,7 +719,12 @@ async fn node_event(
         let role = optional_string(args, "roleId")?
             .map(OpaqueId::try_new)
             .transpose()
-            .map_err(|_| invalid_field("roleId", "Use a bounded role identifier from current context."))?;
+            .map_err(|_| {
+                invalid_field(
+                    "roleId",
+                    "Use a bounded role identifier from current context.",
+                )
+            })?;
         let event = match required_string(args, "event")? {
             "progress" => TeamNodeEvent::progress(node, role),
             "request_input" => TeamNodeEvent::request_input(node, role),
@@ -440,31 +734,81 @@ async fn node_event(
                     "execute_tool" => crate::ApprovalAction::ExecuteTool,
                     "publish_result" => crate::ApprovalAction::PublishResult,
                     "external_action" => crate::ApprovalAction::ExternalAction,
-                    _ => return Err(invalid_field("approvalAction", "Use continue_node, execute_tool, publish_result, or external_action.")),
+                    _ => {
+                        return Err(invalid_field(
+                            "approvalAction",
+                            "Use continue_node, execute_tool, publish_result, or external_action.",
+                        ));
+                    }
                 };
+                let artifact_ids = match args.get("artifactIds") {
+                    Some(value) => {
+                        serde_json::from_value::<Vec<String>>(value.clone()).map_err(|_| {
+                            invalid_field(
+                                "artifactIds",
+                                "Provide artifact identifiers from this Run.",
+                            )
+                        })?
+                    }
+                    None => Vec::new(),
+                };
+                let submission = crate::run::approval::ApprovalSubmission::try_new(
+                    required_string(args, "summary")?.to_owned(),
+                    optional_string(args, "risk")?,
+                    artifact_ids,
+                ).ok_or_else(|| invalid_field("summary", "Provide a concrete nonblank approval request, optional nonblank risk, and unique artifactIds from this Run."))?;
                 TeamNodeEvent::request_approval(node, role, action)
+                    .with_approval_submission(submission)
             }
-            _ => return Err(invalid_field("event", "Use progress, request_input, or request_approval; terminal results use runtime receipts.")),
+            _ => {
+                return Err(invalid_field(
+                    "event",
+                    "Use progress, request_input, or request_approval; terminal results use runtime receipts.",
+                ));
+            }
         };
+        if required_string(args, "event")? != "request_approval"
+            && ["summary", "risk", "artifactIds"]
+                .iter()
+                .any(|key| args.contains_key(*key))
+        {
+            return Err(invalid_field(
+                "event",
+                "summary, risk and artifactIds belong only to request_approval.",
+            ));
+        }
         TeamNodeEventProducer::non_terminal(run_id, command_id, idempotency_key, event, now)
             .map_err(|_| invalid_field("arguments", "For request_approval, provide roleId and a bounded idempotencyKey short enough for the generated approval identifier."))
-    })();
-    let event = match parsed { Ok(value) => value, Err(error) => return Ok(error) };
-    let (command, event) = event.into_parts();
-    Ok(match owner.node_event(command, event).await? {
-        Ok(TeamNodeEventOutcome::Progressed) => json!({"outcome":"progressed"}),
-        Ok(TeamNodeEventOutcome::WaitingForInput) => json!({"outcome":"waiting_for_input"}),
-        Ok(TeamNodeEventOutcome::ApprovalRequested) => json!({"outcome":"approval_requested"}),
-        Ok(TeamNodeEventOutcome::TerminalReceiptRequired) | Err(_) => rejected(),
-    })
+    })()
 }
 
-async fn approval_resolve(
+async fn node_event(
     owner: &OrganizationHandle,
     args: &Map<String, Value>,
     now: u64,
 ) -> Result<Value, RequestAdmissionClosed> {
-    let parsed = (|| {
+    let event = match parse_node_event(args, now) {
+        Ok(value) => value,
+        Err(error) => return Ok(error),
+    };
+    let (command, event) = event.into_parts();
+    Ok(node_event_result(owner.node_event(command, event).await?))
+}
+
+fn node_event_result(result: Result<TeamNodeEventOutcome, crate::StoreFault>) -> Value {
+    match result {
+        Ok(TeamNodeEventOutcome::Progressed) => json!({"outcome":"progressed"}),
+        Ok(TeamNodeEventOutcome::WaitingForInput) => json!({"outcome":"waiting_for_input"}),
+        Ok(TeamNodeEventOutcome::ApprovalRequested) => json!({"outcome":"approval_requested"}),
+        Ok(TeamNodeEventOutcome::TerminalReceiptRequired) | Err(_) => rejected(),
+    }
+}
+
+fn parse_approval_resolve(
+    args: &Map<String, Value>,
+    now: u64,
+) -> Result<HumanDecisionCommand, Value> {
+    (|| {
         require_exact_keys(
             args,
             &["runId", "approvalId", "decision", "note", "idempotencyKey"],
@@ -479,32 +823,48 @@ async fn approval_resolve(
             GraphRunId::new(opaque(args, "runId")?.as_str()),
             opaque(args, "approvalId")?,
             decision,
-            optional_string(args, "note")?.map(|note| note.trim().to_owned()),
+            optional_string(args, "note")?,
             opaque(args, "idempotencyKey")?,
             now,
         )
-        .map_err(|_| invalid_field("note", "Omit note or provide nonblank text no longer than 256 bytes."))
-    })();
-    let command = match parsed { Ok(value) => value, Err(error) => return Ok(error) };
-    Ok(match owner.approval_resolve(command).await? {
+        .map_err(|_| invalid_field("note", "Omit note or provide nonblank text."))
+    })()
+}
+
+async fn approval_resolve(
+    owner: &OrganizationHandle,
+    args: &Map<String, Value>,
+    now: u64,
+) -> Result<Value, RequestAdmissionClosed> {
+    let command = match parse_approval_resolve(args, now) {
+        Ok(value) => value,
+        Err(error) => return Ok(error),
+    };
+    Ok(approval_result(owner.approval_resolve(command).await?))
+}
+
+fn approval_result(result: Result<HumanDecisionOutcome, crate::StoreFault>) -> Value {
+    match result {
         Ok(HumanDecisionOutcome::Recorded) => json!({"outcome":"recorded"}),
         Ok(HumanDecisionOutcome::Replayed) => json!({"outcome":"replayed"}),
         Err(crate::StoreFault::InvalidFacts) => design_error(
-            "approval_rejected", "The approval decision was rejected; read the current approval before retrying.", None, None,
+            "approval_rejected",
+            "The approval decision was rejected; read the current approval before retrying.",
+            None,
+            None,
         ),
         Err(_) => json!({
             "success": false, "outcome": "outcome_unknown", "errorCode": "approval_outcome_unknown",
             "error": "The approval outcome is unknown; read the current approval before retrying.",
         }),
-    })
+    }
 }
 
-async fn decision_submit(
-    owner: &OrganizationHandle,
+fn parse_decision_submit(
     args: &Map<String, Value>,
     now: u64,
-) -> Result<Value, RequestAdmissionClosed> {
-    let parsed = (|| {
+) -> Result<TeamDecisionCommand, Value> {
+    (|| {
         require_exact_keys(
             args,
             &["runId", "stageId", "decision", "note", "idempotencyKey"],
@@ -513,7 +873,12 @@ async fn decision_submit(
             "retry" => TeamDecisionType::Retry,
             "proceed_degraded" => TeamDecisionType::ProceedDegraded,
             "abort" => TeamDecisionType::Abort,
-            _ => return Err(invalid_field("decision", "Use retry, proceed_degraded, or abort.")),
+            _ => {
+                return Err(invalid_field(
+                    "decision",
+                    "Use retry, proceed_degraded, or abort.",
+                ));
+            }
         };
         let idempotency = required_string(args, "idempotencyKey")?;
         TeamDecisionCommand::try_new(
@@ -528,30 +893,50 @@ async fn decision_submit(
         .map_err(|error| {
             use crate::run::decision::TeamDecisionCommandError as Error;
             match error {
-                Error::InvalidDecisionId | Error::InvalidIdempotencyKey => invalid_field("idempotencyKey", "Use a bounded identifier short enough for the generated decision identifier."),
-                Error::InvalidRunId => invalid_field("runId", "Use a bounded run identifier from current context."),
-                Error::InvalidStageId => invalid_field("stageId", "Omit stageId or use a bounded stage identifier."),
-                Error::InvalidNote => invalid_field("note", "Omit note or provide nonblank text no longer than 256 bytes."),
+                Error::InvalidDecisionId | Error::InvalidIdempotencyKey => invalid_field(
+                    "idempotencyKey",
+                    "Use a bounded identifier short enough for the generated decision identifier.",
+                ),
+                Error::InvalidRunId => invalid_field(
+                    "runId",
+                    "Use a bounded run identifier from current context.",
+                ),
+                Error::InvalidStageId => {
+                    invalid_field("stageId", "Omit stageId or use a bounded stage identifier.")
+                }
+                Error::InvalidNote => invalid_field("note", "Omit note or provide nonblank text."),
             }
         })
-    })();
-    let command = match parsed { Ok(value) => value, Err(error) => return Ok(error) };
-    Ok(match owner.decision_submit(command).await? {
+    })()
+}
+
+async fn decision_submit(
+    owner: &OrganizationHandle,
+    args: &Map<String, Value>,
+    now: u64,
+) -> Result<Value, RequestAdmissionClosed> {
+    let command = match parse_decision_submit(args, now) {
+        Ok(value) => value,
+        Err(error) => return Ok(error),
+    };
+    Ok(decision_result(owner.decision_submit(command).await?))
+}
+
+fn decision_result(
+    result: Result<crate::TeamDecisionReceipt, crate::StoreFault>,
+) -> Value {
+    match result {
         Ok(receipt) => json!({
             "outcome": if receipt.is_replay() { "replayed" } else { "recorded" },
             "recorded": !receipt.is_replay(), "replayed": receipt.is_replay(),
             "sequence": receipt.decision().sequence(),
         }),
         Err(_) => rejected(),
-    })
+    }
 }
 
-async fn evidence_record(
-    owner: &OrganizationHandle,
-    args: &Map<String, Value>,
-    now: u64,
-) -> Result<Value, RequestAdmissionClosed> {
-    let parsed = (|| {
+fn parse_evidence_record(args: &Map<String, Value>, now: u64) -> Result<EvidenceRecord, Value> {
+    (|| {
         require_exact_keys(
             args,
             &[
@@ -564,7 +949,10 @@ async fn evidence_record(
             ],
         )?;
         if required_string(args, "referenceKind")? != "artifact" {
-            return Err(invalid_field("referenceKind", "Use artifact for an opaque artifact reference."));
+            return Err(invalid_field(
+                "referenceKind",
+                "Use artifact for an opaque artifact reference.",
+            ));
         }
         let reference = EvidenceReference::opaque(
             EvidenceReferenceKind::Artifact,
@@ -572,41 +960,73 @@ async fn evidence_record(
             optional_string(args, "label")?
                 .map(OpaqueId::try_new)
                 .transpose()
-                .map_err(|_| invalid_field("label", "Omit label or use a bounded opaque identifier."))?
+                .map_err(|_| {
+                    invalid_field("label", "Omit label or use a bounded opaque identifier.")
+                })?
                 .map(|label| label.as_str().to_owned()),
         )
         .map_err(|error| {
             use crate::EvidenceReferenceError as Error;
             match error {
-                Error::BlankReference | Error::ReferenceTooLong => invalid_field("reference", "Use a nonblank artifact reference no longer than 128 bytes."),
-                Error::BlankLabel | Error::LabelTooLong => invalid_field("label", "Omit label or use nonblank text no longer than 128 bytes."),
+                Error::BlankReference | Error::ReferenceTooLong => invalid_field(
+                    "reference",
+                    "Use a nonblank artifact reference no longer than 128 bytes.",
+                ),
+                Error::BlankLabel | Error::LabelTooLong => invalid_field(
+                    "label",
+                    "Omit label or use nonblank text no longer than 128 bytes.",
+                ),
             }
         })?;
         EvidenceRecord::new(
-            EvidenceId::new(opaque(args, "evidenceId")?.as_str()).map_err(|_| invalid_field("evidenceId", "Use a bounded evidence identifier."))?,
+            EvidenceId::new(opaque(args, "evidenceId")?.as_str())
+                .map_err(|_| invalid_field("evidenceId", "Use a bounded evidence identifier."))?,
             opaque(args, "runId")?.as_str(),
             opaque(args, "nodeExecutionId")?.as_str(),
             reference,
             now,
         )
         .map_err(|error| match error {
-            crate::EvidenceRecordError::BlankRunId => invalid_field("runId", "Use a bounded run identifier."),
-            crate::EvidenceRecordError::BlankNodeExecutionId => invalid_field("nodeExecutionId", "Use a bounded node execution identifier."),
+            crate::EvidenceRecordError::BlankRunId => {
+                invalid_field("runId", "Use a bounded run identifier.")
+            }
+            crate::EvidenceRecordError::BlankNodeExecutionId => invalid_field(
+                "nodeExecutionId",
+                "Use a bounded node execution identifier.",
+            ),
         })
-    })();
-    let record = match parsed { Ok(value) => value, Err(error) => return Ok(error) };
-    Ok(match owner.record_evidence(record).await? {
+    })()
+}
+
+async fn evidence_record(
+    owner: &OrganizationHandle,
+    args: &Map<String, Value>,
+    now: u64,
+) -> Result<Value, RequestAdmissionClosed> {
+    let record = match parse_evidence_record(args, now) {
+        Ok(value) => value,
+        Err(error) => return Ok(error),
+    };
+    Ok(evidence_result(owner.record_evidence(record).await?))
+}
+
+fn evidence_result(result: Result<RecordOutcome, crate::StoreFault>) -> Value {
+    match result {
         Ok(RecordOutcome::Recorded(_)) => json!({"outcome":"recorded"}),
         Ok(RecordOutcome::Replayed(_)) => json!({"outcome":"replayed"}),
         Ok(RecordOutcome::ConflictingEvidenceId { .. })
         | Err(crate::StoreFault::InvalidFacts | crate::StoreFault::Evidence(_)) => invalid(),
         Err(_) => rejected(),
-    })
+    }
 }
 
 fn opaque(args: &Map<String, Value>, key: &'static str) -> Result<OpaqueId, Value> {
-    OpaqueId::try_new(required_string(args, key)?)
-        .map_err(|_| invalid_field(key, "Use a bounded opaque identifier from the current context."))
+    OpaqueId::try_new(required_string(args, key)?).map_err(|_| {
+        invalid_field(
+            key,
+            "Use a bounded opaque identifier from the current context.",
+        )
+    })
 }
 
 fn required_string<'a>(args: &'a Map<String, Value>, key: &'static str) -> Result<&'a str, Value> {
@@ -615,13 +1035,21 @@ fn required_string<'a>(args: &'a Map<String, Value>, key: &'static str) -> Resul
 }
 
 fn optional_string(args: &Map<String, Value>, key: &'static str) -> Result<Option<String>, Value> {
-    arguments::optional_string(args, key)
-        .map_err(|_| invalid_field(key, "Omit this field, use null, or provide a nonempty string."))
+    arguments::optional_string(args, key).map_err(|_| {
+        invalid_field(
+            key,
+            "Omit this field, use null, or provide a nonempty string.",
+        )
+    })
 }
 
 fn require_exact_keys(args: &Map<String, Value>, allowed: &[&str]) -> Result<(), Value> {
-    arguments::require_exact_keys(args, allowed)
-        .map_err(|_| invalid_field("arguments", "Remove unsupported fields; use only fields listed in this tool's input schema."))
+    arguments::require_exact_keys(args, allowed).map_err(|_| {
+        invalid_field(
+            "arguments",
+            "Remove unsupported fields; use only fields listed in this tool's input schema.",
+        )
+    })
 }
 
 fn invalid_field(field: &str, message: &'static str) -> Value {
@@ -629,11 +1057,51 @@ fn invalid_field(field: &str, message: &'static str) -> Value {
 }
 
 fn invalid() -> Value {
-    invalid_field("arguments", "Check the tool parameters against its input schema and current context.")
+    invalid_field(
+        "arguments",
+        "Check the tool parameters against its input schema and current context.",
+    )
 }
 
 fn rejected() -> Value {
     json!({"success":false,"error":"Team tool request was rejected"})
+}
+
+pub(crate) fn rework_continue_rejected(fault: crate::StoreFault) -> Value {
+    use crate::{StoreFault, store::RuntimeGraphError};
+    let (code, message) = match &fault {
+        StoreFault::GraphReduce(reason) => return graph_reduce_rejected(reason),
+        StoreFault::RuntimeGraph(reason) => match reason {
+            RuntimeGraphError::UnknownRun | RuntimeGraphError::TeamMismatch => (
+                "rework_context_invalid", "The team and run identifiers do not match a known run; refresh the current run.",
+            ),
+            RuntimeGraphError::RunInactive => (
+                "run_not_active", "The run is not active and started; blocked rework cannot continue.",
+            ),
+            RuntimeGraphError::ExecutionInactive => (
+                "execution_expired", "The blocked source execution or batch changed; refresh the current run before continuing.",
+            ),
+            RuntimeGraphError::StaleGraphVersion => (
+                "graph_version_mismatch", "The graph changed; refresh the run and use its current graphVersion before continuing.",
+            ),
+            RuntimeGraphError::UnknownNode(_) | RuntimeGraphError::InvalidNode(_) | RuntimeGraphError::EmptyPrompt(_) => (
+                "invalid_rework_continuation", "The rework source is invalid; refresh the current run and select its blocked source.",
+            ),
+        },
+        StoreFault::EventLedger(crate::RecordCommandError::IdempotencyConflict) => (
+            "idempotency_conflict", "This idempotencyKey belongs to a different command; replay the exact original request or use fresh keys for a different request.",
+        ),
+        StoreFault::EventLedger(crate::RecordCommandError::CommandIdConflict) => (
+            "command_id_conflict", "This commandId is already used; use fresh commandId and idempotencyKey for a new request.",
+        ),
+        StoreFault::CommitOutcomeUnknown(_) | StoreFault::RecoveryRequired => (
+            "rework_outcome_unknown", "The continuation outcome is unknown; refresh the current run before retrying the exact original request.",
+        ),
+        _ => (
+            "rework_unavailable", "The blocked rework could not be continued; refresh the current run before retrying.",
+        ),
+    };
+    design_error(code, message, None, None)
 }
 
 pub(crate) fn design_rejected(fault: crate::StoreFault) -> Value {
@@ -719,7 +1187,9 @@ pub(crate) fn design_rejected(fault: crate::StoreFault) -> Value {
         StoreFault::GraphPatch(source) => return graph_patch_rejected(source),
         StoreFault::ControlExecution(source) => return control_execution_rejected(source),
         StoreFault::GraphReduce(source) => return graph_reduce_rejected(source),
-        StoreFault::ReadySchedule(crate::run::scheduler::ReadyScheduleError::StaleReadyQueue(node)) => (
+        StoreFault::ReadySchedule(crate::run::scheduler::ReadyScheduleError::StaleReadyQueue(
+            node,
+        )) => (
             "stale_ready_queue",
             "The node's ready state is stale; refresh this run before retrying scheduling.",
             Some(node.as_str()),
@@ -841,9 +1311,44 @@ fn graph_reduce_rejected(reason: &crate::ReduceError) -> Value {
             "The node execution state has changed; refresh this run before retrying.",
             Some(node_id.as_str()),
         ),
-        Error::AttemptLimitExceeded { node_id, .. } => (
-            "attempt_limit_exceeded",
-            "This node has exhausted its attempt budget; inspect its history and increase maxAttempts before requesting another attempt.",
+        Error::AttemptNumberOverflow { node_id } => (
+            "attempt_number_overflow",
+            "The node attempt number cannot advance further; stop this run and create a new run.",
+            Some(node_id.as_str()),
+        ),
+        Error::BatchNumberOverflow => (
+            "batch_number_overflow",
+            "The run batch number cannot advance further; stop this run and create a new run.",
+            None,
+        ),
+        Error::BatchMismatch { node_id } => (
+            "batch_mismatch",
+            "The node belongs to a different execution batch; refresh this run before continuing.",
+            Some(node_id.as_str()),
+        ),
+        Error::TriggerScopeBusy { node_id } => (
+            "scope_busy",
+            "The trigger scope is busy; wait for its current batch to settle.",
+            Some(node_id.as_str()),
+        ),
+        Error::InvalidReworkPort { node_id, .. } => (
+            "invalid_rework_port",
+            "Select a source port whose sourcePortActions include rework.",
+            Some(node_id.as_str()),
+        ),
+        Error::ReworkNotBlocked { node_id } => (
+            "rework_not_blocked",
+            "This source has no matching blocked rework; refresh the current run before continuing.",
+            Some(node_id.as_str()),
+        ),
+        Error::InvalidReworkContinuation { node_id } => (
+            "invalid_rework_continuation",
+            "The blocked rework identity or scope has changed; refresh its batch, source port and source execution before continuing.",
+            Some(node_id.as_str()),
+        ),
+        Error::ReworkLimitNotIncreased { node_id } => (
+            "rework_limit_not_increased",
+            "Increase the rework source port limit beyond its current limit and used count before continuing.",
             Some(node_id.as_str()),
         ),
         Error::StaleGraphIdentity => (
@@ -993,6 +1498,12 @@ fn definition_rejected(reason: &crate::run::graph::DefinitionError) -> Value {
             Some(node_id.as_str()),
             Some(edge_id.as_str()),
         ),
+        DefinitionError::InvalidReworkPort { node_id, .. } => (
+            "invalid_rework_port",
+            "Only source ports whose sourcePortActions include rework may have reworkLimits; use Review.rework, HumanDecision.rejected/aborted, or ScriptReview.failed.",
+            Some(node_id.as_str()),
+            None,
+        ),
         DefinitionError::MissingAssignmentRole(node) => (
             "missing_assignment_role",
             "Work and review nodes require roleId; choose it with config.sessionRef from the current run's context roles.",
@@ -1003,6 +1514,12 @@ fn definition_rejected(reason: &crate::run::graph::DefinitionError) -> Value {
             "missing_assignment_session",
             "Work and review nodes require config.sessionRef; copy the matching roleId/sessionRef pair from the current run's context roles.",
             Some(node.as_str()),
+            None,
+        ),
+        DefinitionError::IncompatibleTriggerBatches { node_id } => (
+            "incompatible_trigger_batches",
+            "These Gate inputs come from independent trigger batches and cannot merge; branch from one trigger entry or separate the merge paths.",
+            Some(node_id.as_str()),
             None,
         ),
         DefinitionError::JoinWithoutIncomingGate(node) => (
@@ -1088,26 +1605,38 @@ fn design_error(code: &str, message: &str, node: Option<&str>, edge: Option<&str
 
 fn context_result(outcome: TeamGraphContextResult) -> Value {
     match outcome {
-        TeamGraphContextResult::Available(context) => json!({
-            "outcome": "available", "teamId": context.team().as_str(), "runId": context.run().as_str(),
-            "graphStatus": graph_status(context.graph_status()),
-            "nodes": context.nodes().iter().map(|node| json!({
-                "nodeId": node.node_id(), "nodeExecutionId": node.node_execution_id(),
-                "status": attempt_status(node.status()), "outputPort": node.output_port(),
-            })).collect::<Vec<_>>(),
-            "edges": context.edges().iter().map(|edge| json!({
-                "edgeId": edge.edge_id(), "sourceNodeId": edge.source_node_id(), "targetNodeId": edge.target_node_id(),
-            })).collect::<Vec<_>>(),
-            "pendingApprovalIds": context.pending_approval_ids(),
-            "approvals": context.approvals().iter().map(context_approval_json).collect::<Vec<_>>(),
-            "recentEventIds": context.recent_event_ids(),
-        }),
+        TeamGraphContextResult::Available(context) => {
+            let mut result = graph_context_json(&context);
+            result["outcome"] = json!("available");
+            result
+        }
         TeamGraphContextResult::Unavailable => json!({"outcome":"unavailable"}),
         TeamGraphContextResult::OutcomeUnknown => json!({"outcome":"outcome_unknown"}),
     }
 }
 
-pub(crate) fn context_approval_json(approval: &crate::run::context::ContextApproval) -> Value {
+pub(crate) fn graph_context_json(context: &crate::TeamGraphContext) -> Value {
+    let mut result = json!({
+        "teamId": context.team().as_str(), "runId": context.run().as_str(),
+        "graphStatus": graph_status(context.graph_status()),
+        "nodes": context.nodes().iter().map(|node| json!({
+            "nodeId": node.node_id(), "nodeExecutionId": node.node_execution_id(),
+            "status": attempt_status(node.status()), "outputPort": node.output_port(),
+        })).collect::<Vec<_>>(),
+        "edges": context.edges().iter().map(|edge| json!({
+            "edgeId": edge.edge_id(), "sourceNodeId": edge.source_node_id(), "targetNodeId": edge.target_node_id(),
+        })).collect::<Vec<_>>(),
+        "pendingApprovalIds": context.pending_approval_ids(),
+        "approvals": context.approvals().iter().map(context_approval_json).collect::<Vec<_>>(),
+        "recentEventIds": context.recent_event_ids(),
+    });
+    if let Some(inputs) = context.inputs() {
+        result["inputs"] = json!(inputs);
+    }
+    result
+}
+
+fn context_approval_json(approval: &crate::run::context::ContextApproval) -> Value {
     json!({
         "approvalId": approval.approval_id(),
         "subject": match approval.subject() {

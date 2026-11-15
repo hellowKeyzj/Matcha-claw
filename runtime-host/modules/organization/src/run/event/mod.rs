@@ -12,6 +12,46 @@ pub use model::{
     TeamEvent, TeamEventPayload, TeamEventType,
 };
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DesignInvalidation {
+    #[default]
+    None,
+    Workspace,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RunListInvalidation {
+    #[default]
+    None,
+    Changed,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RunProjectionInvalidation {
+    pub list: RunListInvalidation,
+    pub design: DesignInvalidation,
+    pub snapshot: bool,
+    pub reviews: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum OrganizationChange {
+    Run {
+        team_id: Option<organization::TeamId>,
+        run_id: organization::GraphRunId,
+        projections: RunProjectionInvalidation,
+        idempotency_key: Option<OpaqueId>,
+    },
+    Team {
+        team_id: organization::TeamId,
+        list: bool,
+        snapshot: bool,
+    },
+    Resync,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TeamRunWake {
     reason: TeamRunWakeReason,

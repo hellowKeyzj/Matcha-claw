@@ -1,12 +1,19 @@
 import { Ability } from '@serenity-js/core';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { UseElectron, type PublicHostApiReply } from './use-electron.ability.js';
 
 const endpoint = { kind: 'native-runtime', runtimeAdapterId: 'openclaw', runtimeInstanceId: 'local' } as const;
 type Identity = { endpoint: typeof endpoint; agentId: 'main'; sessionKey: string };
 type RunTerminal = { runId: string; phase: string; epoch: number; seq: number; cursor: number };
 type RunObservation = { owner: string; terminal?: RunTerminal; error?: string; dispose: () => void };
+type ThinkingProfile = { runtime: 'openclaw'; outcome: 'available'; level: string | null; effectiveLevel: string | null; options: string[] };
+type ThinkingTarget = { key: 'Home' | 'End'; index: string; level: string };
+type ThinkingSelection = 'first' | 'second';
+type PermissionProfile = { supported: true; mode: string | null; defaultMode?: string; pending: boolean; canSelectFull: boolean; options: string[] };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -37,6 +44,12 @@ export class SessionLifecycle extends Ability {
   private deleted = false;
   private pendingRun?: { message: string; previousRunIds: string[]; acceptedId?: string; abortSubmitted: boolean };
   private completedRunId?: string;
+  private nativeSessionId?: string;
+  private model?: { routing: unknown; references: string[] };
+  private completedHistory?: string;
+  private thinking?: { profile: ThinkingProfile; history: unknown; targets: Record<ThinkingSelection, ThinkingTarget>; pending?: ThinkingSelection; selected?: ThinkingSelection };
+  private permission?: { profile: PermissionProfile; history: unknown; security: unknown; pending?: 'read-only' | 'inherit'; selected?: 'read-only' | 'inherit' };
+  private readonly evidence: Record<string, unknown> = {};
   readonly title = `OpenClaw ${randomUUID()}`;
   readonly cancellationPrompt = `Write a detailed, long-form analysis of cooperative cancellation in distributed systems. Reference ${randomUUID()} and continue for at least 5000 words.`;
   readonly marker = `OPENCLAW_LIFECYCLE_OK_${randomUUID()}`;
@@ -47,6 +60,7 @@ export class SessionLifecycle extends Ability {
   async create() {
     if (this.creationSubmitted) throw new Error('Lifecycle session creation must be submitted only once');
     if (await this.isInCatalog()) throw new Error('Reserved lifecycle identity already exists; it must not be touched');
+    await this.confirmDefaultModel();
     this.creationSubmitted = true;
     const view = responseBody(await this.electron.fetchHostApi({
       path: '/api/capabilities/execute', method: 'POST', timeoutMs: 8_000,
@@ -56,16 +70,67 @@ export class SessionLifecycle extends Ability {
         input: { endpoint, agentId: 'main', endpointSessionId: this.endpointSessionId },
       },
     }));
+    if (typeof view.endpointSessionId !== 'string' || !view.endpointSessionId) throw new Error('Create did not return the real native session identifier');
+    this.nativeSessionId = view.endpointSessionId;
     this.assertOwnView(view);
     this.creationConfirmed = true;
-    const identityKey = JSON.stringify({
-      type: 'session-identity', endpoint: { type: 'runtime-endpoint', ...endpoint },
-      agentId: 'main', sessionKey: this.identity.sessionKey,
-    });
+    await this.saveEvidence('created', { identity: this.identity, endpointSessionId: this.nativeSessionId, modelState: view.modelState });
     return {
       title: this.title, marker: this.marker, prompt: this.prompt, cancellationPrompt: this.cancellationPrompt,
-      selector: `[data-testid=${JSON.stringify(`session-avatar-${identityKey}`)}]`,
     };
+  }
+
+  private async saveEvidence(stage: string, value: unknown): Promise<void> {
+    this.evidence[stage] = value;
+    await writeFile(join(this.electron.outputDirectory, `openclaw-lifecycle-${this.observationOwner}.json`), JSON.stringify(this.evidence, null, 2));
+  }
+
+  private async confirmDefaultModel(view?: Record<string, unknown>): Promise<void> {
+    const routing = responseBody(await this.electron.fetchHostApi({ path: '/api/provider-routing', method: 'GET', timeoutMs: 5_000 }));
+    const routes = isRecord(routing.routing) && Array.isArray(routing.routing.routes) ? routing.routing.routes.filter(isRecord) : [];
+    const chat = routes.filter(route => route.capability === 'chat');
+    const primary = chat.length === 1 && isRecord(chat[0].primary) ? chat[0].primary : undefined;
+    if (!primary || typeof primary.accountId !== 'string' || primary.modelId !== 'personal/gpt-6-luna'
+      || !Array.isArray(chat[0].fallbacks) || chat[0].fallbacks.length !== 0) throw new Error('Lifecycle requires the dedicated chat default to use only gpt-6-luna');
+    if (!this.model) {
+      const models = responseBody(await this.electron.fetchHostApi({ path: '/api/provider-models/selectable?capability=chat', method: 'GET', timeoutMs: 5_000 }));
+      const matches = Array.isArray(models.models) ? models.models.filter(isRecord).filter(model => model.accountId === primary.accountId && model.modelId === primary.modelId) : [];
+      const refs = matches.length === 1 ? matches[0].modelReferences : undefined;
+      if (!Array.isArray(refs) || refs.length !== 1 || !refs.every((ref): ref is string => typeof ref === 'string' && !!ref)) {
+        throw new Error('The authorized default must have one exact selectable native model reference; no account or model will be changed');
+      }
+      this.model = { routing, references: refs };
+    }
+    if (!isDeepStrictEqual(routing, this.model.routing)) throw new Error('Default routing changed during lifecycle verification');
+    if (view) {
+      const state = view.modelState;
+      const selected = isRecord(state) && isRecord(state.selected) ? state.selected : undefined;
+      const picker = this.electron.page.getByTestId('chat-model-picker');
+      if (!selected || typeof selected.ref !== 'string' || !this.model.references.includes(selected.ref)
+        || await picker.getAttribute('title') !== 'personal/gpt-6-luna' || await picker.getAttribute('aria-busy') === 'true') {
+        throw new Error('The owned native session and actual composer must select the existing authorized gpt-6-luna model before a single send');
+      }
+    }
+  }
+
+  async locateSession(): Promise<{ selector: string; title: string }> {
+    this.requireCreated();
+    const entry = await this.catalogEntry();
+    if (!entry || entry.endpointSessionId !== this.nativeSessionId) throw new Error('The owned full identity and real native ID must still match the catalog');
+    const title = typeof entry.label === 'string' && entry.label.trim() ? entry.label
+      : typeof entry.displayName === 'string' && entry.displayName.trim() ? entry.displayName : undefined;
+    const rows = this.electron.page.getByTestId('agent-sessions-pane').locator('button[aria-controls][title="OpenClaw / main"]')
+      .locator('xpath=ancestor::section[1]').locator('div[id] button[title]');
+    const candidates = await rows.evaluateAll((elements, title) => elements.filter(element => title
+      ? element.getAttribute('title') === title
+      : ['新会话', 'New session', '新規セッション', 'Новая сессия'].includes(element.getAttribute('title') ?? '')).map(element => element.getAttribute('title')!), title);
+    const catalog = await this.catalog();
+    const sameTitle = catalog.filter(entry => entry.agentId === 'main' && (title
+      ? (entry.label || entry.displayName) === title : !entry.label && !entry.displayName));
+    if (candidates.length !== 1 || sameTitle.length !== 1 || !this.isOwnIdentity(sameTitle[0].sessionIdentity)) {
+      throw new Error('The current sidebar title does not uniquely identify this confirmed owned OpenClaw session');
+    }
+    return { selector: `div[id] button[title=${JSON.stringify(candidates[0])}]`, title: candidates[0] };
   }
 
   async confirmRename(): Promise<void> {
@@ -74,18 +139,191 @@ export class SessionLifecycle extends Ability {
       const session = await this.catalogEntry();
       return session?.label === this.title;
     });
+    await this.saveEvidence('renamed', { identity: this.identity, title: this.title });
+  }
+
+  private async readThinking(): Promise<ThinkingProfile> {
+    const scope = { kind: 'session', identity: this.identity };
+    const profile = responseBody(await this.electron.fetchHostApi({
+      path: '/api/capabilities/execute', method: 'POST', timeoutMs: 5_000,
+      body: { id: 'session.thinking', operationId: 'sessions.thinking.get', scope, target: scope, input: {} },
+    }));
+    if (profile.runtime !== 'openclaw' || profile.outcome !== 'available'
+      || !Array.isArray(profile.options) || profile.options.length < 2 || profile.options.length > 16
+      || !profile.options.every((level): level is string => typeof level === 'string' && !!level.trim())
+      || new Set(profile.options).size !== profile.options.length
+      || profile.level !== null && typeof profile.level !== 'string'
+      || profile.effectiveLevel !== null && typeof profile.effectiveLevel !== 'string') {
+      throw new Error('The owned OpenClaw session must expose a valid native thinking profile; no setting will be guessed');
+    }
+    return profile as ThinkingProfile;
+  }
+
+  async prepareThinking(): Promise<Record<ThinkingSelection, ThinkingTarget>> {
+    this.requireCreated();
+    if (this.thinking || this.pendingRun) throw new Error('Thinking persistence requires an untouched owned session');
+    const profile = await this.readThinking();
+    const view = await this.load();
+    await this.confirmDefaultModel(view);
+    const items = knownFacts(view.items);
+    const runtime = knownFacts(view.runtime);
+    const initialIndex = profile.options.indexOf((profile.effectiveLevel ?? profile.level)!);
+    if (!Array.isArray(items) || items.length !== 0 || !isRecord(runtime) || runtime.activeRunId !== null || initialIndex < 0) {
+      throw new Error('Thinking persistence must start from an empty inactive native session with an exact displayed effort level');
+    }
+    const firstIndex = initialIndex === 0 ? profile.options.length - 1 : 0;
+    const secondIndex = firstIndex === 0 ? profile.options.length - 1 : 0;
+    const target = (index: number): ThinkingTarget => ({ key: index === 0 ? 'Home' : 'End', index: String(index), level: profile.options[index] });
+    const targets = { first: target(firstIndex), second: target(secondIndex) };
+    this.thinking = { profile, targets, history: { items: view.items, modelState: view.modelState, runTimings: view.runTimings } };
+    await this.saveEvidence('thinkingPrepared', { identity: this.identity, profile, targets, view });
+    return targets;
+  }
+
+  async prepareThinkingSelection(selection: ThinkingSelection): Promise<void> {
+    const saved = this.thinking;
+    this.requireCreated();
+    if (!saved || saved.pending || saved.selected === selection || selection === 'second' && saved.selected !== 'first') {
+      throw new Error('Thinking selection must be submitted once in order, never replayed while unresolved');
+    }
+    saved.pending = selection;
+    await this.saveEvidence(`thinking-${selection}-submitted`, { identity: this.identity, target: saved.targets[selection] });
+  }
+
+  async observeThinking(selection: 'native' | ThinkingSelection, stage: string): Promise<void> {
+    const saved = this.thinking;
+    if (!saved) throw new Error('The native thinking baseline must precede any UI selection');
+    const expectedLevel = selection === 'native' ? saved.profile.level : saved.targets[selection].level;
+    let profile = await this.readThinking();
+    await this.waitForRead('the single UI thinking selection to persist without replay', 8_000, async () => {
+      if (profile.level === expectedLevel) return true;
+      profile = await this.readThinking();
+      return profile.level === expectedLevel;
+    });
+    const page = this.electron.page;
+    const dialog = page.getByRole('dialog', { name: /^(切换当前 Agent 模型|Switch model for this chat|モデルを切り替え|Переключить модель)$/ });
+    if (await page.getByRole('dialog').count() !== 1 || await dialog.count() !== 1) throw new Error('Exactly one real model menu is required');
+    const slider = await dialog.getByRole('slider', { name: /^(思考强度|Thinking effort|思考強度|Глубина размышления)$/ }).evaluate((element: HTMLInputElement) => ({
+      value: element.value, minimum: element.min, maximum: element.max, step: element.step,
+      label: element.getAttribute('aria-valuetext'), disabled: element.getAttribute('aria-disabled'), focused: element === document.activeElement,
+    }));
+    const view = await this.load();
+    await this.confirmDefaultModel(view);
+    const runtime = knownFacts(view.runtime);
+    const historyUnchanged = isDeepStrictEqual({ items: view.items, modelState: view.modelState, runTimings: view.runTimings }, saved.history);
+    const optionsUnchanged = isDeepStrictEqual(profile.options, saved.profile.options);
+    const expectedLabel = selection === 'native' ? saved.profile.effectiveLevel ?? saved.profile.level : expectedLevel;
+    const exact = optionsUnchanged && historyUnchanged && profile.effectiveLevel === expectedLabel
+      && slider.value === String(profile.options.indexOf(expectedLabel!)) && slider.minimum === '0' && slider.maximum === String(profile.options.length - 1)
+      && slider.step === '1' && slider.label === expectedLabel && slider.disabled === 'false' && (stage !== 'keyboard' || slider.focused)
+      && isRecord(runtime) && runtime.activeRunId === null && runtime.issue === null && runtime.errorDetail === null
+      && await page.getByTestId('chat-composer-input').inputValue() === ''
+      && await page.getByTestId('chat-message-stack').locator('[data-chat-item-kind="user-message"]').count() === 0
+      && await page.getByTestId('agent-sessions-pane').locator('button[aria-current="true"]').count() === 1
+      && await page.getByTestId('agent-sessions-pane').locator(`button[title=${JSON.stringify(this.title)}]`).getAttribute('aria-current') === 'true'
+      && await page.getByTestId('chat-composer').getByRole('alert').count() === 0;
+    await this.saveEvidence(`thinking-${selection}-${stage}`, { identity: this.identity, profile, slider, view, historyUnchanged, optionsUnchanged, exact });
+    if (!exact) throw new Error('The persisted native effort, real slider, exact owned selection or unchanged empty history differs');
+    if (selection !== 'native' && saved.pending === selection) {
+      saved.selected = selection;
+      saved.pending = undefined;
+    }
+  }
+
+  private async readPermission(): Promise<PermissionProfile> {
+    const profile = await this.execute('session.management', 'sessions.permission.get');
+    const modes = ['read-only', 'guarded', 'workspace', 'full'];
+    if (profile.supported !== true || profile.mode !== null && !modes.includes(String(profile.mode))
+      || typeof profile.pending !== 'boolean' || typeof profile.canSelectFull !== 'boolean'
+      || !Array.isArray(profile.options) || !profile.options.every((mode): mode is string => typeof mode === 'string' && modes.includes(mode))
+      || new Set(profile.options).size !== profile.options.length
+      || profile.defaultMode !== undefined && !modes.includes(String(profile.defaultMode))) {
+      throw new Error('The owned OpenClaw session must expose its exact supported permission profile');
+    }
+    return profile as PermissionProfile;
+  }
+
+  async preparePermission(): Promise<void> {
+    this.requireCreated();
+    if (this.permission || this.pendingRun) throw new Error('Permission persistence requires an untouched owned inactive session');
+    const profile = await this.readPermission();
+    const view = await this.load();
+    await this.confirmDefaultModel(view);
+    const runtime = knownFacts(view.runtime);
+    const items = knownFacts(view.items);
+    if (profile.mode !== null || profile.pending || !profile.options.includes('read-only') || !profile.defaultMode
+      || !Array.isArray(items) || items.length !== 0 || !isRecord(runtime) || runtime.activeRunId !== null) {
+      throw new Error('Permission persistence must start from an empty inactive inherited session with a known native default');
+    }
+    const security = responseBody(await this.electron.fetchHostApi({ path: '/api/security', method: 'GET', timeoutMs: 5_000 }));
+    this.permission = { profile, security, history: { items: view.items, modelState: view.modelState, runTimings: view.runTimings } };
+    await this.saveEvidence('permissionPrepared', { identity: this.identity, profile, view, security });
+  }
+
+  async preparePermissionSelection(selection: 'read-only' | 'inherit'): Promise<void> {
+    const saved = this.permission;
+    this.requireCreated();
+    if (!saved || saved.pending || saved.selected === selection || selection === 'inherit' && saved.selected !== 'read-only') {
+      throw new Error('Permission selection is submitted once in order, never replayed while unresolved');
+    }
+    saved.pending = selection;
+    await this.saveEvidence(`permission-${selection}-submitted`, { identity: this.identity, permissionMode: selection === 'inherit' ? null : selection });
+  }
+
+  async observePermission(selection: 'native' | 'read-only' | 'inherit', stage: string): Promise<void> {
+    const saved = this.permission;
+    if (!saved) throw new Error('The native permission baseline must precede a UI selection');
+    const mode = selection === 'read-only' ? 'read-only' : null;
+    let profile = await this.readPermission();
+    await this.waitForRead('the original UI permission submission to persist and settle without replay', 8_000, async () => {
+      if (profile.mode === mode && !profile.pending) return true;
+      profile = await this.readPermission();
+      return profile.mode === mode && !profile.pending;
+    });
+    const page = this.electron.page;
+    const menu = page.getByRole('menu');
+    if (await menu.count() !== 1) throw new Error('Exactly one real permission menu is required');
+    const options = await menu.getByRole('menuitemradio').evaluateAll(elements => elements.map(element => ({
+      label: element.querySelector('span.block')?.textContent ?? '', title: element.getAttribute('title'),
+      checked: element.getAttribute('aria-checked'), disabled: element.getAttribute('aria-disabled') === 'true',
+    })));
+    const expectedModes = [null, ...['read-only', 'guarded', 'workspace', 'full'].filter(candidate => profile.options.includes(candidate))];
+    const labels: Record<string, string[]> = { 'read-only': ['只读', 'Read-only'], guarded: ['受保护', 'Guarded'], workspace: ['工作区', 'Workspace'], full: ['完全访问', 'Full access'] };
+    const defaultLabels = [`默认（${labels[profile.defaultMode!]?.[0]}）`, `Default (${labels[profile.defaultMode!]?.[1]})`];
+    const exactOptions = options.length === expectedModes.length && options.every((option, index) => {
+      const candidate = expectedModes[index];
+      return (candidate === null ? defaultLabels : labels[candidate]).includes(option.label)
+        && option.checked === String(candidate === mode) && option.disabled === (candidate === 'full' && !profile.canSelectFull);
+    });
+    const view = await this.load();
+    await this.confirmDefaultModel(view);
+    const runtime = knownFacts(view.runtime);
+    const picker = await page.getByTestId('chat-permission-picker').evaluate(element => ({ label: element.getAttribute('aria-label'), disabled: element.hasAttribute('disabled') }));
+    const historyUnchanged = isDeepStrictEqual({ items: view.items, modelState: view.modelState, runTimings: view.runTimings }, saved.history);
+    const security = responseBody(await this.electron.fetchHostApi({ path: '/api/security', method: 'GET', timeoutMs: 5_000 }));
+    const securityUnchanged = isDeepStrictEqual(security, saved.security);
+    const exact = exactOptions && historyUnchanged && securityUnchanged && isDeepStrictEqual(profile.options, saved.profile.options)
+      && profile.defaultMode === saved.profile.defaultMode && profile.canSelectFull === saved.profile.canSelectFull
+      && !picker.disabled && picker.label?.split(' · ')[1] === options[expectedModes.indexOf(mode)].label
+      && await menu.getByRole('status').count() === 0 && await page.getByRole('dialog').count() === 0
+      && await page.getByTestId('chat-composer-input').inputValue() === ''
+      && await page.getByTestId('chat-message-stack').locator('[data-chat-item-kind="user-message"]').count() === 0
+      && isRecord(runtime) && runtime.activeRunId === null && runtime.issue === null && runtime.errorDetail === null
+      && await page.getByTestId('agent-sessions-pane').locator('button[aria-current="true"]').count() === 1
+      && await page.getByTestId('agent-sessions-pane').locator(`button[title=${JSON.stringify(this.title)}]`).getAttribute('aria-current') === 'true';
+    await this.saveEvidence(`permission-${selection}-${stage}`, { identity: this.identity, profile, options, picker, view, security, exactOptions, historyUnchanged, securityUnchanged, exact });
+    if (!exact) throw new Error('The exact native permission, checked UI mode, inherited default, security policy or empty history differs');
+    if (selection !== 'native' && saved.pending === selection) {
+      saved.selected = selection;
+      saved.pending = undefined;
+    }
   }
 
   async prepareTurn(cancellation = false): Promise<void> {
     this.requireCreated();
     if (this.pendingRun) throw new Error('A lifecycle run is already pending; automatic resend is forbidden');
-    const models = responseBody(await this.electron.fetchHostApi({
-      path: '/api/provider-models/selectable?capability=chat', method: 'GET', timeoutMs: 5_000,
-    }));
-    if (!Array.isArray(models.models) || models.models.length === 0) {
-      throw new Error('Real precondition missing: dedicated licensed Profile has no existing selectable chat model; no key, model or plugin will be changed');
-    }
     const view = await this.load();
+    await this.confirmDefaultModel(view);
     const items = knownFacts(view.items);
     const runtime = knownFacts(view.runtime);
     if (!Array.isArray(items) || !isRecord(runtime) || runtime.activeRunId !== null) {
@@ -94,11 +332,16 @@ export class SessionLifecycle extends Ability {
     const previousRunIds = items.filter(isRecord).map(item => item.runId).filter((id): id is string => typeof id === 'string');
     await this.observeRun(view, previousRunIds);
     this.pendingRun = { message: cancellation ? this.cancellationPrompt : this.prompt, previousRunIds, abortSubmitted: false };
+    await this.saveEvidence(cancellation ? 'stopSendPrepared' : 'firstSendPrepared', { identity: this.identity, previousRunIds, modelState: view.modelState, composerModel: 'personal/gpt-6-luna' });
   }
 
   async completeTurn(): Promise<boolean> {
     const runId = await this.bindUiRun();
     await this.waitForCompletedTurn(runId, 30_000);
+    await this.waitForRead('the exact native completed event and a covering inactive public view', 8_000, () => this.hasSettledRun(runId));
+    const view = await this.load();
+    this.completedHistory = JSON.stringify({ items: knownFacts(view.items), modelState: view.modelState });
+    await this.saveEvidence('completed', { identity: this.identity, runId, view, historySha256: createHash('sha256').update(this.completedHistory).digest('hex') });
     await this.disposeObservation();
     this.completedRunId = runId;
     this.pendingRun = undefined;
@@ -108,6 +351,10 @@ export class SessionLifecycle extends Ability {
   async confirmPersistedTurn(): Promise<boolean> {
     if (!this.completedRunId) throw new Error('A completed native turn must precede reload verification');
     await this.waitForCompletedTurn(this.completedRunId, 8_000);
+    const view = await this.load();
+    const history = JSON.stringify({ items: knownFacts(view.items), modelState: view.modelState });
+    if (!this.completedHistory || history !== this.completedHistory) throw new Error('Renderer reload changed the exact owned native messages or selected model');
+    await this.saveEvidence('persisted', { identity: this.identity, runId: this.completedRunId, view, historySha256: createHash('sha256').update(history).digest('hex'), sameHistory: true });
     return true;
   }
 
@@ -125,6 +372,7 @@ export class SessionLifecycle extends Ability {
       return runtime.activeRunId === runId && (runtime.phase === 'started' || runtime.phase === 'waiting_for_approval');
     });
     this.pendingRun!.abortSubmitted = true;
+    await this.saveEvidence('uiStopPrepared', { identity: this.identity, runId });
   }
 
   async abortTurn(): Promise<boolean> {
@@ -132,6 +380,7 @@ export class SessionLifecycle extends Ability {
     if (!runId || !this.pendingRun?.abortSubmitted) throw new Error('UI Stop requires the confirmed active owned run');
     await this.waitForRead('the exact public cancelled run event and a covering inactive view after UI Stop', 10_000,
       () => this.hasSettledRun(runId, true));
+    await this.saveEvidence('uiStopped', { identity: this.identity, runId, cancelled: true });
     await this.disposeObservation();
     this.pendingRun = undefined;
     return true;
@@ -147,6 +396,7 @@ export class SessionLifecycle extends Ability {
     if (!this.deletionSubmitted) throw new Error('The UI deletion must be submitted before reconciliation');
     await this.waitForRead('the exact UI-deleted identity to leave the public catalog', 8_000, async () => !await this.isInCatalog());
     this.deleted = true;
+    await this.saveEvidence('uiDeleted', { identity: this.identity, nativeCatalogAbsent: true });
     return true;
   }
 
@@ -158,6 +408,7 @@ export class SessionLifecycle extends Ability {
     this.requireSucceeded(await this.execute('session.management', 'sessions.delete'));
     await this.waitForRead('the exact deleted identity to leave the public catalog', 8_000, async () => !await this.isInCatalog());
     this.deleted = true;
+    await this.saveEvidence('cleanupDeleted', { identity: this.identity, nativeCatalogAbsent: true });
     return true;
   }
 
@@ -170,7 +421,30 @@ export class SessionLifecycle extends Ability {
   }
 
   private async cleanupSession(): Promise<void> {
-    if (!this.creationSubmitted || this.deleted) return;
+    if (!this.creationSubmitted) return;
+    if (this.thinking?.pending) {
+      const selection = this.thinking.pending;
+      const profile = await this.readThinking();
+      const confirmed = profile.level === this.thinking.targets[selection].level && isDeepStrictEqual(profile.options, this.thinking.profile.options);
+      await this.saveEvidence('thinkingCleanupReadback', { identity: this.identity, selection, profile, confirmed });
+      if (!confirmed) throw new Error('The original UI thinking mutation remains unresolved; retain its session without deletion or replay');
+      this.thinking.selected = selection;
+      this.thinking.pending = undefined;
+    }
+    if (this.permission?.pending) {
+      const selection = this.permission.pending;
+      const profile = await this.readPermission();
+      const confirmed = !profile.pending && profile.mode === (selection === 'inherit' ? null : selection)
+        && profile.defaultMode === this.permission.profile.defaultMode && isDeepStrictEqual(profile.options, this.permission.profile.options);
+      await this.saveEvidence('permissionCleanupReadback', { identity: this.identity, selection, profile, confirmed });
+      if (!confirmed) throw new Error('The original UI permission mutation remains unresolved; retain its session without deletion or replay');
+      this.permission.selected = selection;
+      this.permission.pending = undefined;
+    }
+    if (this.deleted) {
+      if (await this.isInCatalog()) throw new Error('The exact deleted lifecycle identity reappeared; no further mutation is safe');
+      return;
+    }
     if (!await this.isInCatalog()) {
       if (!this.creationConfirmed && !this.deletionSubmitted) {
         throw new Error(`Create outcome is unresolved; only reserved identity ${this.identity.sessionKey} may be reconciled, never recreated`);
@@ -178,7 +452,8 @@ export class SessionLifecycle extends Ability {
       return;
     }
     if (this.deletionSubmitted) {
-      throw new Error(`Deletion is unresolved for ${this.identity.sessionKey}; automatic mutation replay is forbidden`);
+      await this.confirmDeletion();
+      return;
     }
     if (this.pendingRun) {
       const view = await this.load();
@@ -277,13 +552,15 @@ export class SessionLifecycle extends Ability {
     if (cancellation && terminal.phase !== 'cancelled') throw new Error('The exact native run completed or failed instead of being cancelled by UI Stop');
     const runtime = knownFacts(view.runtime);
     const items = knownFacts(view.items);
-    return view.epoch === terminal.epoch && typeof view.seq === 'number' && view.seq >= terminal.seq
+    const settled = view.epoch === terminal.epoch && typeof view.seq === 'number' && view.seq >= terminal.seq
       && typeof view.cursor === 'number' && view.cursor >= terminal.cursor
       && isRecord(runtime) && runtime.activeRunId === null && ['completed', 'failed', 'cancelled', 'interrupted'].includes(String(runtime.phase))
       && (!cancellation || ['cancelled', 'interrupted'].includes(String(runtime.phase)) && runtime.issue === null && runtime.errorDetail === null)
       && Array.isArray(items) && items.some(item => isRecord(item) && item.kind === 'userMessage' && item.text === this.pendingRun?.message)
       && items.filter(item => isRecord(item) && item.kind === 'assistantTurn' && item.runId === runId)
         .every(item => isRecord(item) && (cancellation ? ['final', 'aborted'] : ['final', 'error', 'aborted']).includes(String(item.status)));
+    if (settled) await this.saveEvidence(cancellation ? 'cancelledTerminal' : 'settledTerminal', { identity: this.identity, terminal, view });
+    return settled;
   }
 
   private async disposeObservation(): Promise<void> {
@@ -343,14 +620,20 @@ export class SessionLifecycle extends Ability {
     return view;
   }
 
-  private async catalogEntry(): Promise<Record<string, unknown> | undefined> {
+  private async catalog(): Promise<Record<string, unknown>[]> {
     const body = responseBody(await this.electron.fetchHostApi({
       path: '/api/capabilities/execute', method: 'POST', timeoutMs: 5_000,
       body: { id: 'session.management', operationId: 'sessions.list',
         scope: { kind: 'runtime-instance', endpoint }, target: { kind: 'runtime-endpoint' }, input: { endpoint } },
     }));
-    if (!Array.isArray(body.sessions)) throw new Error('Public session catalog is unavailable or malformed');
-    return body.sessions.find((session): session is Record<string, unknown> => isRecord(session) && this.isOwnIdentity(session.sessionIdentity));
+    if (!Array.isArray(body.sessions) || !body.sessions.every(isRecord)) throw new Error('Public session catalog is unavailable or malformed');
+    return body.sessions;
+  }
+
+  private async catalogEntry(): Promise<Record<string, unknown> | undefined> {
+    const matches = (await this.catalog()).filter(session => this.isOwnIdentity(session.sessionIdentity));
+    if (matches.length > 1) throw new Error('The exact lifecycle identity is duplicated in the public catalog');
+    return matches[0];
   }
 
   private async isInCatalog(): Promise<boolean> { return await this.catalogEntry() !== undefined; }
@@ -362,7 +645,8 @@ export class SessionLifecycle extends Ability {
   }
 
   private assertOwnView(view: Record<string, unknown>): void {
-    if (view.sessionKey !== this.identity.sessionKey || !this.isOwnIdentity(view.identity)) {
+    if (view.sessionKey !== this.identity.sessionKey || !this.isOwnIdentity(view.identity)
+      || this.nativeSessionId && view.endpointSessionId !== this.nativeSessionId) {
       throw new Error('Public SessionView did not confirm the reserved lifecycle identity');
     }
   }

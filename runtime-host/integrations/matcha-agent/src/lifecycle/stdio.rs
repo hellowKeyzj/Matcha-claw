@@ -7,17 +7,31 @@ use foundation::process::{
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::sync::CancellationToken;
 
-use super::output::{OutputStream, StartupDiagnostic, StartupOutputClassifier};
+use super::{
+    logs::{LineRecorder, MatchaLifecycleLogBuffer},
+    output::{OutputStream, StartupDiagnostic, StartupOutputClassifier},
+};
 
 const READ_CHUNK_BYTES: usize = 8 * 1024;
 type DiagnosticCallback = dyn Fn(StartupDiagnostic) + Send + Sync;
 pub struct MatchaStdioActivation {
     report_diagnostic: Arc<DiagnosticCallback>,
+    log_buffer: MatchaLifecycleLogBuffer,
 }
 
 impl MatchaStdioActivation {
     pub fn new(report_diagnostic: Arc<dyn Fn(StartupDiagnostic) + Send + Sync>) -> Self {
-        Self { report_diagnostic }
+        Self::with_log_buffer(report_diagnostic, MatchaLifecycleLogBuffer::new())
+    }
+
+    pub fn with_log_buffer(
+        report_diagnostic: Arc<dyn Fn(StartupDiagnostic) + Send + Sync>,
+        log_buffer: MatchaLifecycleLogBuffer,
+    ) -> Self {
+        Self {
+            report_diagnostic,
+            log_buffer,
+        }
     }
 }
 
@@ -29,10 +43,11 @@ impl StdioActivation for MatchaStdioActivation {
         cancellation: CancellationToken,
     ) -> PolicyFuture<StdioActivationResult> {
         let report_diagnostic = Arc::clone(&self.report_diagnostic);
+        let log_buffer = self.log_buffer.clone();
         Box::pin(async move {
             let (stdin, stdout, stderr) = stdio.into_parts();
             drop(stdin);
-            activate_stdio(stdout, stderr, cancellation, report_diagnostic)
+            activate_stdio(stdout, stderr, cancellation, report_diagnostic, log_buffer)
         })
     }
 }
@@ -42,6 +57,7 @@ fn activate_stdio<O, E>(
     stderr: Option<E>,
     cancellation: CancellationToken,
     report_diagnostic: Arc<DiagnosticCallback>,
+    log_buffer: MatchaLifecycleLogBuffer,
 ) -> StdioActivationResult
 where
     O: AsyncRead + Send + Unpin + 'static,
@@ -59,6 +75,7 @@ where
         stdout,
         stderr,
         report_diagnostic,
+        log_buffer,
     )))
 }
 
@@ -66,15 +83,17 @@ async fn drain_outputs<O, E>(
     stdout: O,
     stderr: E,
     report_diagnostic: Arc<DiagnosticCallback>,
+    log_buffer: MatchaLifecycleLogBuffer,
 ) -> StdioDrainResult
 where
     O: AsyncRead + Unpin,
     E: AsyncRead + Unpin,
 {
     let stdout_diagnostics = Arc::clone(&report_diagnostic);
+    let stdout_logs = log_buffer.clone();
     let (stdout_result, stderr_result) = tokio::join!(
-        drain_output(stdout, OutputStream::Stdout, stdout_diagnostics),
-        drain_output(stderr, OutputStream::Stderr, report_diagnostic),
+        drain_output(stdout, OutputStream::Stdout, stdout_diagnostics, stdout_logs),
+        drain_output(stderr, OutputStream::Stderr, report_diagnostic, log_buffer),
     );
 
     if stdout_result.is_ok() && stderr_result.is_ok() {
@@ -88,19 +107,23 @@ async fn drain_output(
     mut output: impl AsyncRead + Unpin,
     stream: OutputStream,
     report_diagnostic: Arc<DiagnosticCallback>,
+    log_buffer: MatchaLifecycleLogBuffer,
 ) -> std::io::Result<()> {
     let mut classifier = StartupOutputClassifier::new(stream);
+    let mut recorder = LineRecorder::new(stream, log_buffer);
     let mut chunk = [0; READ_CHUNK_BYTES];
 
     loop {
         let read = output.read(&mut chunk).await?;
         if read == 0 {
+            recorder.finish();
             if let Some(diagnostic) = classifier.finish() {
                 report_diagnostic(diagnostic);
             }
             return Ok(());
         }
         let bytes = &chunk[..read];
+        recorder.push(bytes);
         classifier.push(bytes, |diagnostic| report_diagnostic(diagnostic));
     }
 }
@@ -135,6 +158,7 @@ mod tests {
             Some(stderr),
             CancellationToken::new(),
             activation.report_diagnostic,
+            activation.log_buffer,
         ));
         let stdout_release = Arc::clone(&stderr_drained);
         let stdout_task = async move {
@@ -181,6 +205,7 @@ mod tests {
             None::<tokio::io::Empty>,
             cancellation,
             activation.report_diagnostic,
+            activation.log_buffer,
         );
 
         assert!(matches!(result, StdioActivationResult::Cancelled));
@@ -195,6 +220,7 @@ mod tests {
             Some(tokio::io::empty()),
             CancellationToken::new(),
             activation.report_diagnostic,
+            activation.log_buffer,
         );
 
         assert!(matches!(result, StdioActivationResult::Unavailable));
@@ -212,6 +238,7 @@ mod tests {
             Some(stderr),
             CancellationToken::new(),
             activation.report_diagnostic,
+            activation.log_buffer,
         ));
         let drain_task = tokio::spawn(drain);
 

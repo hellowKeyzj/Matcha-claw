@@ -6,8 +6,10 @@ use super::config_store::{
     OpenClawConfigDocument, OpenClawConfigMutation, OpenClawConfigStore, OpenClawConfigStoreError,
     OpenClawConfigUpdate,
 };
+use super::plugins::ManagedPluginReconcile;
 
 pub(crate) const MEMORY_PLUGIN_ID: &str = "memory-lancedb-pro";
+pub(crate) const TASK_MANAGER: &str = "task-manager";
 const LOCAL_MINILM_PROVIDER: &str = "local-minilm";
 const LOCAL_MINILM_MODEL: &str = "all-MiniLM-L6-v2";
 
@@ -54,6 +56,7 @@ impl PluginLifecycleTransitionState {
 pub(crate) fn apply_transition_config<F, P>(
     store: &OpenClawConfigStore,
     transition: &PluginLifecycleTransitionState,
+    managed: Option<&ManagedPluginReconcile>,
     mut set_plugin_enabled: F,
     prepare_effects: P,
 ) -> Result<OpenClawConfigUpdate, OpenClawConfigStoreError>
@@ -66,11 +69,11 @@ where
         let mut changed = false;
         for plugin_id in &transition.next_enabled_plugin_ids {
             changed |= set_plugin_enabled(document, plugin_id, true);
-            changed |= apply_enable_config(document, plugin_id);
+            changed |= apply_plugin_defaults(document, plugin_id, true, managed);
         }
         for plugin_id in &transition.newly_disabled_plugin_ids {
             changed |= set_plugin_enabled(document, plugin_id, false);
-            changed |= apply_disable_config(document, plugin_id);
+            changed |= apply_plugin_defaults(document, plugin_id, false, None);
         }
         Ok(if changed {
             OpenClawConfigMutation::changed()
@@ -83,6 +86,7 @@ where
 pub(crate) fn apply_startup_config<I>(
     store: &OpenClawConfigStore,
     enabled_plugin_ids: I,
+    managed: Option<&ManagedPluginReconcile>,
 ) -> Result<OpenClawConfigUpdate, OpenClawConfigStoreError>
 where
     I: IntoIterator,
@@ -90,7 +94,7 @@ where
 {
     store.update_private_document(|document| {
         let changed = enabled_plugin_ids.into_iter().fold(false, |changed, id| {
-            changed | apply_enable_config(document, id.as_ref())
+            changed | apply_plugin_defaults(document, id.as_ref(), true, managed)
         });
         if changed {
             OpenClawConfigMutation::changed()
@@ -100,20 +104,81 @@ where
     })
 }
 
-pub(crate) fn apply_enable_config(document: &mut OpenClawConfigDocument, plugin_id: &str) -> bool {
-    if plugin_id == MEMORY_PLUGIN_ID {
-        ensure_memory_plugin_configured(document)
-    } else {
-        false
+fn apply_plugin_defaults(
+    document: &mut OpenClawConfigDocument,
+    plugin_id: &str,
+    enabled: bool,
+    managed: Option<&ManagedPluginReconcile>,
+) -> bool {
+    plugin_defaults(plugin_id, enabled, managed).is_some_and(|defaults| defaults.apply(document))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PluginDefaults {
+    EnableMemory,
+    ReleaseMemorySlot,
+    TaskPromptAccess,
+}
+
+impl PluginDefaults {
+    pub(crate) fn apply(self, document: &mut OpenClawConfigDocument) -> bool {
+        match self {
+            Self::EnableMemory => ensure_memory_plugin_configured(document),
+            Self::ReleaseMemorySlot => release_memory_slot(document),
+            Self::TaskPromptAccess => default_task_prompt_access(document),
+        }
     }
 }
 
-pub(crate) fn apply_disable_config(document: &mut OpenClawConfigDocument, plugin_id: &str) -> bool {
-    if plugin_id == MEMORY_PLUGIN_ID {
-        release_memory_slot(document)
-    } else {
-        false
+pub(crate) fn plugin_defaults(
+    plugin_id: &str,
+    enabled: bool,
+    managed: Option<&ManagedPluginReconcile>,
+) -> Option<PluginDefaults> {
+    match (plugin_id, enabled) {
+        (MEMORY_PLUGIN_ID, true) => Some(PluginDefaults::EnableMemory),
+        (MEMORY_PLUGIN_ID, false) => Some(PluginDefaults::ReleaseMemorySlot),
+        (TASK_MANAGER, true)
+            if managed.is_some_and(|result| result.confirms_installed(TASK_MANAGER)) =>
+        {
+            Some(PluginDefaults::TaskPromptAccess)
+        }
+        _ => None,
     }
+}
+
+fn default_task_prompt_access(document: &mut OpenClawConfigDocument) -> bool {
+    // Do not override policy inherited through a native $include.
+    if document.get("$include").is_some() {
+        return false;
+    }
+    let Some(mut policy) = document.get_mut("plugins").and_then(Value::as_object_mut) else {
+        return false;
+    };
+    if policy.get("enabled") == Some(&Value::Bool(false)) {
+        return false;
+    }
+    for field in ["entries", TASK_MANAGER, "hooks"] {
+        if policy.contains_key("$include") {
+            return false;
+        }
+        let Some(child) = policy
+            .entry(field)
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+        else {
+            return false;
+        };
+        policy = child;
+    }
+    if policy.contains_key("$include")
+        || policy.contains_key("allowConversationAccess")
+        || policy.get("allowPromptInjection") == Some(&Value::Bool(false))
+    {
+        return false;
+    }
+    policy.insert("allowConversationAccess".into(), Value::Bool(true));
+    true
 }
 
 fn ensure_memory_plugin_configured(document: &mut OpenClawConfigDocument) -> bool {
@@ -285,7 +350,12 @@ mod tests {
     #[test]
     fn enable_sets_legacy_defaults_inside_plugin_config() {
         let mut document = OpenClawConfigDocument::empty();
-        assert!(apply_enable_config(&mut document, MEMORY_PLUGIN_ID));
+        assert!(apply_plugin_defaults(
+            &mut document,
+            MEMORY_PLUGIN_ID,
+            true,
+            None
+        ));
         let value = document.as_value();
         let config = &value["plugins"]["entries"][MEMORY_PLUGIN_ID]["config"];
         assert_eq!(value["plugins"]["slots"]["memory"], MEMORY_PLUGIN_ID);
@@ -314,8 +384,18 @@ mod tests {
                 "allow": [MEMORY_PLUGIN_ID]
             }),
         );
-        assert!(apply_enable_config(&mut document, MEMORY_PLUGIN_ID));
-        assert!(apply_disable_config(&mut document, MEMORY_PLUGIN_ID));
+        assert!(apply_plugin_defaults(
+            &mut document,
+            MEMORY_PLUGIN_ID,
+            true,
+            None
+        ));
+        assert!(apply_plugin_defaults(
+            &mut document,
+            MEMORY_PLUGIN_ID,
+            false,
+            None
+        ));
         let value = document.as_value();
         assert_eq!(
             value["plugins"]["slots"],

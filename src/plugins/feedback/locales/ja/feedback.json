@@ -1,0 +1,79 @@
+{
+  "tabTitle": "フィードバック",
+  "entry": {
+    "title": "フィードバックを送信",
+    "ariaLabel": "フィードバックタブを開く"
+  },
+  "kind": {
+    "bug": "不具合",
+    "feature": "要望",
+    "experience": "改善"
+  },
+  "severity": {
+    "minor": "軽微",
+    "major": "支障あり",
+    "blocker": "進行不能"
+  },
+  "composer": {
+    "titlePlaceholder": "問題や要望を一言で入力",
+    "bodyPlaceholder": "発生した状況をそのまま書いてください。Ctrl+V でスクリーンショット貼付、または動画をドロップできます…",
+    "dropHint": "ドロップして画像・動画を追加",
+    "addMedia": "画像/動画",
+    "addMediaTitle": "スクリーンショットや録画を追加（ドラッグ＆ドロップ・貼付対応）",
+    "removeAttachment": "添付を削除",
+    "previewAttachment": "添付をプレビュー",
+    "closePreview": "プレビューを閉じる",
+    "uploading": "準備中…"
+  },
+  "diagnostics": {
+    "toggle": "診断ログを添付",
+    "inspectAria": "自動取得される環境情報を確認",
+    "snapshotTitle": "マスク済み診断スナップショット",
+    "version": "バージョン",
+    "platform": "OS",
+    "route": "画面",
+    "account": "アカウント",
+    "logs": "診断ログ",
+    "logsValue": "runtime / renderer"
+  },
+  "actions": {
+    "submit": "送信",
+    "collectingDiagnostics": "診断ログを収集中…",
+    "uploadingAttachments": "メディアを送信中…",
+    "submitting": "送信中…",
+    "submitAnother": "続けて送信",
+    "done": "完了"
+  },
+  "receipt": {
+    "title": "フィードバックを受け付けました",
+    "withBoth": "メディア {{count}} 件とマスク済み診断パッケージを添付しました",
+    "withMedia": "メディア {{count}} 件を添付しました",
+    "withDiagnostics": "マスク済み診断パッケージを添付しました",
+    "plain": "クラウドの課題キューに登録されました"
+  },
+  "guest": {
+    "title": "Matcha アカウントでログインして送信",
+    "subtitle": "ログインすると環境情報と追跡番号が自動で紐づきます。",
+    "signIn": "ログインへ",
+    "exportLocal": "診断パッケージをローカル保存",
+    "exporting": "書き出し中…",
+    "exported": "診断パッケージを保存しました",
+    "exportCancelled": "書き出しをキャンセルしました",
+    "exportFailed": "診断パッケージの書き出しに失敗しました"
+  },
+  "errors": {
+    "titleRequired": "まず概要を入力してください",
+    "tooManyAttachments": "メディア添付は最大 6 件までです",
+    "unsupportedType": "PNG/JPG/WebP/GIF 画像および MP4/WebM/MOV 動画のみ対応しています",
+    "imageTooLarge": "画像は 1 枚あたり 10 MB 以下にしてください",
+    "videoTooLarge": "動画は 1 本あたり 50 MB 以下にしてください",
+    "totalTooLarge": "添付ファイルの合計は 250 MiB 以下にしてください",
+    "diagnosticsTooLarge": "診断アーカイブが 50 MiB を超えています。チェックを外すと送信できます",
+    "stageFailed": "添付ファイルの準備に失敗しました",
+    "diagnosticsFailed": "診断ログの収集に失敗しました。チェックを外して送信できます。",
+    "submitFailed": "送信に失敗しました。しばらくして再試行してください"
+  },
+  "toast": {
+    "pasted": "メディア {{count}} 件を貼り付けました"
+  }
+}

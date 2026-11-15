@@ -1,109 +1,81 @@
 import { Check, Duration, Task, Wait } from '@serenity-js/core';
-import { Ensure, equals } from '@serenity-js/assertions';
-import { Clear, Click, Enter, Hover, Navigate, isEnabled, isVisible } from '@serenity-js/web';
+import { Ensure, equals, includes } from '@serenity-js/assertions';
+import { Clear, Click, Enter, Hover, Navigate, isActive, isEnabled, isVisible } from '@serenity-js/web';
 import {
   AbortOwnedLifecycleTurn, CleanUpOwnedLifecycleSession, CompleteOwnedLifecycleTurn, ConfirmOwnedLifecyclePersistence,
-  CreateOwnedLifecycleSession, DeleteOwnedLifecycleSession, ExpandLifecycleCatalogBuckets,
-  PrepareLifecycleDeletion, PrepareLifecycleStop, PrepareLifecycleTurn, RenameOwnedLifecycleSession, RestoreLifecycleCatalogBuckets,
+  CreateOwnedLifecycleSession, DeleteOwnedLifecycleSession, LocateLifecycleSession,
+  PrepareLifecycleDeletion, PrepareLifecycleStop, PrepareLifecycleTurn, RenameOwnedLifecycleSession,
 } from '../interactions/session-lifecycle.interaction.js';
+import { ChatLayoutPage } from '../pages/chat-layout.page.js';
 import { ChatPage } from '../pages/chat.page.js';
+import { SessionCancellationPage } from '../pages/session-cancellation.page.js';
 import { SessionLifecyclePage } from '../pages/session-lifecycle.page.js';
-import { SessionDirectoryIsReady } from '../questions/chat.question.js';
+import { ChatInputValue } from '../questions/chat.question.js';
+import { SessionCancellationInput, SessionCancellationTitle } from '../questions/session-cancellation.question.js';
 import {
-  LifecycleAssistantIsVisible, LifecycleCancellationPrompt, LifecycleCatalogEntryIsPresent, LifecycleCatalogTitle,
-  LifecycleDeleteDialogMatches, LifecyclePrompt, LifecycleSelector, LifecycleTitle, LifecycleUserIsVisible,
+  LifecycleAgentExpanded, LifecycleAssistantText, LifecycleCancellationPrompt, LifecycleCatalogTitle,
+  LifecycleMarker, LifecyclePrompt, LifecycleSelector, LifecycleTitle, LifecycleUserText, LifecycleWasPrepared,
 } from '../questions/session-lifecycle.question.js';
 import { EnterChat } from './chat.task.js';
+import { OpenPeerDraftJourney } from './chat-drafts.task.js';
 
-export const CreateLifecycleSession = () => Task.where('#actor prepares one isolated native session for the Chat lifecycle journey', CreateOwnedLifecycleSession());
-
-export const RenameLifecycleSession = () => Task.where('#actor renames its session through the current switchboard editor and reads the native label back',
-  Wait.upTo(Duration.ofSeconds(8)).until(LifecycleCatalogEntryIsPresent(), equals(true)),
-  Hover.over(ChatPage.session(LifecycleSelector())),
-  Click.on(SessionLifecyclePage.rename(LifecycleSelector())),
-  Wait.until(SessionLifecyclePage.renameInput, isEnabled()),
-  Clear.theValueOf(SessionLifecyclePage.renameInput),
-  Enter.theValue(LifecycleTitle()).into(SessionLifecyclePage.renameInput),
-  Click.on(SessionLifecyclePage.saveRename),
-  Wait.upTo(Duration.ofSeconds(8)).until(SessionLifecyclePage.renameInput.isPresent(), equals(false)),
-  RenameOwnedLifecycleSession(),
-  Ensure.that(LifecycleCatalogTitle(), equals(LifecycleTitle())),
+const OpenLifecycleActions = () => Task.where('#actor opens actions only for the uniquely located owned OpenClaw session',
+  Hover.over(SessionLifecyclePage.session(LifecycleSelector())), Click.on(SessionLifecyclePage.actions(LifecycleSelector())),
+  Wait.until(SessionCancellationPage.menus.count(), equals(1)),
 );
 
-export const CompleteLifecycleTurn = () => Task.where('#actor sends once through the composer and verifies a real completed native turn',
-  Wait.upTo(Duration.ofSeconds(8)).until(ChatPage.input, isEnabled()),
-  Clear.theValueOf(ChatPage.input),
-  Enter.theValue(LifecyclePrompt()).into(ChatPage.input),
-  Wait.upTo(Duration.ofSeconds(8)).until(SessionLifecyclePage.send, isEnabled()),
-  PrepareLifecycleTurn(),
-  Click.on(SessionLifecyclePage.send),
-  CompleteOwnedLifecycleTurn(),
-  Wait.upTo(Duration.ofSeconds(8)).until(LifecycleUserIsVisible(), equals(true)),
-  Wait.upTo(Duration.ofSeconds(8)).until(LifecycleAssistantIsVisible(), equals(true)),
+export const CreateLifecycleSession = () => Task.where('#actor records the original empty drafts and creates one reserved native OpenClaw session',
+  OpenPeerDraftJourney(), CreateOwnedLifecycleSession(),
 );
-
-export const VerifyLifecyclePersistence = () => Task.where('#actor verifies native final-turn persistence and its reloaded UI',
-  ConfirmOwnedLifecyclePersistence(),
-  Wait.upTo(Duration.ofSeconds(8)).until(LifecycleUserIsVisible(), equals(true)),
-  Wait.upTo(Duration.ofSeconds(8)).until(LifecycleAssistantIsVisible(), equals(true)),
+export const RenameLifecycleSession = () => Task.where('#actor renames the confirmed native identity through its current sidebar menu and application dialog',
+  LocateLifecycleSession(), OpenLifecycleActions(), Click.on(SessionCancellationPage.rename),
+  Wait.until(SessionCancellationPage.dialogs.count(), equals(1)),
+  Ensure.that(SessionCancellationInput(), equals(LifecycleCatalogTitle())), Ensure.that(SessionCancellationPage.input, isActive()),
+  Enter.theValue(LifecycleTitle()).into(SessionCancellationPage.input), Ensure.that(SessionCancellationPage.save, isEnabled()),
+  Click.on(SessionCancellationPage.save), Wait.until(SessionCancellationPage.dialogs.count(), equals(0)),
+  RenameOwnedLifecycleSession(), LocateLifecycleSession(), Ensure.that(LifecycleCatalogTitle(), equals(LifecycleTitle())),
 );
-
-export const CancelLifecycleTurn = () => Task.where('#actor sends a second prompt and stops its confirmed active native run through the composer',
-  Wait.upTo(Duration.ofSeconds(8)).until(ChatPage.input, isEnabled()),
-  Clear.theValueOf(ChatPage.input),
-  Enter.theValue(LifecycleCancellationPrompt()).into(ChatPage.input),
-  Wait.upTo(Duration.ofSeconds(8)).until(SessionLifecyclePage.send, isEnabled()),
-  PrepareLifecycleTurn(true),
-  Click.on(SessionLifecyclePage.send),
-  Wait.upTo(Duration.ofSeconds(8)).until(SessionLifecyclePage.stop, isEnabled()),
-  PrepareLifecycleStop(),
-  Click.on(SessionLifecyclePage.stop),
-  AbortOwnedLifecycleTurn(),
-  Wait.upTo(Duration.ofSeconds(8)).until(SessionLifecyclePage.stop.isPresent(), equals(false)),
+export const CompleteLifecycleTurn = () => Task.where('#actor sends once through the luna composer and verifies the completed native turn and exact UI answer',
+  Wait.upTo(Duration.ofSeconds(8)).until(ChatPage.input, isEnabled()), Ensure.that(ChatInputValue(), equals('')),
+  Enter.theValue(LifecyclePrompt()).into(ChatPage.input), Wait.upTo(Duration.ofSeconds(8)).until(SessionLifecyclePage.send, isEnabled()),
+  PrepareLifecycleTurn(), Click.on(SessionLifecyclePage.send), CompleteOwnedLifecycleTurn(),
+  Wait.upTo(Duration.ofSeconds(8)).until(LifecycleUserText(), equals(LifecyclePrompt())),
+  Wait.upTo(Duration.ofSeconds(8)).until(LifecycleAssistantText(), equals(LifecycleMarker())),
 );
-
-export const DeleteLifecycleSession = () => Task.where('#actor confirms deletion in the current application dialog and verifies native catalog absence',
-  Click.on(ChatPage.identity),
-  Click.on(ChatPage.sessionsTab),
-  Wait.upTo(Duration.ofSeconds(8)).until(SessionDirectoryIsReady(), equals(true)),
-  Check.whether(ChatPage.normalSessionsTab, isVisible()).andIfSo(Click.on(ChatPage.normalSessionsTab)),
-  ExpandLifecycleCatalogBuckets(),
-  Hover.over(ChatPage.session(LifecycleSelector())),
-  Click.on(SessionLifecyclePage.delete(LifecycleSelector())),
-  Wait.until(SessionLifecyclePage.deleteDialog, isVisible()),
-  Ensure.that(LifecycleDeleteDialogMatches(), equals(true)),
-  Wait.until(SessionLifecyclePage.confirmDelete, isEnabled()),
-  PrepareLifecycleDeletion(),
-  Click.on(SessionLifecyclePage.confirmDelete),
-  Wait.upTo(Duration.ofSeconds(8)).until(SessionLifecyclePage.deleteDialog.isPresent(), equals(false)),
-  DeleteOwnedLifecycleSession(),
-  Ensure.that(LifecycleCatalogEntryIsPresent(), equals(false)),
-  RestoreLifecycleCatalogBuckets(),
-  Click.on(ChatPage.switchboardBackdrop),
+export const VerifyLifecyclePersistence = () => Task.where('#actor verifies identical native final messages and their UI after a Renderer reload',
+  ConfirmOwnedLifecyclePersistence(), Wait.upTo(Duration.ofSeconds(8)).until(LifecycleUserText(), equals(LifecyclePrompt())),
+  Wait.upTo(Duration.ofSeconds(8)).until(LifecycleAssistantText(), equals(LifecycleMarker())),
 );
-
-export const ReloadLifecycleCatalog = () => Task.where('#actor reloads only the renderer and opens its ordinary session catalog',
-  Check.whether(ChatPage.switchboard, isVisible()).andIfSo(
-    RestoreLifecycleCatalogBuckets(),
-    Click.on(ChatPage.switchboardBackdrop),
+export const CancelLifecycleTurn = () => Task.where('#actor sends the second prompt once and stops its exact confirmed active native run through the composer',
+  Wait.upTo(Duration.ofSeconds(8)).until(ChatPage.input, isEnabled()), Ensure.that(ChatInputValue(), equals('')),
+  Enter.theValue(LifecycleCancellationPrompt()).into(ChatPage.input), Wait.upTo(Duration.ofSeconds(8)).until(SessionLifecyclePage.send, isEnabled()),
+  PrepareLifecycleTurn(true), Click.on(SessionLifecyclePage.send), Wait.upTo(Duration.ofSeconds(8)).until(SessionLifecyclePage.stop, isEnabled()),
+  PrepareLifecycleStop(), Click.on(SessionLifecyclePage.stop), AbortOwnedLifecycleTurn(),
+  Wait.upTo(Duration.ofSeconds(8)).until(SessionLifecyclePage.stops.count(), equals(0)),
+);
+export const DeleteLifecycleSession = () => Task.where('#actor confirms deletion of only its settled renamed session in the application dialog and native catalog',
+  LocateLifecycleSession(), OpenLifecycleActions(), Click.on(SessionCancellationPage.delete),
+  Wait.until(SessionCancellationPage.dialogs.count(), equals(1)), Ensure.that(SessionCancellationTitle(), includes(LifecycleTitle())),
+  Ensure.that(SessionCancellationPage.cancel, isActive()), Ensure.that(SessionCancellationPage.alerts.count(), equals(0)),
+  Ensure.that(SessionCancellationPage.confirmDelete, isEnabled()), PrepareLifecycleDeletion(), Click.on(SessionCancellationPage.confirmDelete),
+  DeleteOwnedLifecycleSession(), Wait.until(SessionCancellationPage.dialogs.count(), equals(0)),
+  Wait.until(SessionLifecyclePage.renamed(LifecycleTitle()).count(), equals(0)),
+);
+export const ReloadLifecycleCatalog = () => Task.where('#actor reloads only the Renderer, enters usable Chat and expands the real OpenClaw sidebar group',
+  Navigate.reloadPage(), EnterChat(),
+  Check.whether(ChatLayoutPage.expandSessions, isVisible()).andIfSo(Click.on(ChatLayoutPage.expandSessions)),
+  Check.whether(LifecycleAgentExpanded(), equals('false')).andIfSo(Click.on(SessionLifecyclePage.agent)),
+);
+export const OpenLifecycleSession = () => Task.where('#actor opens only the unique current row bound to the owned full native identity',
+  LocateLifecycleSession(), Wait.upTo(Duration.ofSeconds(8)).until(SessionLifecyclePage.session(LifecycleSelector()), isVisible()),
+  Click.on(SessionLifecyclePage.session(LifecycleSelector())), Wait.until(ChatPage.input, isEnabled()),
+);
+export const ClearOwnedLifecyclePrompt = () => Task.where('#actor clears only either exact unsent prompt belonging to this lifecycle journey',
+  Check.whether(LifecycleWasPrepared(), equals(true)).andIfSo(
+    Check.whether(ChatInputValue(), equals('')).andIfSo().otherwise(
+      Check.whether(ChatInputValue(), equals(LifecyclePrompt())).andIfSo().otherwise(Ensure.that(ChatInputValue(), equals(LifecycleCancellationPrompt()))),
+      Clear.theValueOf(ChatPage.input), Wait.until(ChatInputValue(), equals('')),
+    ),
   ),
-  Navigate.reloadPage(),
-  EnterChat(),
-  Click.on(ChatPage.identity),
-  Click.on(ChatPage.sessionsTab),
-  Wait.upTo(Duration.ofSeconds(8)).until(SessionDirectoryIsReady(), equals(true)),
-  Check.whether(ChatPage.normalSessionsTab, isVisible()).andIfSo(Click.on(ChatPage.normalSessionsTab)),
-  ExpandLifecycleCatalogBuckets(),
 );
-
-export const OpenLifecycleSession = () => Task.where('#actor opens only the exact lifecycle session from the visible catalog',
-  Wait.upTo(Duration.ofSeconds(8)).until(LifecycleCatalogEntryIsPresent(), equals(true)),
-  Click.on(ChatPage.session(LifecycleSelector())),
-  Click.on(ChatPage.identity),
-  Click.on(ChatPage.sessionsTab),
-  Wait.upTo(Duration.ofSeconds(8)).until(SessionDirectoryIsReady(), equals(true)),
-  RestoreLifecycleCatalogBuckets(),
-  Click.on(ChatPage.switchboardBackdrop),
-);
-
-export const RestoreLifecycleSession = () => Task.where('#actor restores UI changes and cleans up only its own lifecycle resource', CleanUpOwnedLifecycleSession());
+export const RestoreLifecycleSession = () => Task.where('#actor precisely reconciles only its owned lifecycle resource and releases the observer', CleanUpOwnedLifecycleSession());

@@ -92,6 +92,8 @@ fn prepare_host_stage(
         open_claw_secret,
         organization_store,
         runtime_state_dir,
+        product_state_dir,
+        runtime_local_dir,
         world_postgres,
         world_storage_targets,
         world_source_access,
@@ -113,6 +115,8 @@ fn prepare_host_stage(
         open_claw_secret,
         organization_store,
         runtime_state_dir,
+        product_state_dir,
+        runtime_local_dir,
         world_postgres,
         world_storage_targets,
         world_source_access,
@@ -121,7 +125,7 @@ fn prepare_host_stage(
         searxng_resources_dir,
         app_log_dir,
         runtime_observation,
-    });
+    })?;
     Ok((parent_callback, prepared))
 }
 
@@ -171,11 +175,14 @@ fn build_peer_runtime_stage(
     let world_guardian = prepared.openclaw_input.guardian_executable.clone();
     let open_claw_world_projection = prepared.openclaw_input.world_runtime_host.clone();
     let matcha_world_projection = prepared.matcha_input.world_runtime_host.clone();
+    let openclaw_state_root = prepared.openclaw_input.state_dir.clone();
+    let matcha_state_root = prepared.matcha_input.storage_root.clone();
     let open_claw = OpenClawDriver::prepare(prepared.openclaw_input, prepared.openclaw_secret)
         .map_err(ConstructionError::OpenClaw)?;
     let sealed = resources::provision_sealed_resources(
         &prepared.runtime_state_dir,
-        &prepared.diagnostics_state_root,
+        &prepared.runtime_local_dir,
+        &openclaw_state_root,
         prepared.sealed_runtime_token,
     )?;
     let matcha = build_peer(
@@ -188,15 +195,17 @@ fn build_peer_runtime_stage(
     let fleet_private_root = resources::provision_fleet_private_root(
         resources::fleet_private_root_path(&prepared.runtime_state_dir),
     )?;
-    let provider_cascade = resources::provision_provider_cascade(&prepared.diagnostics_state_root)?;
+    let provider_cascade = resources::provision_provider_cascade(&prepared.product_state_root)?;
     let diagnostics = resources::prepare_diagnostics_archive(
-        &prepared.diagnostics_state_root,
+        &prepared.product_state_root,
+        &openclaw_state_root,
+        matcha_state_root,
         prepared.app_log_dir,
         prepared.runtime_observation.clone(),
     );
     let organization = resources::provision_organization_owner(
         prepared.organization_store,
-        prepared.diagnostics_state_root.as_path(),
+        prepared.product_state_root.as_path(),
     )?;
     let provisioned = provisioning::ProvisionedHost {
         #[cfg(unix)]
@@ -209,7 +218,7 @@ fn build_peer_runtime_stage(
         initial_world: prepared.initial_world,
         world_authority: prepared.world_authority,
         world_native: prepared.world_native,
-        diagnostics_state_root: prepared.diagnostics_state_root,
+        product_state_root: prepared.product_state_root,
         runtime_observation: prepared.runtime_observation,
         matcha_startup_diagnostics: prepared.matcha_startup_diagnostics,
         openclaw_startup_diagnostics: prepared.openclaw_startup_diagnostics,
@@ -275,7 +284,7 @@ fn spawn_owner_runtime_stage(
         initial_world,
         world_authority,
         world_native,
-        diagnostics_state_root,
+        product_state_root,
         runtime_observation,
         matcha_startup_diagnostics,
         openclaw_startup_diagnostics,
@@ -311,7 +320,7 @@ fn spawn_owner_runtime_stage(
                 .map(|projection| runtime.matcha_runtime_driver.world_investigation(projection)),
         },
         verifier,
-        diagnostics_state_root,
+        product_state_root,
         runtime_host_mcp_executable,
         runtime_host_mcp_state_dir,
         provider_cascade,
@@ -369,10 +378,10 @@ fn wire_session_ingress(owners: &mut owners::RuntimeOwners, runtime: &mut PeerRu
     );
 }
 
-fn wire_cron_receipts(owners: &mut owners::RuntimeOwners, runtime: &PeerRuntimeArtifacts) {
+fn wire_cron_changes(owners: &mut owners::RuntimeOwners, runtime: &PeerRuntimeArtifacts) {
     let changed = runtime
         .event_sinks
-        .cron_changed()
+        .matcha_cron_changed()
         .expect("Cron change sink must be available during construction");
     let client = runtime.matcha_runtime_driver.native_client();
     let lifecycle = runtime.matcha_runtime_driver.lifecycle_handle();
@@ -384,18 +393,29 @@ fn wire_cron_receipts(owners: &mut owners::RuntimeOwners, runtime: &PeerRuntimeA
             eprintln!("[matcha-cron] receipt observation stopped: {error}");
         }
     });
-    owners
+    let cron_scope = owners
         .tasks
         .module_scope_mut("cron")
-        .expect("Cron module scope must exist")
-        .register_event_subscription("matcha-cron-receipts", move || async move {
+        .expect("Cron module scope must exist");
+    let gateway = Arc::clone(&runtime.open_claw.gateway);
+    let changed = runtime
+        .event_sinks
+        .open_claw_cron_changed()
+        .expect("OpenClaw Cron change sink must be available during construction");
+    gateway.set_cron_change_sink(Some(changed));
+    cron_scope.register_event_subscription(::cron::OPENCLAW_CHANGES_SUBSCRIPTION, move || {
+        async move { gateway.set_cron_change_sink(None) }
+    });
+    cron_scope.register_event_subscription(::cron::MATCHA_RECEIPTS_SUBSCRIPTION, move || {
+        async move {
             if task.cancel_and_join().await.is_err() {
                 failures
                     .lock()
                     .expect("owner join failure state lock poisoned")
-                    .push("matcha-cron-receipts");
+                    .push(::cron::MATCHA_RECEIPTS_SUBSCRIPTION);
             }
-        });
+        }
+    });
 }
 
 fn wire_session_catalog(owners: &mut owners::RuntimeOwners, runtime: &PeerRuntimeArtifacts) {
@@ -494,7 +514,7 @@ fn assemble_host(
     );
     events.set_world_hints(owners.world.subscribe_hints());
     events.set_call_changes(calls.subscribe());
-    events.set_organization_changes(owners.organization_handle.subscribe_schedule_changes());
+    events.set_organization_changes(owners.organization_handle.subscribe_changes());
     let handles = handle_wiring::build_handles(
         handle_wiring::HostHandleInput {
             admission: Arc::clone(&admission),
@@ -555,7 +575,7 @@ impl Host {
             spawn_owner_runtime_stage(provisioned, &runtime, &admission, verifier)?;
         wire_session_ingress(&mut owners, &mut runtime);
         wire_session_catalog(&mut owners, &runtime);
-        wire_cron_receipts(&mut owners, &runtime);
+        wire_cron_changes(&mut owners, &runtime);
         wire_diagnostics_forwarders(&mut owners, &runtime);
         search_lifecycle::observe_runtime_changes(
             owners

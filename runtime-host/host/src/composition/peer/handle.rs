@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
-use foundation::execution::OwnerRuntimeHandle;
+use foundation::{execution::OwnerRuntimeHandle, process::supervision::SupervisorPhase};
 use openclaw::gateway::request::{
     OpenClawBrowserGatewayRequest, OpenClawCanvasGatewayRequest, OpenClawMcpAppGatewayRequest,
     OpenClawProgressCardGatewayRequest, OpenClawQuestionListGatewayRequest,
-    OpenClawQuestionResolveGatewayRequest,
+    OpenClawQuestionResolveGatewayRequest, OpenClawVideoTaskRefreshGatewayRequest,
 };
 use platform::call::CallReceipt;
 use runtime_directory::{RuntimeControlLifecycleError, RuntimeDriverIdentity, call::RuntimeControlCallContext};
@@ -43,7 +43,28 @@ impl runtime_directory::RuntimeEndpointDirectorySource for PeerHandle {
     }
 }
 
-impl openclaw::plugins::OpenClawPluginsRestartPort for PeerHandle {
+impl openclaw::plugins::OpenClawPluginsLifecyclePort for PeerHandle {
+    fn start_openclaw_runtime<'a>(&'a self) -> plugins_module::ports::PluginsFuture<'a, bool> {
+        Box::pin(async move {
+            let Some(reservation) = self.open_claw.try_reserve_lifecycle() else {
+                return false;
+            };
+            match self.open_claw.supervisor_handle().snapshot().phase() {
+                SupervisorPhase::Running => return true,
+                SupervisorPhase::Idle => {}
+                _ => return false,
+            }
+            matches!(
+                self.request_command(|reply| PeerCommand::AutostartOpenClaw {
+                    reservation: Arc::new(reservation),
+                    reply,
+                })
+                .await,
+                Ok(Ok(state)) if state.lifecycle() == crate::RuntimeLifecycle::Running
+            )
+        })
+    }
+
     fn restart_openclaw_runtime<'a>(&'a self) -> plugins_module::ports::PluginsFuture<'a, bool> {
         Box::pin(async move {
             matches!(
@@ -329,6 +350,18 @@ impl PeerHandle {
             .await
     }
 
+    pub(crate) async fn matcha_diagnostic_logs(
+        &self,
+    ) -> Result<Result<RuntimeLogSnapshot, ()>, ()> {
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let _cancel_on_drop = cancellation.clone().drop_guard();
+        self.request_query(|reply| PeerQuery::MatchaDiagnosticLogs {
+            cancellation,
+            reply,
+        })
+        .await
+    }
+
     pub(crate) async fn open_claw_gateway_health(
         &self,
         probe: bool,
@@ -535,6 +568,16 @@ impl PeerHandle {
         .map_err(|_| crate::RequestAdmissionClosed::new(crate::HostPhase::ShutDown))?
     }
 
+    pub(crate) async fn open_claw_video_task_refresh(
+        &self,
+        request: OpenClawVideoTaskRefreshGatewayRequest,
+        call: Option<openclaw::gateway::loopback::GatewayCallContext>,
+    ) -> Result<openclaw::port::OpenClawGatewayRequestOutcome, crate::RequestAdmissionClosed> {
+        self.request_query(|reply| PeerQuery::OpenClawVideoTaskRefresh { request, call, reply })
+            .await
+            .map_err(|_| crate::RequestAdmissionClosed::new(crate::HostPhase::ShutDown))?
+    }
+
     async fn request_command<T>(
         &self,
         command: impl FnOnce(oneshot::Sender<T>) -> PeerCommand,
@@ -594,6 +637,12 @@ impl PeerHandle {
                 (
                     call,
                     openclaw::gateway::loopback::GatewayOperation::QuestionResolve,
+                )
+            }),
+            PeerQuery::OpenClawVideoTaskRefresh { call, .. } => call.clone().map(|call| {
+                (
+                    call,
+                    openclaw::gateway::loopback::GatewayOperation::VideoTaskRefresh,
                 )
             }),
             _ => None,

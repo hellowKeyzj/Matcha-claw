@@ -7,9 +7,9 @@ import {
 } from '../../questions/subagents.question.js';
 import { EnterChat } from '../../tasks/chat.task.js';
 import {
-  CleanUpIndependentSubagent, CreateIndependentSubagent, ProbeDeletedSubagentRoute, ReadKnownSubagentTemplate,
+  CleanUpIndependentSubagent, ConfirmSubagentNativeFacts, CreateIndependentSubagent, ProbeDeletedSubagentRoute, ReadKnownSubagentTemplate,
   ReadNativeSubagentsAndInvalidRequest, ReadOpenClawSubagentBoundary, ReloadBoundedSubagentConfiguration,
-  RestoreSubagentInheritance, SaveBoundedSubagentConfiguration,
+  RestoreSubagentInheritance, RestoreSubagentManagement, SaveBoundedSubagentConfiguration,
 } from '../../tasks/subagents.task.js';
 
 test('Agent 页面与 OpenClaw 公开目录一致，缺失 Agent 的技能读取精确拒绝且脱敏', async ({ actor }) => {
@@ -51,7 +51,9 @@ test('独立 OpenClaw Agent 的技能与工具配置保存后重载仍一致', a
     );
   } catch (error) { failures.push(error); }
   finally {
-    try { await actor.attemptsTo(CleanUpIndependentSubagent()); } catch (error) { failures.push(error); }
+    for (const cleanup of [CleanUpIndependentSubagent(), RestoreSubagentManagement(), ConfirmSubagentNativeFacts()]) {
+      try { await actor.attemptsTo(cleanup); } catch (error) { failures.push(error); }
+    }
   }
   if (failures.length === 1) throw failures[0];
   if (failures.length > 1) throw new AggregateError(failures, 'Subagent configuration failed; cleanup errors retain the original failure');

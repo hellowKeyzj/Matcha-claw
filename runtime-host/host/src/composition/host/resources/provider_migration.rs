@@ -26,9 +26,9 @@ impl ProviderStorePaths {
 }
 
 pub(in crate::composition::host) fn provision_provider_cascade(
-    diagnostics_state_root: &CanonicalStateDir,
+    product_state_root: &CanonicalStateDir,
 ) -> Result<ProviderCascade, ConstructionError> {
-    let provider_store_root = diagnostics_state_root.as_path();
+    let provider_store_root = product_state_root.as_path();
     let paths = ProviderStorePaths::from_root(provider_store_root);
     let legacy_candidates = locate_provider_legacy_store_candidates(provider_store_root);
     migrate_provider_legacy_stores(

@@ -123,7 +123,7 @@ export const todoItemParameters = {
 
 export const todoWriteParameters = {
   type: 'object',
-  description: String.raw`Use this tool to create and manage a structured task list for your current coding session. This helps you track progress, organize complex tasks, and demonstrate thoroughness to the user.
+  description: `Use this tool to create and manage a structured task list for your current coding session. This helps you track progress, organize complex tasks, and demonstrate thoroughness to the user.
 It also helps the user understand the progress of the task and overall progress of their requests.
 
 ## When to Use This Tool
@@ -269,12 +269,13 @@ The assistant did not use the todo list because this is a single command executi
 
 ## Tool Usage Example
 
-Here's an example of how to use this tool:
+**IMPORTANT**: Every TodoWrite call replaces the entire list with the todos array. Include unchanged tasks you want to keep; omitted tasks are removed.
+
+Here's an example of creating a todo list:
 
 \`\`\`json
 {
-  "oldTodos": [],
-  "newTodos": [
+  "todos": [
     {
       "content": "Add dark mode toggle to Settings page",
       "activeForm": "Adding a dark mode toggle button to the settings page",
@@ -294,11 +295,11 @@ Here's an example of how to use this tool:
 }
 \`\`\`
 
-Here is an example of what was accomplished using this tool:
+Here's an example of updating the todo list after completing the first task:
 
 \`\`\`json
 {
-  "oldTodos": [
+  "todos": [
     {
       "content": "Add dark mode toggle to Settings page",
       "activeForm": "Adding a dark mode toggle button to the settings page",
@@ -307,16 +308,21 @@ Here is an example of what was accomplished using this tool:
     {
       "content": "Update existing components to support theme switching",
       "activeForm": "Updating existing components to support theme switching",
-      "status": "completed"
+      "status": "in_progress"
     },
     {
       "content": "Run tests and ensure they pass",
       "activeForm": "Running tests and checking if they pass.",
-      "status": "completed"
+      "status": "pending"
     }
-  ],
-  "newTodos": []
+  ]
 }
+\`\`\`
+
+Here is an example of clearing the todo list after all tasks have been marked as completed:
+
+\`\`\`json
+{"todos":[]}
 \`\`\`
 
 ## Task States and Management
@@ -336,8 +342,8 @@ Here is an example of what was accomplished using this tool:
    - Exactly ONE task must be in_progress at any time (not less, not more)
    - Complete current tasks before starting new ones
    - Remove tasks that are no longer relevant from the list entirely
-   - Every time you update the todo list, return ALL tasks (both completed and pending)
-   - When all tasks are completed, return an empty newTodos array as the final state
+   - Every time you update the todo list, include ALL tasks you want to keep (including completed tasks)
+   - When all tasks are completed, send an empty todos array as the final state
 
 3. **Task Completion Requirements**:
    - ONLY mark a task as completed when you have FULLY accomplished it
@@ -363,10 +369,9 @@ Here is an example of what was accomplished using this tool:
 
 1. **Initial Task Definition**: When creating the todo list, ensure you have identified ALL tasks required to fulfill the user's request. Be thorough and comprehensive—missing tasks is a failure.
 
-2. **Progressive Tracking**: After completing each task, IMMEDIATELY call TodoWrite to:
-   - Move the completed task from pending/in_progress to completed status
-   - Update the next task to in_progress in newTodos
-   - If no more tasks remain, set newTodos to an empty array
+2. **Progressive Tracking**: After completing each task, IMMEDIATELY call TodoWrite:
+   - If work remains, send the complete todos list with the finished task marked completed and the next task marked in_progress
+   - If no more tasks remain, follow the Final Completion step below
 
 3. **Mid-Session Checkpoints**: For longer task sessions:
    - After every 3-5 completed tasks, explicitly summarize what has been accomplished
@@ -374,38 +379,32 @@ Here is an example of what was accomplished using this tool:
    - Confirm you are continuing with the remaining tasks
 
 4. **Final Completion**: When all tasks are done:
-   - Call TodoWrite one final time with an empty newTodos array
-   - Move ALL completed tasks to oldTodos with "completed" status
+   - Call TodoWrite one final time with an empty todos array
    - Explicitly confirm to the user: "All tasks have been completed successfully"
    - List what was accomplished
 
 5. **Validation Before Stopping**:
    Before ending your work, verify:
    - ✓ Every task in the original list has been addressed
-   - ✓ Every task is marked as "completed" in oldTodos or "completed" in the final TodoWrite call
+   - ✓ Every TodoWrite call included the complete updated list in todos
    - ✓ No task remains in a "pending" or "in_progress" state
-   - ✓ You have returned an empty newTodos array to formally conclude the task session
+   - ✓ You have sent an empty todos array to formally conclude the task session
    - ✓ You have informed the user that all work is complete
 
-**FAILURE CONDITION**: If you stop working without returning an empty newTodos array, it signals that:
+**FAILURE CONDITION**: If you stop working without sending an empty todos array, it signals that:
 - The task session is incomplete
 - There are unfinished tasks
 - The user may need to request continuation
 
-This is non-negotiable. Every task session must end with an empty newTodos array and explicit user confirmation.
+This is non-negotiable. Every task session must end with an empty todos array and explicit user confirmation.
 
 When in doubt, use this tool. Being proactive with task management demonstrates attentiveness and ensures you complete all requirements successfully.`,
   additionalProperties: false,
-  required: ['oldTodos', 'newTodos'],
+  required: ['todos'],
   properties: {
-    oldTodos: {
+    todos: {
       type: 'array',
-      description: 'Required. Previous todo list before the update.',
-      items: todoItemParameters,
-    },
-    newTodos: {
-      type: 'array',
-      description: 'Required. Complete replacement list after the update. Example: {"oldTodos":[{"content":"Analyze page structure","status":"in_progress"}],"newTodos":[{"content":"Analyze page structure","status":"completed"}]}. Use newTodos: [] only when clearing all todos.',
+      description: 'Required. The complete replacement list, including unchanged todos to keep. Pass todos: [] only to clear the list.',
       items: todoItemParameters,
     },
   },

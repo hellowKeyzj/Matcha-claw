@@ -66,6 +66,7 @@ pub struct Runtime {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConfigurationOutcome {
     Configured,
+    DefaultsUnconfirmed,
     Rejected,
     Unknown,
 }

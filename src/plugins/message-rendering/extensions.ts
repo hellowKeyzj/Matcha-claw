@@ -2,11 +2,13 @@ import type { ComponentType } from 'react';
 import type MarkdownIt from 'markdown-it';
 import { defineExtensionPoint } from '@/plugin-host/core';
 import type { SessionIdentity } from '@/types/desktop/runtime-address';
+import type { SessionOwnership } from '@/types/desktop/session-ownership';
 import type { SessionAssistantTurnSegment, SessionRenderToolCard } from '@/types/session/tool-card';
 import type { AttachedFileMeta } from '@/plugins/message-rendering/attachments';
 import type { ToolActivityDisclosure, ToolActivityRenderer } from './tool-renderers/types';
 import type { ToolSlot } from './tool-groups';
 import type { MessageLightboxState } from './chat-message-parts';
+import type { MessageTagView } from './message-tags';
 
 export interface MarkdownExtension {
   readonly id: string;
@@ -18,6 +20,8 @@ export interface MessagePartProps {
   itemKey: string;
   createdAt?: number;
   renderText?: string;
+  tagView?: MessageTagView;
+  projectText?: (text: string, complete: boolean) => MessageTagView;
   attachedFiles?: ReadonlyArray<AttachedFileMeta>;
   isStreaming: boolean;
   showThinking: boolean;
@@ -35,6 +39,7 @@ export interface MessagePartProps {
   onOpenToolSurface: (tool: SessionRenderToolCard, identity: SessionIdentity) => void;
   onRuntimeSendMessage?: (text: string) => void | Promise<void>;
   onRuntimeOpenLink?: (url: string) => void | Promise<void>;
+  onRefreshMediaTask?: (taskId: string) => Promise<void>;
 }
 
 export interface MessagePartRenderer {
@@ -85,6 +90,47 @@ export interface MessageContextTag {
   readonly tag: string;
 }
 
+export interface MessageTagContext {
+  readonly role: 'user' | 'assistant';
+  readonly sessionIdentity?: SessionIdentity;
+  readonly ownership?: SessionOwnership | null;
+  readonly source?: { readonly kind: 'team-run'; readonly teamId: string; readonly runId: string };
+}
+
+export interface MessageTagPresentation {
+  readonly text: string;
+  readonly data?: unknown;
+}
+
+export interface PresentedMessageTag {
+  readonly tag: string;
+  readonly body: string;
+  readonly complete: boolean;
+  readonly presentation: MessageTagPresentation;
+  readonly renderer: MessageTagRenderer;
+}
+
+export interface MessageTagProps {
+  readonly block: PresentedMessageTag;
+  readonly sessionIdentity?: SessionIdentity;
+  readonly onOpenFile?: (file: AttachedFileMeta) => boolean | void;
+  readonly canOpenFilePath?: (path: string) => boolean;
+}
+
+export interface MessageTagState {
+  readonly streaming: boolean;
+  readonly repeated: boolean;
+  readonly trailingText: boolean;
+}
+
+export interface MessageTagRenderer {
+  readonly tag: string;
+  readonly matches: (context: MessageTagContext) => boolean;
+  readonly present: (body: string, complete: boolean, state: MessageTagState) => MessageTagPresentation | null;
+  readonly component?: ComponentType<MessageTagProps>;
+}
+
+export const messageTagRenderers = defineExtensionPoint<MessageTagRenderer>('message-rendering.tags');
 export const messageContextTags = defineExtensionPoint<MessageContextTag>('message-rendering.context-tags');
 export const imagePreviewActions = defineExtensionPoint<ImagePreviewAction>('message-rendering.image-preview-actions');
 export const toolRenderers = defineExtensionPoint<ToolRendererContribution>('message-rendering.tools');

@@ -34,6 +34,8 @@ struct UndoRecord {
     retryable_rejection: bool,
     #[serde(default)]
     removal: Option<Vec<CompensationAgent>>,
+    #[serde(default)]
+    external_config_unchanged: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -81,6 +83,7 @@ struct UndoRole {
 #[serde(tag = "status", content = "facts")]
 enum UndoState {
     Active(serde_json::Value),
+    Observed,
     Removed,
     Compensated,
 }
@@ -89,8 +92,13 @@ impl ConfigUndo {
     pub(super) fn prepare(
         request: &TeamMaterializationRequest,
         receipt: &MaterializationReceipt,
-        facts: &ConfigRestoreFacts,
+        facts: Option<&ConfigRestoreFacts>,
     ) -> Result<Self, ()> {
+        let state = match facts {
+            Some(facts) => UndoState::Active(facts.to_private_value().map_err(|_| ())?),
+            None if receipt.roles().iter().all(|role| role.ownership() == RoleMaterializationOwnership::External) => UndoState::Observed,
+            None => return Err(()),
+        };
         Ok(Self {
             record: UndoRecord {
                 team: request.intent().team().as_str().to_owned(),
@@ -110,13 +118,14 @@ impl ConfigUndo {
                         })
                     })
                     .collect::<Result<_, ()>>()?,
-                state: UndoState::Active(facts.to_private_value().map_err(|_| ())?),
+                state,
                 config_not_written: true,
                 compensation: None,
                 request_signature: Some(request_signature(request)),
                 provisioning: false,
                 retryable_rejection: false,
                 removal: None,
+                external_config_unchanged: true,
             },
         })
     }
@@ -135,6 +144,7 @@ impl ConfigUndo {
                 provisioning: true,
                 retryable_rejection: false,
                 removal: None,
+                external_config_unchanged: true,
             },
         }
     }
@@ -250,21 +260,77 @@ impl ConfigUndo {
             .map_err(|_| ())
     }
 
+    pub(super) fn relocate_storage(
+        target: &CanonicalStateDir,
+        receipts: &[MaterializationReceipt],
+        expected_receipts: &[MaterializationReceipt],
+        rebase: &mut impl FnMut(&str) -> Result<Option<String>, ()>,
+    ) -> Result<(), ()> {
+        for receipt in receipts {
+            if let Some(undo) = Self::load(target, receipt.team())? {
+                if !undo.matches_receipt(receipt) { return Err(()); }
+            } else if receipt.roles().iter().any(|role| role.ownership() == RoleMaterializationOwnership::External) {
+                return Err(());
+            }
+        }
+        for entry in std::fs::read_dir(target.as_path()).map_err(|_| ())? {
+            let entry = entry.map_err(|_| ())?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue; };
+            if !name.starts_with("team-config-undo-") || !name.ends_with(".json") { continue; }
+            let bytes = Zeroizing::new(target.read_regular_file_bounded(name, MAX_UNDO_BYTES)
+                .map_err(|_| ())?.ok_or(())?);
+            let record: UndoRecord = serde_json::from_slice(&bytes).map_err(|_| ())?;
+            let mut document: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
+            let undo = Self { record };
+            if file_name(undo.team()?.as_str()) != name { return Err(()); }
+            if !undo.record.provisioning { undo.roles()?; }
+            for role in document.get_mut("roles").and_then(serde_json::Value::as_array_mut).ok_or(())? {
+                let workspace = role.get_mut("workspace").ok_or(())?;
+                if let Some(path) = rebase(workspace.as_str().ok_or(())?)? {
+                    *workspace = serde_json::Value::String(path);
+                }
+            }
+            if matches!(undo.record.state, UndoState::Active(_)) {
+                if !undo.record.provisioning && !undo.record.request_key.is_empty() { undo.facts()?; }
+                ConfigRestoreFacts::relocate_storage(
+                    document.get_mut("state").and_then(|state| state.get_mut("facts")).ok_or(())?, rebase,
+                )?;
+            }
+            let relocated = serde_json::from_value::<UndoRecord>(document.clone()).map_err(|_| ())?;
+            let relocated = Self { record: relocated };
+            if !relocated.record.provisioning { relocated.roles()?; }
+            if matches!(relocated.record.state, UndoState::Active(_))
+                && !relocated.record.provisioning && !relocated.record.request_key.is_empty() { relocated.facts()?; }
+            if let Some(receipt) = expected_receipts.iter().find(|receipt| receipt.team().as_str() == relocated.record.team
+                && receipt.endpoint().as_str() == relocated.record.endpoint) {
+                if !relocated.matches_receipt(receipt) { return Err(()); }
+            }
+            let original: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
+            if document != original {
+                let bytes = Zeroizing::new(serde_json::to_vec(&document).map_err(|_| ())?);
+                target.replace_regular_file_bounded(name, &bytes, MAX_UNDO_BYTES).map_err(|_| ())?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn facts(&self) -> Result<ConfigRestoreFacts, ()> {
         let UndoState::Active(facts) = &self.record.state else {
             return Err(());
         };
         let entries = facts.as_array().ok_or(())?;
-        if entries.len() != self.record.roles.len()
-            || self.record.roles.iter().any(|role| {
-                entries.iter().filter(|fact| {
-                    fact.get("agent_id").and_then(serde_json::Value::as_str)
-                        == Some(role.agent.as_str())
-                        && fact.get("external").and_then(serde_json::Value::as_bool)
-                            == Some(!role.managed)
-                }).count() != 1
+        if entries.iter().any(|fact| {
+            !self.record.roles.iter().any(|role| {
+                fact.get("agent_id").and_then(serde_json::Value::as_str) == Some(role.agent.as_str())
+                    && fact.get("external").and_then(serde_json::Value::as_bool) == Some(!role.managed)
             })
-        {
+        }) || self.record.roles.iter().any(|role| {
+            let count = entries.iter().filter(|fact| {
+                fact.get("agent_id").and_then(serde_json::Value::as_str) == Some(role.agent.as_str())
+            }).count();
+            if !role.managed && self.record.external_config_unchanged { count != 0 } else { count != 1 }
+        }) {
             return Err(());
         }
         ConfigRestoreFacts::from_private_value(facts.clone()).map_err(|_| ())
@@ -304,6 +370,9 @@ impl ConfigUndo {
     }
 
     pub(super) fn config_may_have_reached(&mut self, state_dir: &CanonicalStateDir) -> Result<(), ()> {
+        if self.is_observed() {
+            return Err(());
+        }
         self.record.config_not_written = false;
         if self.persist(state_dir).is_err() {
             self.record.config_not_written = true;
@@ -361,6 +430,7 @@ impl ConfigUndo {
                 provisioning: false,
                 retryable_rejection: false,
                 removal: None,
+                external_config_unchanged: true,
             },
         })
     }
@@ -422,7 +492,7 @@ impl ConfigUndo {
             self.record.compensation = Some(Compensation {
                 config_applied: !self.record.config_not_written,
                 effects_known,
-                config: if self.record.config_not_written || !self.has_external_roles() {
+                config: if self.record.config_not_written || !self.has_external_config() {
                     ConfigCompensation::Restored
                 } else {
                     ConfigCompensation::Pending
@@ -538,8 +608,15 @@ impl ConfigUndo {
         .map_err(|_| ())
     }
 
-    pub(super) fn has_external_roles(&self) -> bool {
-        self.record.roles.iter().any(|role| !role.managed)
+    pub(super) fn is_observed(&self) -> bool {
+        matches!(self.record.state, UndoState::Observed) && !self.record.provisioning
+            && self.record.config_not_written && self.record.external_config_unchanged
+            && self.record.compensation.is_none()
+            && self.record.roles.iter().all(|role| !role.managed)
+    }
+
+    pub(super) fn has_external_config(&self) -> bool {
+        !self.record.external_config_unchanged && self.record.roles.iter().any(|role| !role.managed)
     }
 
     pub(super) fn is_removed(&self) -> bool {

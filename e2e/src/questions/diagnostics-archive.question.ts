@@ -4,7 +4,7 @@ import { DiagnosticsArchivePage } from '../pages/diagnostics-archive.page.js';
 
 export const DiagnosticsArchiveId = () => Value.of(DiagnosticsArchivePage.archiveId);
 export const DiagnosticsArchivePageText = () => Text.of(DiagnosticsArchivePage.body);
-export const DiagnosticsArchiveWasSaved = () => DiagnosticsArchivePage.saved.isVisible();
+export const DiagnosticsArchiveWasSaved = () => notes<{ diagnosticsArchiveSavedConfirmation: string }>().has('diagnosticsArchiveSavedConfirmation');
 export const DiagnosticsArchiveLocalBytes = () => notes<{ diagnosticsArchiveSavedBytes: number }>().get('diagnosticsArchiveSavedBytes');
 export const DiagnosticsArchiveReportedBytes = () => Question.about('the saved archive byte count reported by Rust', async actor => {
   const metadata = await actor.answer(Text.of(DiagnosticsArchivePage.metadata));

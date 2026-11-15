@@ -152,6 +152,7 @@ async fn execute(target: &Target, mutation: &Mutation) -> call::Outcome {
 fn status(outcome: call::Outcome) -> CallStatus {
     match outcome {
         call::Outcome::Configured => CallStatus::Succeeded,
+        call::Outcome::DefaultsUnconfirmed => CallStatus::Failed,
         call::Outcome::Rejected => CallStatus::Rejected,
         call::Outcome::Unknown => CallStatus::Unknown,
     }
@@ -161,18 +162,22 @@ impl From<call::Outcome> for ConfigurationOutcome {
     fn from(outcome: call::Outcome) -> Self {
         match outcome {
             call::Outcome::Configured => Self::Configured,
+            call::Outcome::DefaultsUnconfirmed => Self::DefaultsUnconfirmed,
             call::Outcome::Rejected => Self::Rejected,
             call::Outcome::Unknown => Self::Unknown,
         }
     }
 }
 
-impl From<call::Outcome> for OperationOutcome {
-    fn from(outcome: call::Outcome) -> Self {
+impl TryFrom<call::Outcome> for OperationOutcome {
+    type Error = ();
+
+    fn try_from(outcome: call::Outcome) -> Result<Self, Self::Error> {
         match outcome {
-            call::Outcome::Configured => Self::Configured,
-            call::Outcome::Rejected => Self::Rejected,
-            call::Outcome::Unknown => Self::Unknown,
+            call::Outcome::Configured => Ok(Self::Configured),
+            call::Outcome::DefaultsUnconfirmed => Err(()),
+            call::Outcome::Rejected => Ok(Self::Rejected),
+            call::Outcome::Unknown => Ok(Self::Unknown),
         }
     }
 }

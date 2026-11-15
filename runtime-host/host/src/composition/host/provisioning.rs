@@ -11,6 +11,8 @@ pub(super) struct PrepareHostInput {
     pub(super) open_claw_secret: openclaw::gateway::auth::GatewaySecret,
     pub(super) organization_store: organization::OrganizationStore,
     pub(super) runtime_state_dir: PathBuf,
+    pub(super) product_state_dir: PathBuf,
+    pub(super) runtime_local_dir: PathBuf,
     pub(super) world_postgres: Option<super::WorldPostgresConfig>,
     pub(super) world_storage_targets: Vec<super::WorldPostgresConfig>,
     pub(super) world_source_access: Option<super::WorldSourceAccessConfig>,
@@ -28,6 +30,7 @@ pub(super) struct PreparedHost {
     pub(super) openclaw_secret: openclaw::gateway::auth::GatewaySecret,
     pub(super) organization_store: organization::OrganizationStore,
     pub(super) runtime_state_dir: PathBuf,
+    pub(super) runtime_local_dir: PathBuf,
     pub(super) world_postgres: Option<super::WorldPostgresConfig>,
     pub(super) world_storage_targets: Vec<super::WorldPostgresConfig>,
     pub(super) world_source_access: Option<super::WorldSourceAccessConfig>,
@@ -35,7 +38,7 @@ pub(super) struct PreparedHost {
     pub(super) world_authority: Arc<world::AuthorityRoot>,
     pub(super) world_native: super::ports::world_native::Verifiers,
     pub(super) app_log_dir: PathBuf,
-    pub(super) diagnostics_state_root: CanonicalStateDir,
+    pub(super) product_state_root: CanonicalStateDir,
     pub(super) runtime_observation: ::diagnostics::RuntimeFlightRecorder,
     pub(super) matcha_startup_diagnostics: ::diagnostics::RuntimeStartupDiagnostics,
     pub(super) openclaw_startup_diagnostics: ::diagnostics::RuntimeStartupDiagnostics,
@@ -58,7 +61,7 @@ pub(super) struct ProvisionedHost {
     pub(super) initial_world: Option<world::Provision>,
     pub(super) world_authority: Arc<world::AuthorityRoot>,
     pub(super) world_native: super::ports::world_native::Verifiers,
-    pub(super) diagnostics_state_root: CanonicalStateDir,
+    pub(super) product_state_root: CanonicalStateDir,
     pub(super) runtime_observation: ::diagnostics::RuntimeFlightRecorder,
     pub(super) matcha_startup_diagnostics: ::diagnostics::RuntimeStartupDiagnostics,
     pub(super) openclaw_startup_diagnostics: ::diagnostics::RuntimeStartupDiagnostics,
@@ -73,7 +76,7 @@ pub(super) struct ProvisionedHost {
     pub(super) diagnostics: ::diagnostics::DiagnosticsArchiveProducer,
 }
 
-pub(super) fn prepare_host(input: PrepareHostInput) -> PreparedHost {
+pub(super) fn prepare_host(input: PrepareHostInput) -> Result<PreparedHost, super::ConstructionError> {
     let PrepareHostInput {
         mut matcha,
         matcha_secret,
@@ -81,6 +84,8 @@ pub(super) fn prepare_host(input: PrepareHostInput) -> PreparedHost {
         open_claw_secret,
         organization_store,
         runtime_state_dir,
+        product_state_dir,
+        runtime_local_dir,
         world_postgres,
         world_storage_targets,
         world_source_access,
@@ -99,9 +104,10 @@ pub(super) fn prepare_host(input: PrepareHostInput) -> PreparedHost {
         &mut matcha,
     );
     let diagnostics = super::resources::prepare_runtime_diagnostics(runtime_observation);
-    let diagnostics_state_root = open_claw.state_dir.clone();
+    let product_state_root = CanonicalStateDir::provision(&product_state_dir)
+        .map_err(|_| super::ConstructionError::RuntimeState)?;
     let clawhub_registry =
-        clawhub::ClawHubRegistryClient::new(diagnostics_state_root.as_path().to_owned());
+        clawhub::ClawHubRegistryClient::new(product_state_root.as_path().to_owned());
     let runtime_host_mcp_executable = open_claw.runtime_host_mcp_executable.clone();
     let runtime_host_mcp_state_dir = open_claw.runtime_host_mcp_state_dir.clone();
     let sealed_runtime_token = open_claw.sealed_token.clone().map(Arc::<str>::from);
@@ -118,13 +124,14 @@ pub(super) fn prepare_host(input: PrepareHostInput) -> PreparedHost {
         guardian_executable: None,
     }));
 
-    PreparedHost {
+    Ok(PreparedHost {
         matcha_input: matcha,
         matcha_secret,
         openclaw_input: open_claw,
         openclaw_secret: open_claw_secret,
         organization_store,
         runtime_state_dir,
+        runtime_local_dir,
         world_postgres,
         world_storage_targets,
         world_source_access,
@@ -132,7 +139,7 @@ pub(super) fn prepare_host(input: PrepareHostInput) -> PreparedHost {
         world_authority,
         world_native,
         app_log_dir,
-        diagnostics_state_root,
+        product_state_root,
         runtime_observation: diagnostics.observation,
         matcha_startup_diagnostics: diagnostics.matcha_startup,
         openclaw_startup_diagnostics: diagnostics.openclaw_startup,
@@ -142,5 +149,5 @@ pub(super) fn prepare_host(input: PrepareHostInput) -> PreparedHost {
         runtime_host_mcp_executable,
         runtime_host_mcp_state_dir,
         sealed_runtime_token,
-    }
+    })
 }

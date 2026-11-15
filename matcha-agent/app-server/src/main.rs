@@ -22,7 +22,14 @@ async fn main() -> std::process::ExitCode {
 }
 
 async fn run() -> rpc::Result<()> {
-    let mut args = env::args_os().skip(1);
+    let arguments: Vec<_> = env::args_os().skip(1).collect();
+    if arguments.first().is_some_and(|arg| arg == "relocate-storage") {
+        return match arguments.as_slice() {
+            [_, manifest] => matcha_app_server::storage::relocate(PathBuf::from(manifest)).await,
+            _ => Err(rpc::Error::invalid("Usage: matcha-app-server relocate-storage <manifest-file>")),
+        };
+    }
+    let mut args = arguments.into_iter();
     let mut root = env::var_os("MATCHA_AGENT_HOME").map(PathBuf::from);
     let mut search_disable = false;
     while let Some(arg) = args.next() {
@@ -41,7 +48,7 @@ async fn run() -> rpc::Result<()> {
             }
             Some("--help" | "-h") => {
                 println!(
-                    "matcha-app-server [--home DIRECTORY] [--search-disable]\nDefault: MATCHA_AGENT_HOME or ~/.matcha-agent\n--search-disable: remove the search projection while the server is stopped"
+                    "matcha-app-server [--home DIRECTORY] [--search-disable]\nmatcha-app-server relocate-storage <manifest-file>\nDefault: MATCHA_AGENT_HOME or ~/.matcha-agent\n--search-disable: remove the search projection while the server is stopped\nrelocate-storage: rebase an already copied and verified home while all owners are stopped"
                 );
                 return Ok(());
             }

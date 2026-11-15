@@ -28,6 +28,7 @@ import { handleClawHubSkillRoutes } from './routes/clawhub-skill';
 import { handleCronRoutes } from './routes/cron';
 import { handleDiagnosticsRoutes } from './routes/diagnostics';
 import { handleExternalConnectorsRoutes } from './routes/external-connectors';
+import { handleFeedbackRoutes } from './routes/feedback';
 import { handleFileRoutes } from './routes/files';
 import { handleFleetRoutes } from './routes/fleet';
 import { handleGatewayRoutes } from './routes/gateway';
@@ -62,6 +63,7 @@ import { handleTeamDecisionRoutes } from './routes/team-decision';
 import { handleTeamGraphRoutes } from './routes/team-graph';
 import { handleTeamLifecycleRoutes } from './routes/team-lifecycle';
 import { handleTeamPublicRoutes } from './routes/team-public';
+import { handleTeamPromptsRoutes } from './routes/team-prompts';
 import { handleTeamTaskBoardRoutes } from './routes/team-task-board';
 import { handleTeamRoleSessionsRoutes } from './routes/team-role-sessions';
 import { handleTeamSkillRoutes } from './routes/team-skill';
@@ -152,6 +154,7 @@ const runtimeRouteFamilies: Readonly<Record<string, readonly RouteHandler<HostAp
     (req, url, deps) => handleTeamGraphRoutes(req, url, deps.runtimeHostTransports.teamGraphTransport),
     (req, url, deps) => handleTeamLifecycleRoutes(req, url, deps.runtimeHostTransports.teamLifecycleTransport),
     (req, url, deps) => handleTeamPublicRoutes(req, url, deps.runtimeHostTransports.teamPublicTransport),
+    (req, url, deps) => handleTeamPromptsRoutes(req, url, deps.runtimeHostTransports.teamPromptsTransport),
     (req, url, deps) => handleTeamTaskBoardRoutes(req, url, deps.runtimeHostTransports.teamTaskBoardTransport),
     (req, url, deps) => handleTeamRoleSessionsRoutes(req, url, deps.runtimeHostTransports.teamRoleSessionsTransport),
     (req, url, deps) => handleTeamSkillRoutes(req, url, deps.runtimeHostTransports.teamSkillTransport),
@@ -214,6 +217,9 @@ export function createHostApiDispatcher(ctx: HostApiServerContext): HostApiDispa
   const { runtime, signal, ...main } = ctx;
   const runtimeContext = runtime.then((deps): HostApiContext => ({ ...main, ...deps }));
   void runtimeContext.catch(() => undefined);
+  const getDiagnosticsArchiveTransport = () => runtimeContext
+    .then((deps) => deps.runtimeHostTransports.diagnosticsArchiveTransport)
+    .catch(() => undefined);
 
   return async (request, requestUrl) => {
     const closed = () => signal.aborted || request.signal.aborted;
@@ -223,6 +229,10 @@ export function createHostApiDispatcher(ctx: HostApiServerContext): HostApiDispa
         if (closed()) return null;
         const family = requestUrl.pathname.split('/', 3)[2];
         if (dependency === 'main') {
+          if (family === 'feedback') {
+            const result = await handleFeedbackRoutes(request, requestUrl, main, getDiagnosticsArchiveTransport);
+            if (result !== undefined) return result;
+          }
           for (const handler of mainRouteFamilies[family] ?? []) {
             if (closed()) return null;
             const result = await handler(request, requestUrl, main);

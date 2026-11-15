@@ -218,12 +218,6 @@ pub enum ReadmeError {
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BundleError {
-    Rejected,
-    Unknown,
-}
-
 impl fmt::Debug for Command {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

@@ -2,7 +2,6 @@
  * Cron State Store
  * Manages scheduled task state
  */
-import { useEffect } from 'react';
 import { create } from 'zustand';
 import { hostApiFetch } from '@/lib/host-api';
 import {
@@ -30,34 +29,19 @@ interface CronState {
   
   // Actions
   setEndpoint: (endpoint: RuntimeEndpointRef | null) => void;
-  fetchJobs: (options?: { refreshAfterInflight?: boolean; silent?: boolean }) => Promise<void>;
+  fetchJobs: (options?: { silent?: boolean }) => Promise<void>;
   createJob: (input: CronJobCreateInput) => Promise<CronJob>;
   updateJob: (id: string, input: CronJobUpdateInput) => Promise<void>;
   deleteJob: (id: string) => Promise<void>;
   toggleJob: (id: string, enabled: boolean) => Promise<void>;
   triggerJob: (id: string) => Promise<{ ran: boolean; reason?: string }>;
-  setJobs: (jobs: CronJob[]) => void;
 }
 
-interface CronJobsSnapshot {
-  success?: boolean;
-  jobs: CronJob[];
-  ready: boolean;
-  refreshing?: boolean;
-  updatedAt?: number | null;
-  error?: string | null;
-}
-
-let inflightCronFetchPromise: Promise<void> | null = null;
-let cronSnapshotRetryTimer: ReturnType<typeof setTimeout> | null = null;
+let cronListRead: Promise<void> | null = null;
 let cronEventCleanup: (() => void) | null = null;
-let cronEventGeneration = 0;
-let cronJobsEpoch = 0;
+let cronListRevision = 0;
 let cronScopeGeneration = 0;
-let pendingCronFetchAfterInflight = false;
 let globalCronMutationCount = 0;
-let cronStoreSubscriberCount = 0;
-const CRON_SNAPSHOT_NOT_READY_RETRY_MS = 1_200;
 const SCHEDULER_CRON_CAPABILITY_ID = 'scheduler.cron';
 
 type CronTriggerOutcome = 'accepted' | 'skipped' | 'failed' | 'outcome-unknown';
@@ -66,26 +50,6 @@ type CronTriggerResult = {
   outcome: CronTriggerOutcome;
   reason?: CronTriggerSkipReason;
 };
-
-function clearCronSnapshotRetry(): void {
-  if (cronSnapshotRetryTimer) {
-    clearTimeout(cronSnapshotRetryTimer);
-    cronSnapshotRetryTimer = null;
-  }
-}
-
-function scheduleCronSnapshotRetry(fetchJobs: () => Promise<void>): void {
-  if (cronSnapshotRetryTimer || cronStoreSubscriberCount === 0) {
-    return;
-  }
-  cronSnapshotRetryTimer = setTimeout(() => {
-    cronSnapshotRetryTimer = null;
-    if (cronStoreSubscriberCount === 0) {
-      return;
-    }
-    void fetchJobs();
-  }, CRON_SNAPSHOT_NOT_READY_RETRY_MS);
-}
 
 async function cronMutationRequest<TResult>(
   scope: RuntimeInstanceScope,
@@ -142,51 +106,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function isCronExecutionEvent(value: unknown): value is {
-  jobId: string;
-  runId: string;
-  status: 'succeeded' | 'failed' | 'skipped' | 'cancelled' | 'outcome-unknown';
-} {
-  return isRecord(value)
-    && Object.keys(value).length === 3
-    && typeof value.jobId === 'string'
-    && /^[A-Za-z0-9._:-]+$/.test(value.jobId)
-    && value.jobId.length <= 128
-    && typeof value.runId === 'string'
-    && /^[A-Za-z0-9._:-]+$/.test(value.runId)
-    && value.runId.length <= 128
-    && isCronExecutionStatus(value.status);
-}
-
-function isCronExecutionStatus(value: unknown): value is CronExecutionEvent['status'] {
-  return value === 'succeeded'
-    || value === 'failed'
-    || value === 'skipped'
-    || value === 'cancelled'
-    || value === 'outcome-unknown';
-}
-
-type CronExecutionEvent = {
-  jobId: string;
-  runId: string;
-  status: 'succeeded' | 'failed' | 'skipped' | 'cancelled' | 'outcome-unknown';
-};
-
-function decodeCronJobsSnapshot(payload: unknown): CronJobsSnapshot {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-    throw new Error('Invalid /api/cron/jobs response: expected snapshot object');
-  }
-  const snapshot = payload as { jobs?: unknown; ready?: unknown; refreshing?: unknown; updatedAt?: unknown; error?: unknown };
-  if (!Array.isArray(snapshot.jobs)) {
-    throw new Error('Invalid /api/cron/jobs response: expected jobs array');
-  }
-  return {
-    jobs: snapshot.jobs as CronJob[],
-    ready: snapshot.ready !== false,
-    refreshing: snapshot.refreshing === true,
-    updatedAt: typeof snapshot.updatedAt === 'number' ? snapshot.updatedAt : null,
-    error: typeof snapshot.error === 'string' ? snapshot.error : null,
-  };
+function refreshCronJobsAfterChange(): void {
+  if (!cronEventCleanup) return;
+  cronListRevision += 1;
+  void useCronStore.getState().fetchJobs({ silent: true });
 }
 
 function hasMutatingJobs(mutatingByJobId: Record<string, number>): boolean {
@@ -199,10 +122,6 @@ function beginGlobalCronMutation(): void {
 
 function endGlobalCronMutation(): void {
   globalCronMutationCount = Math.max(0, globalCronMutationCount - 1);
-}
-
-function incrementCronJobsEpoch(): void {
-  cronJobsEpoch += 1;
 }
 
 function incrementMutatingJob(mutatingByJobId: Record<string, number>, jobId: string): Record<string, number> {
@@ -235,7 +154,7 @@ function assertCronScope(generation: number): void {
   if (generation !== cronScopeGeneration) throw new Error('The scheduled-task runtime changed; the previous operation may still complete');
 }
 
-const useCronStoreBase = create<CronState>((set, get) => ({
+export const useCronStore = create<CronState>((set, get) => ({
   endpoint: null,
   jobs: [],
   snapshotReady: false,
@@ -249,91 +168,45 @@ const useCronStoreBase = create<CronState>((set, get) => ({
     const previous = get().endpoint;
     if ((previous ? buildRuntimeEndpointKey(previous) : null) === (endpoint ? buildRuntimeEndpointKey(endpoint) : null)) return;
     cronScopeGeneration += 1;
-    incrementCronJobsEpoch();
-    clearCronSnapshotRetry();
-    inflightCronFetchPromise = null;
-    pendingCronFetchAfterInflight = false;
+    cronListRead = null;
     globalCronMutationCount = 0;
     set({ endpoint, jobs: [], snapshotReady: false, initialLoading: false, refreshing: false, mutating: false, mutatingByJobId: {}, error: null });
   },
 
-  fetchJobs: async (options) => {
+  fetchJobs: (options) => {
     const endpoint = get().endpoint;
-    if (!endpoint) return;
+    if (!endpoint) return Promise.resolve();
+    if (cronListRead) return cronListRead;
     const scope = runtimeInstanceScope(endpoint);
-    const generation = cronScopeGeneration;
-    if (!cronEventCleanup) {
-      initCronEvents();
-    }
-    const silent = options?.silent === true;
-    if (inflightCronFetchPromise) {
-      if (options?.refreshAfterInflight === true) {
-        pendingCronFetchAfterInflight = true;
+    const revision = cronListRevision;
+    const task = Promise.resolve().then(async () => {
+      if (cronListRead !== task) return;
+      const hasSnapshot = get().snapshotReady;
+      if (!hasSnapshot || !options?.silent) {
+        set({ initialLoading: !hasSnapshot, refreshing: hasSnapshot, error: null });
       }
-      await inflightCronFetchPromise;
-      return;
-    }
-    const requestEpoch = cronJobsEpoch;
-    const hasSnapshot = get().snapshotReady;
-    if (hasSnapshot) {
-      if (!silent) {
-        set({ refreshing: true, initialLoading: false, error: null });
-      }
-    } else {
-      set({ initialLoading: true, refreshing: false, error: null });
-    }
-
-    const task = (async () => {
       try {
-        const snapshot = decodeCronJobsSnapshot(await hostApiFetch<unknown>(`/api/cron/jobs?${runtimeScopeQuery(scope)}`));
-        if (generation !== cronScopeGeneration) return;
-        if (requestEpoch !== cronJobsEpoch) {
-          set({ initialLoading: false, refreshing: false });
-          return;
+        const { jobs } = await hostApiFetch<{ jobs: CronJob[] }>(`/api/cron/jobs?${runtimeScopeQuery(scope)}`);
+        if (cronListRead === task && revision === cronListRevision) {
+          set({ jobs, snapshotReady: true, error: null });
         }
-        if (!snapshot.ready) {
-          set((state) => ({
-            initialLoading: !state.snapshotReady,
-            refreshing: true,
-            error: snapshot.error,
-          }));
-          scheduleCronSnapshotRetry(() => get().fetchJobs({ refreshAfterInflight: true, silent: true }));
-          return;
-        }
-        clearCronSnapshotRetry();
-        set({
-          jobs: snapshot.jobs,
-          snapshotReady: true,
-          initialLoading: false,
-          refreshing: false,
-          error: null,
-        });
       } catch (error) {
-        if (generation !== cronScopeGeneration) return;
-        if (requestEpoch !== cronJobsEpoch) {
-          set({ initialLoading: false, refreshing: false });
-          return;
+        if (cronListRead === task && revision === cronListRevision) {
+          set({ error: error instanceof Error ? error.message : String(error) });
         }
-        set({
-          initialLoading: false,
-          refreshing: false,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    })();
-
-    inflightCronFetchPromise = task;
-    try {
-      await task;
-    } finally {
-      if (inflightCronFetchPromise === task) {
-        inflightCronFetchPromise = null;
-        if (pendingCronFetchAfterInflight) {
-          pendingCronFetchAfterInflight = false;
-          void get().fetchJobs({ refreshAfterInflight: true, silent: true });
+      } finally {
+        if (cronListRead === task) {
+          cronListRead = null;
+          if (cronEventCleanup && revision !== cronListRevision) {
+            void get().fetchJobs({ silent: true });
+          } else {
+            set({ initialLoading: false, refreshing: false });
+          }
         }
       }
-    }
+    });
+    cronListRead = task;
+    return task;
   },
   
   createJob: async (input) => {
@@ -359,12 +232,7 @@ const useCronStoreBase = create<CronState>((set, get) => ({
         { kind: 'cron-job' },
       );
       assertCronScope(generation);
-      if (!isRecord(job) || typeof job.id !== 'string') {
-        throw new Error('Invalid cron create response');
-      }
-      incrementCronJobsEpoch();
-      set((state) => ({ jobs: [...state.jobs, job], snapshotReady: true }));
-      incrementCronJobsEpoch();
+      refreshCronJobsAfterChange();
       return job;
     } catch (error) {
       console.error('Failed to create cron job:', error);
@@ -388,7 +256,7 @@ const useCronStoreBase = create<CronState>((set, get) => ({
       };
     });
     try {
-      const job = await cronMutationRequest<CronJob>(
+      await cronMutationRequest(
         scope,
         '/api/cron/jobs/update',
         'cron.update',
@@ -396,14 +264,7 @@ const useCronStoreBase = create<CronState>((set, get) => ({
         { kind: 'cron-job', jobId: id },
       );
       assertCronScope(generation);
-      if (!job || typeof job.id !== 'string' || job.id !== id) {
-        throw new Error('Invalid cron update response');
-      }
-      incrementCronJobsEpoch();
-      set((state) => ({
-        jobs: state.jobs.map((current) => current.id === id ? job : current),
-      }));
-      incrementCronJobsEpoch();
+      refreshCronJobsAfterChange();
     } catch (error) {
       console.error('Failed to update cron job:', error);
       throw error;
@@ -429,7 +290,7 @@ const useCronStoreBase = create<CronState>((set, get) => ({
       };
     });
     try {
-      const result = await cronMutationRequest<{ removed: boolean }>(
+      await cronMutationRequest(
         scope,
         '/api/cron/jobs/delete',
         'cron.delete',
@@ -437,16 +298,7 @@ const useCronStoreBase = create<CronState>((set, get) => ({
         { kind: 'cron-job', jobId: id },
       );
       assertCronScope(generation);
-      if (!result || typeof result.removed !== 'boolean') {
-        throw new Error('Invalid cron delete response');
-      }
-      if (result.removed) {
-        incrementCronJobsEpoch();
-        set((state) => ({
-          jobs: state.jobs.filter((job) => job.id !== id),
-        }));
-        incrementCronJobsEpoch();
-      }
+      refreshCronJobsAfterChange();
     } catch (error) {
       console.error('Failed to delete cron job:', error);
       throw error;
@@ -472,7 +324,7 @@ const useCronStoreBase = create<CronState>((set, get) => ({
       };
     });
     try {
-      const job = await cronMutationRequest<CronJob>(
+      await cronMutationRequest(
         scope,
         '/api/cron/jobs/toggle',
         'cron.toggle',
@@ -480,14 +332,7 @@ const useCronStoreBase = create<CronState>((set, get) => ({
         { kind: 'cron-job', jobId: id },
       );
       assertCronScope(generation);
-      if (!job || typeof job.id !== 'string' || job.id !== id) {
-        throw new Error('Invalid cron toggle response');
-      }
-      incrementCronJobsEpoch();
-      set((state) => ({
-        jobs: state.jobs.map((current) => current.id === id ? job : current),
-      }));
-      incrementCronJobsEpoch();
+      refreshCronJobsAfterChange();
     } catch (error) {
       console.error('Failed to toggle cron job:', error);
       throw error;
@@ -515,7 +360,7 @@ const useCronStoreBase = create<CronState>((set, get) => ({
     try {
       const result = await cronTriggerRequest(scope, id);
       assertCronScope(generation);
-      void get().fetchJobs({ refreshAfterInflight: true, silent: true });
+      refreshCronJobsAfterChange();
       if (result.outcome === 'accepted') {
         return { ran: true };
       }
@@ -538,55 +383,24 @@ const useCronStoreBase = create<CronState>((set, get) => ({
       });
     }
   },
-  
-  setJobs: (jobs) => {
-    incrementCronJobsEpoch();
-    set({ jobs, snapshotReady: true });
-    incrementCronJobsEpoch();
-  },
 }));
-
-export const useCronStore: typeof useCronStoreBase = Object.assign(((...args: Parameters<typeof useCronStoreBase>) => {
-  useEffect(() => {
-    cronStoreSubscriberCount += 1;
-    return () => {
-      cronStoreSubscriberCount = Math.max(0, cronStoreSubscriberCount - 1);
-      if (cronStoreSubscriberCount === 0) {
-        clearCronSnapshotRetry();
-      }
-    };
-  }, []);
-  return useCronStoreBase(...args);
-}) as typeof useCronStoreBase, useCronStoreBase);
 
 export function initCronEvents(): () => void {
   cronEventCleanup?.();
-  const generation = ++cronEventGeneration;
-  let active = true;
-  const unsubscribe = subscribeHostEvent<unknown>('openclaw:cron', (event) => {
-    if (!active || !isCronExecutionEvent(event)) return;
-    const { endpoint, jobs } = useCronStore.getState();
-    if (endpoint?.kind !== 'native-runtime' || endpoint.runtimeAdapterId !== 'openclaw') return;
-    if (!jobs.some((job) => job.id === event.jobId)) return;
-    void useCronStore.getState().fetchJobs({ refreshAfterInflight: true, silent: true });
-  });
-  const unsubscribeChanged = subscribeHostEvent<unknown>('cron:changed', (event) => {
-    if (!active || !isRecord(event) || Object.keys(event).length !== 1
+  const unsubscribe = subscribeHostEvent<unknown>('cron:changed', (event) => {
+    if (cronEventCleanup !== cleanup || !isRecord(event) || Object.keys(event).length !== 1
       || validateRuntimeEndpointRef(event.endpoint)) return;
     const endpoint = useCronStore.getState().endpoint;
     if (!endpoint || buildRuntimeEndpointKey(endpoint) !== buildRuntimeEndpointKey(event.endpoint as RuntimeEndpointRef)) return;
-    void useCronStore.getState().fetchJobs({ refreshAfterInflight: true, silent: true });
+    refreshCronJobsAfterChange();
   });
   const cleanup = () => {
-    if (!active) return;
-    active = false;
+    if (cronEventCleanup !== cleanup) return;
+    cronEventCleanup = null;
     unsubscribe();
-    unsubscribeChanged();
-    if (cronEventGeneration === generation) {
-      cronEventCleanup = null;
-      clearCronSnapshotRetry();
-    }
+    cronListRevision += 1;
   };
   cronEventCleanup = cleanup;
+  void useCronStore.getState().fetchJobs({ silent: true });
   return cleanup;
 }

@@ -35,6 +35,7 @@ import type {
   ChatUserMessageItem,
 } from '@/plugins/message-rendering/chat-render-item-model';
 import { ChatMessage } from '@/plugins/message-rendering/ChatMessage';
+import { useMessageTagEnvironment, type MessageTagEnvironment } from '@/plugins/message-rendering/message-tag-environment';
 import { ChatAssistantTurn } from '@/plugins/chat/components/ChatAssistantTurn';
 import { useToolActivityDisclosure } from '@/plugins/message-rendering/useToolActivityDisclosure';
 import { useTranslation } from 'react-i18next';
@@ -344,6 +345,7 @@ const ChatListContent = memo(function ChatListContent({
   const tracing = isSessionTraceEnabled();
   const metadataStartedAt = tracing ? performance.now() : 0;
   const textModel = getSessionTextModel(sessionIdentity);
+  const tagEnvironment = useMessageTagEnvironment();
   const disclosure = useToolActivityDisclosure(sessionIdentity);
   const workDisclosure = useToolActivityDisclosure(sessionIdentity);
   const identityKey = sessionIdentity ? buildSessionIdentityKey(sessionIdentity) : null;
@@ -355,6 +357,7 @@ const ChatListContent = memo(function ChatListContent({
     workPlan: ReadonlyMap<string, ThreadWorkPresentation>;
     showThinking: boolean;
     textModel: SessionTextModel;
+    tagEnvironment: MessageTagEnvironment;
   } | null>(null);
   const { toolPlan, latestBrowserTools } = useMemo(() => {
     const previous = committedPresentation.current?.identityKey === identityKey ? committedPresentation.current : null;
@@ -373,8 +376,8 @@ const ChatListContent = memo(function ChatListContent({
     return { toolPlan, latestBrowserTools };
   }, [identityKey, items, sessionIdentity]);
   const itemPresentation = useMemo(() => buildThreadPresentation(items, showThinking, textModel, toolPlan,
-    committedPresentation.current?.identityKey === identityKey ? committedPresentation.current : undefined, runTimings, activeRunId),
-  [identityKey, items, showThinking, textModel, toolPlan, runTimings, activeRunId]);
+    committedPresentation.current?.identityKey === identityKey ? committedPresentation.current : undefined, runTimings, activeRunId, tagEnvironment),
+  [identityKey, items, showThinking, textModel, toolPlan, runTimings, activeRunId, tagEnvironment]);
   const runWorking = isAtLatest && (isRunActive(runtime) || !!activity || !!runtime.imageGeneration?.active);
   const workPlan = useMemo(() => buildThreadWorkPlan(itemPresentation, runWorking,
     committedPresentation.current?.identityKey === identityKey ? committedPresentation.current.workPlan : undefined),
@@ -393,8 +396,8 @@ const ChatListContent = memo(function ChatListContent({
   }, [itemPresentation, workPlan]);
   const workSignal = useMemo(() => [...workPlan].map(([itemKey, work]) => JSON.stringify([itemKey, [...work.segmentKeys], workDisclosure.expandedKeys.has(work.key)])).join('|'), [workPlan, workDisclosure.expandedKeys]);
   useLayoutEffect(() => {
-    committedPresentation.current = { identityKey, plan: toolPlan, latestBrowserTools, rows: itemPresentation, workPlan, showThinking, textModel };
-  }, [identityKey, latestBrowserTools, toolPlan, itemPresentation, workPlan, showThinking, textModel]);
+    committedPresentation.current = { identityKey, plan: toolPlan, latestBrowserTools, rows: itemPresentation, workPlan, showThinking, textModel, tagEnvironment };
+  }, [identityKey, latestBrowserTools, toolPlan, itemPresentation, workPlan, showThinking, textModel, tagEnvironment]);
   const metadataBuildElapsedMs = tracing ? performance.now() - metadataStartedAt : null;
   let contentElementsBuildElapsedMs: number | null = null;
   useEffect(() => {

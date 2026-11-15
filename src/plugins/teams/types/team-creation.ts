@@ -1,5 +1,6 @@
-import type { AgentScope, RuntimeInstanceScope } from '@/types/desktop/runtime-address';
+import type { AgentScope, NativeRuntimeEndpointRef, RuntimeInstanceScope } from '@/types/desktop/runtime-address';
 import type { OrganizationProvisionProgress, TeamCreationFailure } from '@/types/call-log/organization';
+import type { CallReceipt } from '@/types/call-log';
 
 export interface TeamSkillPackage {
   selectionId: string;
@@ -10,9 +11,9 @@ export interface TeamSkillPackage {
 }
 
 export interface ManualTeamMemberProvisionRecord {
+  endpoint: NativeRuntimeEndpointRef;
   agentId: string;
   agentName: string;
-  workspace: string;
   roleId: string;
   skills: string[];
   tools: string[];
@@ -53,7 +54,8 @@ export type ManualTeamCreationPhase =
   | 'submitting'
   | OrganizationProvisionProgress['stage']
   | 'initializing_sessions'
-  | 'loading_team';
+  | 'loading_team'
+  | 'created';
 
 export type ManualTeamCreationProgress = OrganizationProvisionProgress & {
   callId: string;
@@ -61,13 +63,17 @@ export type ManualTeamCreationProgress = OrganizationProvisionProgress & {
 };
 
 type ManualTeamCreationSnapshot = {
-  teamId: string | null;
+  teamId: string;
+  runId: string | null;
   candidate: ManualTeamCandidate;
   startedAt: number;
   phase: ManualTeamCreationPhase;
+  materialized: boolean;
+  provisionReceipt: CallReceipt | null;
   preparationObserved: boolean;
   progress: ManualTeamCreationProgress | null;
   failure: TeamCreationFailure | null;
+  loadingFailure: (TeamCreationFailure & { stage: 'loading_team' }) | null;
 };
 
 export type ManualTeamCreation = ManualTeamCreationSnapshot & (
@@ -75,4 +81,6 @@ export type ManualTeamCreation = ManualTeamCreationSnapshot & (
   | { status: 'cleaning_up'; cleanup: 'none'; endedAt: null }
   | { status: 'failed'; cleanup: 'confirmed'; endedAt: number }
   | { status: 'unconfirmed'; cleanup: 'none' | 'unknown'; endedAt: number }
+  | { status: 'created'; runId: string; cleanup: 'none'; endedAt: number }
+  | { status: 'retrying_introductions'; runId: string; cleanup: 'none'; endedAt: null }
 );

@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'">
+    <title>Data location</title>
+    <link rel="stylesheet" href="./setup.css">
+    <script defer src="./setup.js"></script>
+  </head>
+  <body>
+    <main aria-labelledby="heading" aria-describedby="description" aria-busy="true">
+      <header class="brand"><img src="./logo.svg" width="36" height="36" alt=""><span>MatchaClaw</span></header>
+      <section class="content">
+        <h1 id="heading">Data location</h1>
+        <p id="description">Your chats, settings, and plugins will be saved here.</p>
+        <div class="directory">
+          <span class="folder" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2Z"/></svg></span>
+          <div class="directory-details">
+            <p id="location-label">Save to</p>
+            <p id="location" dir="ltr" tabindex="0" aria-labelledby="location-label" hidden></p>
+          </div>
+          <button id="choose" type="button" disabled>Change location</button>
+        </div>
+        <p id="error" role="alert" hidden></p>
+      </section>
+      <footer class="actions">
+        <button id="cancel" class="ghost" type="button" disabled>Quit</button>
+        <button id="confirm" class="primary" type="button" disabled><span id="confirm-label">Continue</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
+      </footer>
+    </main>
+  </body>
+</html>

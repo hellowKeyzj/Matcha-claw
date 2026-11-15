@@ -24,7 +24,9 @@ const MODULE_ID: ModuleId = ModuleId::new("cron");
 const PROVIDES: &[CapabilityKey] = &[CapabilityKey::new("scheduler.cron")];
 const REQUIRES: &[CapabilityKey] = &[CapabilityKey::new("runtime.cron")];
 const ROUTES: &[&str] = &["cron.loopback"];
-const EVENTS: &[&str] = &["matcha-cron-receipts"];
+pub const OPENCLAW_CHANGES_SUBSCRIPTION: &str = "openclaw-cron-changes";
+pub const MATCHA_RECEIPTS_SUBSCRIPTION: &str = "matcha-cron-receipts";
+const EVENTS: &[&str] = &[OPENCLAW_CHANGES_SUBSCRIPTION, MATCHA_RECEIPTS_SUBSCRIPTION];
 const EFFECTS: &[EffectKind] = &[
     EffectKind::OwnerTask,
     EffectKind::Route,

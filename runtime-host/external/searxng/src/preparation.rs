@@ -160,6 +160,8 @@ fn environment_overrides(input: &ServiceInput) -> Vec<(OsString, OsString)> {
         "APPDATA",
         "TEMP",
         "TMP",
+        "TMPDIR",
+        "UV_PYTHON_INSTALL_DIR",
         "LANG",
         "LC_ALL",
         "SSL_CERT_FILE",

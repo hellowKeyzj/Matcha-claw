@@ -3,6 +3,8 @@ mod lock;
 mod validation;
 
 pub(crate) use api::Field;
+pub(crate) use lock::acquire as offline_lock;
+pub(crate) use validation::validate as validate_config;
 pub use api::dispatch;
 pub use validation::{validate_agent_id_available, validate_id, validate_settings};
 

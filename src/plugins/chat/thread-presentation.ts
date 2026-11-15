@@ -1,4 +1,4 @@
-import type { ChatRenderItem } from '@/plugins/message-rendering/chat-render-item-model';
+import type { ChatRenderItem, ChatUserMessageItem } from '@/plugins/message-rendering/chat-render-item-model';
 import { hasVisibleUserOutput } from '@/plugins/message-rendering/chat-message-view';
 import type { MessageAvatarSlot } from '@/plugins/message-rendering/chat-message-shell';
 import { getAssistantBlockSpacing } from '@/plugins/message-rendering/message-layout-tokens';
@@ -8,6 +8,8 @@ import type { SessionTextModel } from './store/session-presentation';
 import { buildAssistantTurnView } from './assistant-turn-view';
 import { CHAT_LAYOUT_TOKENS } from './chat-layout-tokens';
 import type { ReplyTiming } from './reply-timing';
+import { presentMessageTags } from '@/plugins/message-rendering/message-tags';
+import type { MessageTagEnvironment } from '@/plugins/message-rendering/message-tag-environment';
 
 type AssistantView = ReturnType<typeof buildAssistantTurnView>;
 
@@ -46,16 +48,26 @@ function isReplyBoundary(item: ChatRenderItem): boolean {
   return item.kind === 'user-message' || item.kind === 'system';
 }
 
+function isUserMessageVisible(item: ChatUserMessageItem, tagEnvironment?: MessageTagEnvironment): boolean {
+  if (!tagEnvironment) return hasVisibleUserOutput(item);
+  const { text, largeText, images, attachedFiles, contentNotices } = item;
+  const tagView = presentMessageTags(text, tagEnvironment.renderers, { ...tagEnvironment.context, role: 'user' },
+    !largeText || largeText.loadedBytes === largeText.totalBytes);
+  return tagView.visible || !!largeText || images.length > 0 || attachedFiles.length > 0 || !!contentNotices?.length;
+}
+
 export function buildThreadPresentation(
   items: ReadonlyArray<ChatRenderItem>,
   showThinking: boolean,
   textModel: SessionTextModel,
   toolPlan: ToolGroupPlan,
-  previous?: { rows: ReadonlyArray<ThreadItemPresentation>; showThinking: boolean; textModel: SessionTextModel },
+  previous?: { rows: ReadonlyArray<ThreadItemPresentation>; showThinking: boolean; textModel: SessionTextModel; tagEnvironment?: MessageTagEnvironment },
   runTimings: readonly SessionRunTiming[] = [],
   activeRunId?: string | null,
+  tagEnvironment?: MessageTagEnvironment,
 ): ThreadItemPresentation[] {
-  const reusableRows = previous?.showThinking === showThinking && previous.textModel === textModel ? previous.rows : [];
+  const reusableRows = previous?.showThinking === showThinking && previous.textModel === textModel
+    && previous.tagEnvironment === tagEnvironment ? previous.rows : [];
   const previousByKey = new Map(reusableRows.map((row) => [row.item.key, row]));
   const timingByRun = new Map(runTimings.map((timing) => [timing.runId, timing]));
   const timingsByInput = new Map<string, SessionRunTiming[]>();
@@ -75,11 +87,13 @@ export function buildThreadPresentation(
   for (const item of items) {
     const toolSlots = toolPlan.get(item.key);
     const previous = previousByKey.get(item.key);
-    const view = previous?.item === item && previous.toolSlots === toolSlots
+    const sameItem = previous?.item === item;
+    const view = sameItem && previous.toolSlots === toolSlots
       ? previous.view
-      : item.kind === 'assistant-turn' ? buildAssistantTurnView(item, showThinking, textModel.assistant, toolSlots) : null;
+      : item.kind === 'assistant-turn' ? buildAssistantTurnView(item, showThinking, textModel.assistant, toolSlots, tagEnvironment) : null;
     const visible = view ? view.visible : item.kind === 'user-message'
-      ? hasVisibleUserOutput(item) : item.kind !== 'system' || !!item.notice || !!item.text.trim();
+      ? sameItem ? previous.visible : isUserMessageVisible(item, tagEnvironment)
+      : item.kind !== 'system' || !!item.notice || !!item.text.trim();
     const row: ThreadRow = { item, toolSlots, view, visible };
     const boundary = visible && isReplyBoundary(item);
     if (boundary) {

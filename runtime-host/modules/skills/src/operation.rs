@@ -76,7 +76,7 @@ impl Effect {
             crate::bundle::Command::Export { skill_keys } => Self::Export(
                 skill_keys
                     .iter()
-                    .filter_map(|key| crate::bundle::normalize_skill_key_value(key))
+                    .filter_map(|key| crate::bundle::normalize_skill_key(key))
                     .collect(),
             ),
             crate::bundle::Command::Import { bundles } => {

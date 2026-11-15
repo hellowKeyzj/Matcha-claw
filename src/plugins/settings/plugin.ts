@@ -8,6 +8,7 @@ const AppearanceSection = lazy(() => import('./AppearanceSection'));
 const BrowserSection = lazy(() => import('./BrowserSection'));
 const UpdatesSection = lazy(() => import('./update/UpdatesSection'));
 const AdvancedSection = lazy(() => import('./AdvancedSection'));
+const StorageSection = lazy(() => import('./StorageSection'));
 const DiagnosticsSection = lazy(() => import('./DiagnosticsSection'));
 const SettingsLifecycle = lazy(() => import('./lifecycle').then((module) => ({ default: module.SettingsLifecycle })));
 const UpdateLifecycle = lazy(() => import('./lifecycle').then((module) => ({ default: module.UpdateLifecycle })));
@@ -23,6 +24,7 @@ export const settingsPlugin = definePlugin({
     contribute(applicationSettings, { id: 'browser', label: 'settings:gateway.browser.title', order: 30, component: BrowserSection, keepMounted: true }),
     contribute(applicationSettings, { id: 'updates', label: 'settings:updates.title', order: 50, component: UpdatesSection }),
     contribute(applicationSettings, { id: 'advanced', label: 'settings:advanced.title', order: 60, component: AdvancedSection, keepMounted: true }),
+    contribute(applicationSettings, { id: 'storage', label: 'settings:storage.title', order: 70, component: StorageSection }),
     contribute(applicationSettings, { id: 'diagnostics', label: 'settings:diagnostics.title', order: 80, component: DiagnosticsSection, keepMounted: true }),
     contribute(applicationLifecycle, { id: 'settings-initialize', order: 20, component: SettingsLifecycle }),
     contribute(applicationLifecycle, { id: 'settings-update', order: 30, component: UpdateLifecycle }),

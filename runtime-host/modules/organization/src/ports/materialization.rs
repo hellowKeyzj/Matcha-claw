@@ -76,7 +76,7 @@ impl RoleAgentMaterialization {
         &self.agent
     }
 
-    /// Final managed-block body without begin/end markers; only the Manual leader sets it.
+    /// Managed role instructions, or the immutable body retained by an existing Manual receipt.
     pub fn agents_markdown(&self) -> Option<&str> {
         self.agents_markdown.as_deref()
     }

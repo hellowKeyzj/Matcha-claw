@@ -583,7 +583,7 @@ async fn handle_bundle_import(
     {
         Ok((status, body)) => Response::json(status, body),
         Err(bundle::RequestError::Invalid) => {
-            fixed(400, "Subagent skill bundle request is invalid")
+            Response::json(400, serde_json::json!({ "outcome": "rejected" }))
         }
         Err(bundle::RequestError::Admission(error)) => admission_response(error),
         Err(bundle::RequestError::Unauthorized) => {

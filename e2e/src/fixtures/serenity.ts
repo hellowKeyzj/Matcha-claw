@@ -4,6 +4,11 @@ import { join } from 'node:path';
 import { profileMode } from '../config/electron.js';
 import { UseElectron } from '../abilities/use-electron.ability.js';
 import { UseChat } from '../abilities/use-chat.ability.js';
+import { UsageHistory } from '../abilities/usage-history.ability.js';
+import { AccessManagement } from '../abilities/access-management.ability.js';
+import { ChatLayout } from '../abilities/chat-layout.ability.js';
+import { Appearance } from '../abilities/appearance.ability.js';
+import { UpdatePreferences } from '../abilities/update-preferences.ability.js';
 import { UseSessionCapabilities } from '../abilities/use-session-capabilities.ability.js';
 import { ExternalConnectors } from '../abilities/external-connectors.ability.js';
 import { ProviderValidation } from '../abilities/provider-validation.ability.js';
@@ -15,11 +20,18 @@ import { UseMatchaHistory } from '../abilities/matcha-history.ability.js';
 import { TeamLifecycle } from '../abilities/team-lifecycle.ability.js';
 import { UseTeamBoundaries } from '../abilities/team-boundaries.ability.js';
 import { Subagents } from '../abilities/subagents.ability.js';
+import { LocalSkills } from '../abilities/local-skills.ability.js';
+import { SkillsDirectory } from '../abilities/skills-directory.ability.js';
+import { NativePlugins } from '../abilities/native-plugins.ability.js';
+import { ApplicationPlugin } from '../abilities/application-plugin.ability.js';
 import { ScheduledTasks } from '../abilities/scheduled-tasks.ability.js';
 import { Channels } from '../abilities/channels.ability.js';
 import { ChannelControl } from '../abilities/channel-control.ability.js';
 import { DiagnosticsArchive } from '../abilities/diagnostics-archive.ability.js';
+import { CallLog } from '../abilities/call-log.ability.js';
+import { TeamPrompts } from '../abilities/team-prompts.ability.js';
 import { UseProxy } from '../abilities/proxy.ability.js';
+import { SettingsDesired } from '../abilities/settings-desired.ability.js';
 import { WorldAuthoring } from '../abilities/world-authoring.ability.js';
 import { WorldWorkspace } from '../abilities/world-workspace.ability.js';
 import { WorldEvaluation } from '../abilities/world-evaluation.ability.js';
@@ -87,16 +99,18 @@ export const test = serenityTest.extend<ElectronTestFixtures, ElectronWorkerFixt
     const iabSite = new IabTestSite(sharedElectron.outputDirectory, sharedElectron.profileRoot);
     const iabTools = new IabBrowserTools(sharedElectron);
     const iabDesktop = new IabDesktop(sharedElectron);
+    const settingsDesired = new SettingsDesired(sharedElectron);
+    const callLog = new CallLog(sharedElectron);
     try {
       await use(Cast.where(actor => actor.whoCan(
       sharedElectron, sharedElectron.browsing,
-      new UseChat(sharedElectron), new UseSessionCapabilities(sharedElectron),
+      new UseChat(sharedElectron), new UsageHistory(sharedElectron), new AccessManagement(sharedElectron), new ChatLayout(sharedElectron), new Appearance(sharedElectron), new UpdatePreferences(sharedElectron), new UseSessionCapabilities(sharedElectron),
       new ExternalConnectors(sharedElectron), new ProviderValidation(sharedElectron),
       new SessionCatalog(sharedElectron), new SessionLifecycle(sharedElectron),
       new UseSecurityPolicy(sharedElectron), new TasksLifecycle(sharedElectron), new UseMatchaHistory(sharedElectron),
-      new TeamLifecycle(sharedElectron), new UseTeamBoundaries(sharedElectron), new Subagents(sharedElectron),
+      new TeamLifecycle(sharedElectron), new UseTeamBoundaries(sharedElectron), new Subagents(sharedElectron), new LocalSkills(sharedElectron), new SkillsDirectory(sharedElectron), new NativePlugins(sharedElectron), new ApplicationPlugin(sharedElectron),
       new ScheduledTasks(sharedElectron), new Channels(sharedElectron), new ChannelControl(sharedElectron),
-      new DiagnosticsArchive(sharedElectron), new UseProxy(sharedElectron), new WorldAuthoring(sharedElectron),
+      new DiagnosticsArchive(sharedElectron), callLog, new TeamPrompts(sharedElectron, callLog), settingsDesired, new UseProxy(settingsDesired), new WorldAuthoring(sharedElectron),
       new WorldWorkspace(sharedElectron), new WorldEvaluation(sharedElectron), new WorldCompilation(sharedElectron),
       new WorldMaterials(sharedElectron), new WorldOrderEvaluation(sharedElectron),
       new WorldPackageSetup(sharedElectron), new WorldOrderSetup(sharedElectron), new WorldOrderAccess(sharedElectron),

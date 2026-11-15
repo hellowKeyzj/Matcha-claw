@@ -1,4 +1,4 @@
-import { useState, memo } from 'react';
+import { useMemo, useState, memo } from 'react';
 import { useContributions } from '@/plugin-host/react';
 import { messageContextTags } from './extensions';
 import { readTaggedMessage } from './tagged-context';
@@ -15,6 +15,9 @@ import {
 } from '@/plugins/message-rendering/chat-message-parts';
 import type { SessionIdentity } from '@/types/desktop/runtime-address';
 import type { AttachedFileMeta } from './attachments';
+import { MessageTagView } from './message-tag-view';
+import { useMessageTagEnvironment } from './message-tag-environment';
+import { presentMessageTags } from './message-tags';
 
 export const ChatMessage = memo(function ChatMessage({
   item,
@@ -26,6 +29,8 @@ export const ChatMessage = memo(function ChatMessage({
 }: ChatMessageProps) {
   const [lightboxImg, setLightboxImg] = useState<(MessageLightboxState & { sessionIdentity?: SessionIdentity }) | null>(null);
   const contextTags = useContributions(messageContextTags);
+  const tagEnvironment = useMessageTagEnvironment();
+  const [rawOpen, setRawOpen] = useState(false);
   const largeTextContent = useLargeTextContent({
     initialText: item.text,
     itemKey: item.key,
@@ -34,16 +39,20 @@ export const ChatMessage = memo(function ChatMessage({
     endpointSessionId,
   });
   const message = readTaggedMessage(largeTextContent.text, contextTags, largeTextContent.complete);
+  const tagView = useMemo(() => presentMessageTags(message.text, tagEnvironment.renderers,
+    { ...tagEnvironment.context, role: 'user' }, largeTextContent.complete), [message.text, tagEnvironment, largeTextContent.complete]);
   const reuseMessage = () => {
     if (!onReuseMessage) return;
+    const reuse = (text: string) => onReuseMessage(presentMessageTags(text, tagEnvironment.renderers,
+      { ...tagEnvironment.context, role: 'user' }, true).text);
     if (item.largeText) {
-      largeTextContent.loadAll(onReuseMessage);
+      largeTextContent.loadAll(reuse);
     } else {
-      onReuseMessage(item.text);
+      reuse(item.text);
     }
   };
 
-  const hasText = !!item.largeText || message.text.trim().length > 0;
+  const hasText = !!item.largeText || tagView.visible;
   const hasContexts = message.contexts.length > 0;
   if (!hasText && !hasContexts && item.images.length === 0 && item.attachedFiles.length === 0 && !item.contentNotices?.length) return null;
 
@@ -72,10 +81,19 @@ export const ChatMessage = memo(function ChatMessage({
 
         {hasText && (
           <UserMessageBody
-            text={message.text}
+            text={tagView.text}
             loadMoreButton={largeTextContent.loadMoreButton}
-          />
+          >
+            {tagView.changed ? <div className="space-y-3 text-[14px] leading-[1.58]">
+              <MessageTagView view={tagView} sessionIdentity={sessionIdentity} onOpenFile={onOpenFile} />
+            </div> : undefined}
+          </UserMessageBody>
         )}
+
+        {tagEnvironment.rawInputLabel && tagView.changed && <details className="mt-2 text-xs text-muted-foreground" open={rawOpen} onToggle={(event) => setRawOpen(event.currentTarget.open)}>
+          <summary className="cursor-pointer rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">{tagEnvironment.rawInputLabel}</summary>
+          {rawOpen && <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{largeTextContent.text}</pre>}
+        </details>}
 
         <UserMessageMetaBar
           timestamp={item.createdAt}

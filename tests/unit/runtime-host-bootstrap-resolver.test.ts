@@ -54,12 +54,24 @@ function resolveBootstrap(input: {
       ...(input.isPackaged ? { resourcesPath: modeRoot } : {}),
       cwd: () => input.workingDirectory ?? modeRoot,
     },
+    getMatchaAgentHome: () =>
+      input.platform === 'win32' ? 'C:\\Users\\example\\.matcha-agent' : '/Users/example/.matcha-agent',
     getOpenClawConfigDir: () =>
       input.platform === 'win32' ? 'C:\\Users\\example\\.openclaw' : '/Users/example/.openclaw',
     getRuntimeHostStateDir: () =>
       input.platform === 'win32'
         ? 'C:\\Users\\example\\AppData\\Roaming\\MatchaClaw\\runtime-host'
         : `${userDataRoot}/runtime-host`,
+    getProductStateDir: () =>
+      input.platform === 'win32' ? 'C:\\Users\\example\\.openclaw' : '/Users/example/.openclaw',
+    getRuntimeLocalDir: () =>
+      input.platform === 'win32'
+        ? 'C:\\Users\\example\\AppData\\Roaming\\MatchaClaw\\runtime-local'
+        : `${userDataRoot}/runtime-local`,
+    getLogsDir: () =>
+      input.platform === 'win32'
+        ? 'C:\\Users\\example\\AppData\\Roaming\\MatchaClaw\\logs'
+        : `${userDataRoot}/logs`,
     getPort: (name) => {
       if (name === 'MATCHACLAW_RUNTIME_HOST') return 32_111;
       if (name === 'MATCHA_AGENT_APP_SERVER') return 32_112;
@@ -166,13 +178,15 @@ describe('resolveRuntimeHostBootstrap', () => {
       const target = `${platform}-${arch}`;
       const userData =
         platform === 'win32' ? 'C:\\Users\\example\\AppData\\Roaming\\MatchaClaw' : userDataRoot;
-      const storageRoot = path.join(userData, 'matcha-agent', 'app-server');
+      const storageRoot = platform === 'win32' ? 'C:\\Users\\example\\.matcha-agent' : '/Users/example/.matcha-agent';
 
       expect(bootstrap).toMatchObject({
         platform: platform === 'win32' ? 'win32' : 'unix',
         appVersion: '1.2.3',
         appLogDir: path.join(userData, 'logs'),
         runtimeHostStateDir: path.join(userData, 'runtime-host'),
+        productStateDir: platform === 'win32' ? 'C:\\Users\\example\\.openclaw' : '/Users/example/.openclaw',
+        runtimeLocalDir: path.join(userData, 'runtime-local'),
         runtimeHostMcpExecutable: path.join(
           modeRoot,
           ...(isPackaged ? ['bin', target] : ['runtime-host', 'dist', target]),

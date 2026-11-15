@@ -29,7 +29,7 @@ import {
   normalizeOAuthProviderId,
   performOAuthLogin,
 } from "./src/llm-oauth.js";
-import { readPluginPackageVersion } from "./src/runtime-paths.js";
+import { getManagedMemoryOauthPath, readPluginPackageVersion, resolveOpenClawStateDir } from "./src/runtime-paths.js";
 
 // ============================================================================
 // Types
@@ -82,13 +82,14 @@ function resolveOpenClawConfigPath(explicit?: string): string {
 }
 
 function resolveOpenClawHome(): string {
-  return process.env.OPENCLAW_HOME?.trim()
-    ? path.resolve(process.env.OPENCLAW_HOME.trim())
-    : path.join(homedir(), ".openclaw");
+  return resolveOpenClawStateDir();
 }
 
 function resolveDefaultOauthPath(): string {
-  return path.join(resolveOpenClawHome(), ".memory-lancedb-pro", "oauth.json");
+  const openclawHome = process.env.OPENCLAW_HOME?.trim()
+    ? path.resolve(process.env.OPENCLAW_HOME.trim())
+    : path.join(homedir(), ".openclaw");
+  return getManagedMemoryOauthPath() ?? path.join(openclawHome, ".memory-lancedb-pro", "oauth.json");
 }
 
 function resolveLoginOauthPath(rawPath: unknown): string {
@@ -496,7 +497,7 @@ export async function runImportMarkdown(
   ): Promise<{ imported: number; skipped: number; foundFiles: number }> {
   const openclawHome = options.openclawHome
     ? path.resolve(options.openclawHome)
-    : path.join(homedir(), ".openclaw");
+    : resolveOpenClawHome();
 
   const workspaceDir = path.join(openclawHome, "workspace");
   let imported = 0;

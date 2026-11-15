@@ -26,7 +26,6 @@ impl TeamExternalWorkspaces {
         }
 
         let mut resolved = BTreeMap::new();
-        let mut workspaces = BTreeSet::<String>::new();
         for agent_id in requested {
             let mut matches = agents
                 .iter()
@@ -40,9 +39,8 @@ impl TeamExternalWorkspaces {
             let Some(workspace) = agent.workspace().cloned() else {
                 return Err(TeamCreationFailureReason::WorkspaceMissing);
             };
-            if !workspaces.insert(workspace.as_str().to_owned()) {
-                return Err(TeamCreationFailureReason::InvalidConfig);
-            }
+            crate::surfaces::workspace::workspace_resource_key(Path::new(workspace.as_str()))
+                .map_err(|_| TeamCreationFailureReason::WorkspaceMissing)?;
             resolved.insert(agent_id, workspace);
         }
         Ok(Self {

@@ -122,6 +122,28 @@ pub(crate) fn reconcile(state_dir: &CanonicalStateDir) -> InstalledRecordsReconc
     }
 }
 
+// OpenClaw resolves the package owner before issuing a consent challenge. Its path
+// install ledger stays authoritative even when the derived discovery index is absent.
+pub(super) fn managed_install_path(state_dir: &CanonicalStateDir, id: &str) -> Option<PathBuf> {
+    if !valid_plugin_id(id) { return None; }
+    let _state = state_dir.open().ok()?;
+    let root = state_dir.as_path().canonicalize().ok()?;
+    let target = root.join("extensions").join(id);
+    if target.canonicalize().ok()? != target { return None; }
+    let database = root.join("state").join("openclaw.sqlite");
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+    let connection = Connection::open_with_flags(database, flags).ok()?;
+    let value = read_persisted_value(&connection).ok()??;
+    let record = value["index"][INSTALL_RECORDS].get(id)?;
+    (record["source"] == "path" && is_matcha_owned_record(record)
+        && ["sourcePath", "installPath"].into_iter().all(|field| {
+            record[field].as_str().is_some_and(|path| {
+                Path::new(path).is_absolute() && fs::canonicalize(path).is_ok_and(|p| p == target)
+            })
+        }))
+    .then_some(target)
+}
+
 pub(crate) fn reconcile_installed_index(
     persisted_value: Option<Value>,
     records: &BTreeMap<String, InstalledRecord>,
@@ -297,7 +319,7 @@ fn has_config_machine_state_table(
 }
 
 fn read_persisted_value(
-    connection: &rusqlite::Transaction<'_>,
+    connection: &Connection,
 ) -> Result<Option<Value>, InstalledRecordsSkipReason> {
     let value_json = connection
         .query_row(

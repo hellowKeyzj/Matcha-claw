@@ -6,7 +6,7 @@ use crate::{DiagnosticsArchiveError, HostState};
 
 pub type DiagnosticsFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-pub const RUNTIME_LOG_SNAPSHOT_BYTE_LIMIT: usize = 128 * 1024;
+pub const RUNTIME_LOG_SNAPSHOT_BYTE_LIMIT: usize = 10 * 1024 * 1024;
 
 pub trait DiagnosticsRequestAdmission: Send + Sync {
     fn admit_diagnostics_request(&self) -> Result<(), DiagnosticsRequestAdmissionClosed>;
@@ -21,6 +21,14 @@ pub trait DiagnosticsHostPort: Send + Sync {
     /// Bounded UTF-8 log text sanitized by the runtime, including source and coverage.
     /// `None` means no runtime source; an error means its snapshot was unavailable.
     fn runtime_log_snapshot(
+        &self,
+    ) -> DiagnosticsFuture<'_, Result<Option<String>, DiagnosticsArchiveError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// Bounded UTF-8 log text sanitized for Matcha Agent, including source and coverage.
+    /// `None` means no Matcha Agent source; an error means its snapshot was unavailable.
+    fn matcha_log_snapshot(
         &self,
     ) -> DiagnosticsFuture<'_, Result<Option<String>, DiagnosticsArchiveError>> {
         Box::pin(async { Ok(None) })

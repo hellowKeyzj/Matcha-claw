@@ -1,4 +1,5 @@
 pub mod launch;
+pub mod logs;
 pub mod output;
 pub mod readiness;
 pub mod recovery;

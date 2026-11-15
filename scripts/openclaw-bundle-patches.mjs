@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 
 import { safeRmSync } from './lib/safe-delete.mjs';
 import { REMOVED_BUNDLED_CHANNEL_PLUGIN_IDS } from './openclaw-bundled-channels.mjs';
@@ -7,12 +8,15 @@ import { patchOpenClawSearch } from './openclaw-search-patches.mjs';
 import { patchOpenClawBoard } from './openclaw-board-patches.mjs';
 import { patchOpenClawWorldInvestigation } from './openclaw-world-investigation-patches.mjs';
 import { patchOpenClawMedia } from './openclaw-media-patches.mjs';
+import { patchOpenClawVideo } from './openclaw-video-patches.mjs';
 import { patchOpenClawImageTasks } from './openclaw-image-task-patches.mjs';
 import { patchOpenClawChatStream } from './openclaw-chat-stream-patches.mjs';
 import { patchOpenClawHistoryPath } from './openclaw-history-path-patches.mjs';
 import { patchOpenClawChatMedia } from './openclaw-chat-media-patches.mjs';
+import { patchOpenClawRequests } from './openclaw-request-patches.mjs';
+import { patchOpenClawRosterReload } from './openclaw-roster-reload-patches.mjs';
 
-const DEFAULT_PATCH_IDS = Object.freeze(['strip-bundled-channel-plugins', 'matcha-sealed-skills', 'opencode-go-session-header', 'matcha-mcp-session-server-id', 'mcp-server-status-method', 'explicit-session-model-patch', 'agent-delete-cleanup-identity-string', 'channel-pairing-approval-export', 'native-searxng-search', 'native-board-view', 'native-world-investigation', 'native-account-media', 'native-image-task-cancellation', 'native-chat-consistency', 'owned-stdin-stop']);
+const DEFAULT_PATCH_IDS = Object.freeze(['strip-bundled-channel-plugins', 'matcha-sealed-skills', 'opencode-go-session-header', 'matcha-mcp-session-server-id', 'mcp-server-status-method', 'explicit-session-model-patch', 'agent-delete-cleanup-identity-string', 'team-managed-agent-removal', 'channel-pairing-approval-export', 'native-searxng-search', 'native-board-view', 'native-world-investigation', 'native-account-media', 'native-image-task-cancellation', 'native-account-video', 'native-chat-consistency', 'native-session-cwd', 'native-request-completion', 'owned-stdin-stop', 'matcha-team-tool-context', 'roster-scoped-reload']);
 
 function printLine(message = '') {
   process.stdout.write(`${message}\n`);
@@ -556,8 +560,8 @@ function matchaSealedSkillPackageFingerprint(dir) {
   try {
     return fs.readdirSync(dir, { withFileTypes: true }).filter((entry) => entry.isFile() && entry.name.endsWith(MATCHA_SEALED_SKILL_EXTENSION)).map((entry) => {
       const filePath = path.join(dir, entry.name);
-      const stat = fs.statSync(filePath);
-      return entry.name + ":" + stat.size + ":" + Math.trunc(stat.mtimeMs);
+      const stat = fs.statSync(filePath, { bigint: true });
+      return JSON.stringify([entry.name, String(stat.dev), String(stat.ino), String(stat.size), String(stat.mtimeNs), String(stat.ctimeNs)]);
     }).sort().join("|");
   } catch {
     return "";
@@ -685,14 +689,19 @@ function loadMatchaSealedSkillRecords(dir) {`,
     source = source.replaceAll(syntheticSourceInfo, literalSourceInfo);
     changed = true;
   }
-  const fingerprintNeedle = `process.env.OPENCLAW_STATE_DIR,
-			getSkillsSnapshotVersion(workspaceDir)`;
-  const fingerprintReplacement = `process.env.OPENCLAW_STATE_DIR,
-			getSkillsSnapshotVersion(workspaceDir),
-			matchaSealedSkillPackageFingerprint(opts?.managedSkillsDir ?? path.join(CONFIG_DIR, "skills"))`;
-  const fingerprintPatch = replaceOptionalOnce(source, fingerprintNeedle, fingerprintReplacement, patchId);
-  source = fingerprintPatch.source;
-  changed ||= fingerprintPatch.changed;
+  const sealedStamp = helper.slice(helper.indexOf('function matchaSealedSkillPackageFingerprint('), helper.indexOf('function resolveLoadedSkillRecordKey('));
+  if (!source.includes(sealedStamp)) {
+    const updated = replaceBlockOnce(source, 'function matchaSealedSkillPackageFingerprint(', '\nfunction resolveLoadedSkillRecordKey(', sealedStamp + 'function resolveLoadedSkillRecordKey(', patchId);
+    if (!updated.changed) throw new Error(`${patchId}: sealed package fingerprint boundary changed`);
+    source = updated.source;
+    changed = true;
+  }
+  const version = '\t\tgetSkillsSnapshotVersion(workspaceDir)';
+  const sealedVersion = `${version},\n\t\tworkspaceOnly ? "" : matchaSealedSkillPackageFingerprint(opts?.managedSkillsDir ?? path.join(CONFIG_DIR, "skills"))`;
+  if (!source.includes(sealedVersion)) {
+    source = replaceOnce(source, `${version}\n\t]);`, `${sealedVersion}\n\t]);`, patchId);
+    changed = true;
+  }
   const managedOnly = `	const managedSkills = workspaceOnly ? [] : loadSkills({
 		dir: managedSkillsDir,
 		source: "openclaw-managed"
@@ -1209,6 +1218,217 @@ ${needle}`;
     : { status: 'clean', detail: 'already patched' };
 }
 
+const MATCHA_TEAM_TOOL_CONTEXT_HELPERS = String.raw`function isMatchaTeamToolBinding(binding) {
+  const record = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  const text = (value) => typeof value === "string" && value.trim().length > 0;
+  const fields = ["teamId", "runId", "roleId", "sessionRef", "endpoint", "agentId", "endpointSessionId", "requestId"];
+  if (!record(binding) || Object.keys(binding).length !== fields.length + 1 || !fields.every((key) => text(binding[key])) || !record(binding.scope)) return false;
+  const scope = binding.scope;
+  const scopeFields = scope.kind === "observation" ? [] : scope.kind === "design" ? ["designEpoch", "promptGeneration"] : scope.kind === "node" ? ["nodeId", "nodeExecutionId", "deliveryId"] : void 0;
+  return scopeFields !== void 0 && Object.keys(scope).length === scopeFields.length + 1 && scopeFields.every((key) => text(scope[key]));
+}
+function isMatchaTeamToolBindings(bindings) {
+  return bindings !== null && typeof bindings === "object" && !Array.isArray(bindings)
+    && Object.keys(bindings).length === 1 && Object.hasOwn(bindings, "matcha.team") && isMatchaTeamToolBinding(bindings["matcha.team"]);
+}
+function admitsMatchaTeamToolBindings(client, request) {
+  return client?.internal?.matchaTeamHost === true && client.connect.role === "operator" && client.connect.scopes?.includes("operator.admin") === true
+    && isMatchaTeamToolBindings(request.toolBindings) && request.toolBindings["matcha.team"].requestId === request.idempotencyKey
+    && matchaTeamSessionKey(request.toolBindings["matcha.team"]) === request.sessionKey;
+}
+function matchaTeamSessionKey(binding) {
+  return "agent:" + binding.agentId + ":" + binding.endpointSessionId;
+}
+function matchaTeamInvocationMeta(binding, execution, serverName, toolName, toolCallId) {
+  if (binding === void 0 || serverName !== "matcha" || !["team_graph_context", "team_graph_patch", "team_node_event", "team_approval_resolve", "team_run_decision_submit", "team_evidence_record"].includes(toolName)) return;
+  if (!isMatchaTeamToolBinding(binding) || execution.agentId !== binding.agentId || execution.sessionKey !== matchaTeamSessionKey(binding)
+    || ![execution.sessionId, execution.runId, toolCallId].every((value) => typeof value === "string" && value.trim().length > 0)) throw new Error("Invalid Matcha Team native execution context");
+  return { "matcha/teamInvocation": { binding, sessionKey: execution.sessionKey, sessionId: execution.sessionId, nativeRunId: execution.runId, toolCallId } };
+}
+function assertMatchaTeamMcpTarget(config, session) {
+  const preset = config?.mcp?.servers?.matcha;
+  const launch = session.transport?.serverParams;
+  const absolute = (value) => typeof value === "string" && /^(?:[a-z]:[\\/]|\/)/iu.test(value);
+  if (session.serverName !== "matcha" || session.transportType !== "stdio" || preset?.transport !== "stdio"
+    || !absolute(preset.command) || !/(?:^|[\\/])runtime-host(?:\.exe)?$/iu.test(preset.command)
+    || !Array.isArray(preset.args) || preset.args.length !== 3 || preset.args[0] !== "mcp" || preset.args[1] !== "--state-dir" || !absolute(preset.args[2])
+    || launch?.command !== preset.command || JSON.stringify(launch.args) !== JSON.stringify(preset.args)) throw new Error("Matcha Team invocation requires the builtin Host stdio target");
+}
+function restoreMatchaTeamToolBindings(entry) {
+  const bindings = entry.restartRecoveryToolBindings;
+  if (!isMatchaTeamToolBindings(bindings) || bindings["matcha.team"].requestId !== entry.restartRecoveryDeliverySourceRunId) throw new Error("Invalid Matcha Team recovery source binding");
+  return { toolBindings: structuredClone(bindings) };
+}`;
+
+function patchMatchaTeamToolContext(openclawDir) {
+  const patchId = 'matcha-team-tool-context';
+  if (JSON.parse(readText(path.join(openclawDir, 'package.json'))).version !== '2026.9.3') throw new Error(`${patchId}: requires openclaw@2026.9.3`);
+  const distDir = path.join(openclawDir, 'dist');
+  const target = (fileNamePrefix, markers) => locateSingleJavaScriptFile(distDir, patchId, { fileNamePrefix, markers });
+  const shared = target('agent-bundle-mcp-runtime-shared-', ['const SESSION_MCP_RUNTIME_MANAGER_KEY =']);
+  const edits = [];
+  const replace = (source, before, after) => source.includes(after) ? source : replaceOnce(source, before, after, patchId);
+  const patch = (file, transform) => {
+    const before = readText(file);
+    const seals = [];
+    let source = before;
+    for (;;) {
+      const seal = source.match(/^\/\/ ([\w.-]+) sha256=([a-f0-9]{64})\n/);
+      if (!seal) break;
+      source = source.slice(seal[0].length);
+      if (createHash('sha256').update(source).digest('hex') !== seal[2]) throw new Error(`${patchId}: ${seal[1]} source seal mismatch`);
+      seals.push(seal[1]);
+    }
+    source = transform(source);
+    for (const name of seals.reverse()) source = `// ${name} sha256=${createHash('sha256').update(source).digest('hex')}\n${source}`;
+    if (source !== before) edits.push([file, source]);
+  };
+  const helpers = (source, file, names) => {
+    const line = `import { ${names.join(', ')} } from "${relativeImportSpecifier(file, shared)}";`;
+    return source.includes(line) ? source : `${line}\n${source}`;
+  };
+  patch(shared, (source) => source.includes(MATCHA_TEAM_TOOL_CONTEXT_HELPERS) ? source : `${source}\n${MATCHA_TEAM_TOOL_CONTEXT_HELPERS}\nexport { admitsMatchaTeamToolBindings, matchaTeamSessionKey, matchaTeamInvocationMeta, assertMatchaTeamMcpTarget, restoreMatchaTeamToolBindings };\n`);
+
+  const gateway = target('message-handler-', ['const sharedSecretOperatorOwner =', 'const controlUiAdmin =']);
+  patch(gateway, (source) => replace(source, '\tconst internal = {\n\t\t...isLocalClient', '\tconst internal = {\n\t\t...isLocalClient && sharedSecretOperatorOwner && authMethod === "token" && scopes.includes("operator.admin") && connectParams.client.id === GATEWAY_CLIENT_IDS.GATEWAY_CLIENT && connectParams.client.mode === GATEWAY_CLIENT_MODES.BACKEND && !context.browserOrigin ? { matchaTeamHost: true } : {},\n\t\t...isLocalClient'));
+  const chat = target('chat-send-handler-', ['function normalizeChatSendRequest(', 'function prepareChatSendSession(']);
+  patch(chat, (source) => {
+    source = helpers(source, chat, ['admitsMatchaTeamToolBindings', 'matchaTeamSessionKey']);
+    source = replace(source, '\tif (p.toolBindings) {\n\t\tif (!client', `\tif (p.toolBindings && Object.hasOwn(p.toolBindings, "matcha.team")) {
+\t\tif (!admitsMatchaTeamToolBindings(client, p)) return {
+\t\t\tok: false,
+\t\t\terror: "Matcha Team tool bindings require the authenticated local Host and exact input identity"
+\t\t};
+\t} else if (p.toolBindings) {
+\t\tif (!client`);
+    source = replace(source, '\tif (!entry) {\n\t\tconst creationError = authorizeGatewaySessionCreation({', `\tconst matchaTeamBinding = request.toolBindings?.["matcha.team"];
+\tif (matchaTeamBinding && (!entry || matchaTeamBinding.agentId !== agentId || matchaTeamSessionKey(matchaTeamBinding) !== sessionKey)) return { ok: false, error: "Matcha Team tool binding does not match the native session" };
+\tif (!entry) {
+\t\tconst creationError = authorizeGatewaySessionCreation({`);
+    source = replace(source, 'restartRecoveryDeliverySourceRunId: params.clientRunId,', 'restartRecoveryDeliverySourceRunId: params.clientRunId,\n\t\t\trestartRecoveryToolBindings: params.toolBindings?.["matcha.team"] ? structuredClone(params.toolBindings) : void 0,');
+    return replace(source, 'admission: admission.restartSafeAdmission,\n\t\t\tclientRunId: session.clientRunId,', 'admission: admission.restartSafeAdmission,\n\t\t\ttoolBindings: request.toolBindings,\n\t\t\tclientRunId: session.clientRunId,');
+  });
+
+  const builtin = target('builtin-openclaw-', ['async function prepareEmbeddedAttemptBundleTools(params) {']);
+  patch(builtin, (source) => replace(source, '\t\t...bundleMcpAcquisition,\n\t\tagentId: params.setup.sessionAgentId,', '\t\t...bundleMcpAcquisition,\n\t\trunId: params.attempt.runId,\n\t\tsessionKey: params.attempt.sessionKey,\n\t\tsessionId: params.attempt.sessionId,\n\t\ttoolBindings: params.attempt.toolBindings,\n\t\tagentId: params.setup.sessionAgentId,'));
+  const materialize = target('agent-bundle-mcp-materialize-', ['async function materializeBundleMcpToolsForRun(params) {']);
+  patch(materialize, (source) => {
+    source = helpers(source, materialize, ['matchaTeamInvocationMeta']);
+    source = replace(source, 'async function materializeBundleMcpToolsForRun(params) {\n\tconst runtime = params.runtime;', 'async function materializeBundleMcpToolsForRun(params) {\n\tconst matchaTeamBinding = structuredClone(params.toolBindings?.["matcha.team"]);\n\tconst runtime = params.runtime;');
+    return replace(source, 'const result = await runtime.callTool(serverName, toolName, input);', 'const result = await runtime.callTool(serverName, toolName, input, matchaTeamInvocationMeta(matchaTeamBinding, params, serverName, toolName, toolCallId));');
+  });
+  const manager = target('agent-bundle-mcp-manager-api-', ['function createCombinedSessionMcpRuntime(params) {']);
+  patch(manager, (source) => replace(source, 'async callTool(serverName, toolName, input) {\n\t\t\treturn await (await ownerForServer(serverName)).callTool(serverName, toolName, input);', 'async callTool(serverName, toolName, input, requestMeta) {\n\t\t\treturn await (await ownerForServer(serverName)).callTool(serverName, toolName, input, requestMeta);'));
+  const mcpRuntime = path.join(distDir, 'agents', 'agent-bundle-mcp-runtime.js');
+  patch(mcpRuntime, (source) => {
+    source = helpers(source, mcpRuntime, ['assertMatchaTeamMcpTarget']);
+    source = replace(source, 'async callTool(requestedServer, toolName, input) {', 'async callTool(requestedServer, toolName, input, requestMeta) {');
+    source = replace(source, 'async callTool(requestedServer, toolName, input, requestMeta) {\n\t\t\tconst session = await getActiveSession(requestedServer);', 'async callTool(requestedServer, toolName, input, requestMeta) {\n\t\t\tconst session = await getActiveSession(requestedServer);\n\t\t\tif (requestMeta?.["matcha/teamInvocation"]) assertMatchaTeamMcpTarget(params.cfg, session);');
+    return replace(source, '\t\t\t\tname: toolName,\n\t\t\t\targuments: isRecord(input) ? input : {}', '\t\t\t\tname: toolName,\n\t\t\t\targuments: isRecord(input) ? input : {},\n\t\t\t\t...requestMeta ? { _meta: requestMeta } : {}');
+  });
+
+  // Keep the binding on the native source claim, never on the reusable MCP runtime.
+  const runner = target('agent-runner.runtime-', ['function createReplyAgentRestartRecoveryController(context) {']);
+  patch(runner, (source) => {
+    source = replace(source, 'const restartRecoverySourceTurnId = readChannelSourceTurnId(sessionCtx);', 'const restartRecoverySourceTurnId = followupRun.run.toolBindings?.["matcha.team"]?.requestId ?? readChannelSourceTurnId(sessionCtx);');
+    source = replace(source, 'createReplyRestartRecoveryClaimController({\n\t\tlifecycleGeneration:', 'createReplyRestartRecoveryClaimController({\n\t\ttoolBindings: followupRun.run.toolBindings,\n\t\tlifecycleGeneration:');
+    source = replace(source, '\tconst sessionCtx = buildFollowupTemplateContext(turn);', `\tconst sessionCtx = buildFollowupTemplateContext(turn);
+\tconst teamRestartRecovery = turn.queued.run.toolBindings?.["matcha.team"] && turn.session.kind === "session" ? createReplyAgentRestartRecoveryController({
+\t\tactiveSessionStore: turn.sessionStore, cfg: turn.config, followupRun: turn.queued,
+\t\tgetActiveSessionEntry: turn.session.current, opts: progressOpts, replyOperation: turn.operation,
+\t\trestartRecoverySourceTurnId: turn.queued.run.toolBindings["matcha.team"].requestId,
+\t\truntimePolicySessionKey: turn.queued.run.runtimePolicySessionKey, sessionCtx,
+\t\tsessionKey: turn.session.key, setActiveSessionEntry: turn.session.adopt, storePath: turn.session.storePath
+\t}) : void 0;`);
+    source = replace(source, '\t\texecution = await (recorder?.withPendingInput ? recorder.withPendingInput(execute) : execute());', `\t\texecution = await teamRestartRecovery?.admitUserTurn(recorder) === "duplicate-source"
+\t\t\t? { runId: turn.runId, outcome: { kind: "rejected", payload: { text: SILENT_REPLY_TOKEN } } }
+\t\t\t: await (recorder?.withPendingInput ? recorder.withPendingInput(execute) : execute());`);
+    return replace(source, '\t}\n\trecordReplyOperationAgentTurn(turn.queued.replyOperationRunStates,', '\t} finally {\n\t\tawait teamRestartRecovery?.clear();\n\t}\n\trecordReplyOperationAgentTurn(turn.queued.replyOperationRunStates,');
+  });
+  const claim = target('reply-admission-ticket-', ['function createReplyRestartRecoveryClaimController(params) {']);
+  patch(claim, (source) => {
+    source = replace(source, 'function createReplyRestartRecoveryClaimController(params) {\n\tlet recoveryRunId', 'function createReplyRestartRecoveryClaimController(params) {\n\tconst teamToolBindings = params.toolBindings?.["matcha.team"] ? structuredClone(params.toolBindings) : void 0;\n\tlet recoveryRunId');
+    source = replace(source, 'const recoverableDeliveryContext = deliveryContext && sourceTurnId ? deliveryContext : void 0;', 'const recoverableDeliveryContext = !teamToolBindings && deliveryContext && sourceTurnId ? deliveryContext : void 0;');
+    source = replace(source, '\t\tif (!recoverableDeliveryContext && !activeClaimRunId) {', '\t\tif (!recoverableDeliveryContext && !activeClaimRunId && !teamToolBindings) {');
+    source = replace(source, 'const patch = recoverableDeliveryContext ? {', 'const patch = recoverableDeliveryContext || teamToolBindings ? {');
+    source = replace(source, 'restartRecoveryDeliverySourceRunId: sourceTurnId,', 'restartRecoveryDeliverySourceRunId: sourceTurnId,\n\t\t\trestartRecoveryToolBindings: teamToolBindings,');
+    return replace(source, 'restartRecoverySourceIngress: sourceTurnId ? "channel" : void 0,', 'restartRecoverySourceIngress: teamToolBindings ? "control-ui" : sourceTurnId ? "channel" : void 0,');
+  });
+  const principal = target('principal-', ['function resolveAgentRestartRecoveryContext(params) {']);
+  patch(principal, (source) => {
+    source = helpers(source, principal, ['restoreMatchaTeamToolBindings']);
+    source = replace(source, '\tif (params.isRestartRecoveryResumeRun && entry.restartRecoverySourceIngress === "control-ui"', '\tif (params.isRestartRecoveryResumeRun && entry.restartRecoveryToolBindings !== void 0) return restoreMatchaTeamToolBindings(entry);\n\tif (params.isRestartRecoveryResumeRun && entry.restartRecoverySourceIngress === "control-ui"');
+    return replace(source, 'pinnedWidgetAuthoring: restartRecoveryContext?.pinnedWidgetAuthoring,', 'pinnedWidgetAuthoring: restartRecoveryContext?.pinnedWidgetAuthoring,\n\t\t\t\t\ttoolBindings: restartRecoveryContext?.toolBindings,');
+  });
+  const attempt = target('attempt-execution-', ['const embeddedRunParams = {']);
+  patch(attempt, (source) => replace(source, '\t\tclientTools: params.opts.clientTools,', '\t\tclientTools: params.opts.clientTools,\n\t\ttoolBindings: params.opts.toolBindings,'));
+  const command = target('agent-command-', ['function buildCurrentRunRestartRecoveryClaim(params) {']);
+  patch(command, (source) => replace(source, 'restartRecoveryDeliverySourceRunId: adoptsExistingClaim ? params.entry.restartRecoveryDeliverySourceRunId : params.sourceRunId,', 'restartRecoveryDeliverySourceRunId: adoptsExistingClaim ? params.entry.restartRecoveryDeliverySourceRunId : params.sourceRunId,\n\t\trestartRecoveryToolBindings: adoptsExistingClaim ? params.entry.restartRecoveryToolBindings : void 0,'));
+  const ingress = target('agent-command-execution-identity-', ['function sanitizePublicAgentCommandIngressOpts(opts) {']);
+  patch(ingress, (source) => replace(source, '\t\tpinnedWidgetAuthoring: void 0,', '\t\tpinnedWidgetAuthoring: void 0,\n\t\ttoolBindings: void 0,'));
+  const pluginStore = target('session-store-runtime-', ['function generationValidPrivateFieldsForSameSession(']);
+  patch(pluginStore, (source) => replace(source, '\t\t...existingEntry.activeWriterRunId !== void 0 ?', '\t\t...existingEntry.restartRecoveryToolBindings !== void 0 ? { restartRecoveryToolBindings: existingEntry.restartRecoveryToolBindings } : {},\n\t\t...existingEntry.activeWriterRunId !== void 0 ?'));
+  const state = target('restart-recovery-state-', ['function buildRestartRecoveryClaimCleanupPatch(params) {']);
+  const rotation = target('session-', ['function clearRotatedSessionMetadata(entry) {']);
+  const terminal = target('terminal-status-', ['function recoverTerminalSessionEntryForVisibleTurn(entry) {']);
+  for (const file of [state, rotation, terminal]) patch(file, (source) => replace(source, 'restartRecoveryDeliverySourceRunId: void 0,', 'restartRecoveryDeliverySourceRunId: void 0,\n\t\trestartRecoveryToolBindings: void 0,'));
+  const slots = target('session-entry-slot-keys-', ['const SESSION_ENTRY_RESERVED_SLOT_KEYS =']);
+  patch(slots, (source) => replace(source, '\t"restartRecoveryDeliverySourceRunId",', '\t"restartRecoveryDeliverySourceRunId",\n\t"restartRecoveryToolBindings",'));
+  const accessor = target('session-accessor-', ['const SESSION_ENTRY_PRIVATE_CLEAR_PATCH =', 'function buildRestartRecoveryExpectedState(entry, mainRestartRecovery) {']);
+  patch(accessor, (source) => {
+    source = replace(source, 'const SESSION_ENTRY_PRIVATE_CLEAR_PATCH = {', 'const SESSION_ENTRY_PRIVATE_CLEAR_PATCH = {\n\trestartRecoveryToolBindings: void 0,');
+    source = replace(source, 'const PRIVATE_SESSION_ENTRY_KEYS = [', 'const PRIVATE_SESSION_ENTRY_KEYS = [\n\t"restartRecoveryToolBindings",');
+    source = replace(source, 'restartRecoveryDeliverySourceRunId: entry.restartRecoveryDeliverySourceRunId,', 'restartRecoveryDeliverySourceRunId: entry.restartRecoveryDeliverySourceRunId,\n\t\trestartRecoveryToolBindings: entry.restartRecoveryToolBindings,');
+    return replace(source, 'selected.entry.restartRecoveryDeliverySourceRunId === expectedState.restartRecoveryDeliverySourceRunId &&', 'selected.entry.restartRecoveryDeliverySourceRunId === expectedState.restartRecoveryDeliverySourceRunId && isDeepStrictEqual(selected.entry.restartRecoveryToolBindings, expectedState.restartRecoveryToolBindings) &&');
+  });
+
+  patch(path.join(distDir, 'worker', 'worker.mjs'), (source) => {
+    source = replace(source, 'async function materializeBundleMcpToolsForRun(Ot){let Zt=Ot.runtime', `${MATCHA_TEAM_TOOL_CONTEXT_HELPERS}\nasync function materializeBundleMcpToolsForRun(Ot){const matchaTeamBinding=structuredClone(Ot.toolBindings?.["matcha.team"]);let Zt=Ot.runtime`);
+    for (const [before, after] of [
+      ['...Hr,agentId:Ot.setup.sessionAgentId,reservedToolNames:', '...Hr,runId:Ot.attempt.runId,sessionKey:Ot.attempt.sessionKey,sessionId:Ot.attempt.sessionId,toolBindings:Ot.attempt.toolBindings,agentId:Ot.setup.sessionAgentId,reservedToolNames:'],
+      ['cr=await Zt.callTool(Ln,Jn,Fn),pr=projectMcpCallToolResult', 'cr=await Zt.callTool(Ln,Jn,Fn,matchaTeamInvocationMeta(matchaTeamBinding,Ot,Ln,Jn,Pn)),pr=projectMcpCallToolResult'],
+      ['async callTool(Ot,Zt,_n){return await(await ownerForServer(Ot)).callTool(Ot,Zt,_n)}', 'async callTool(Ot,Zt,_n,requestMeta){return await(await ownerForServer(Ot)).callTool(Ot,Zt,_n,requestMeta)}'],
+      ['async callTool(Ot,Zt,_n){let Dn=await getActiveSession(Ot)', 'async callTool(Ot,Zt,_n,requestMeta){let Dn=await getActiveSession(Ot)'],
+      ['function createServerMcpRuntime(Ot){let', 'function createServerMcpRuntime(Ot){const matchaTeamMcpConfig=Ot.cfg;let'],
+      ['async callTool(Ot,Zt,_n,requestMeta){let Dn=await getActiveSession(Ot),kn=Dn.toolMetadata?.validatorForCall(Zt)', 'async callTool(Ot,Zt,_n,requestMeta){let Dn=await getActiveSession(Ot);if(requestMeta?.["matcha/teamInvocation"])assertMatchaTeamMcpTarget(matchaTeamMcpConfig,Dn);let kn=Dn.toolMetadata?.validatorForCall(Zt)'],
+      ['pinnedWidgetAuthoring:void 0,executionIdentityAdmission:void 0,', 'pinnedWidgetAuthoring:void 0,toolBindings:void 0,executionIdentityAdmission:void 0,'],
+      ['name:Zt,arguments:isRecord$1(_n)?_n:{}},void 0,{timeout:Dn', 'name:Zt,arguments:isRecord$1(_n)?_n:{},...requestMeta?{_meta:requestMeta}:{}},void 0,{timeout:Dn'],
+      ['Ja={...Mi?{isLocalClient:!0}:{}', 'Ja={...Mi&&ja&&va===`token`&&Ia.includes(`operator.admin`)&&Di.client.id===GATEWAY_CLIENT_IDS.GATEWAY_CLIENT&&Di.client.mode===GATEWAY_CLIENT_MODES.BACKEND&&!Ot.browserOrigin?{matchaTeamHost:!0}:{},...Mi?{isLocalClient:!0}:{}'],
+      ['if(Fn.toolBindings){if(!_n', 'if(Fn.toolBindings&&Object.hasOwn(Fn.toolBindings,"matcha.team")){if(!admitsMatchaTeamToolBindings(_n,Fn))return{ok:false,error:"Matcha Team tool bindings require the authenticated local Host and exact input identity"}}else if(Fn.toolBindings){if(!_n'],
+      ['if(!Mr){let Ot=authorizeGatewaySessionCreation({cfg:pr,client:kn,agentId:ea});', 'if(Dn.toolBindings?.["matcha.team"]&&(!Mr||Dn.toolBindings["matcha.team"].agentId!==ea||matchaTeamSessionKey(Dn.toolBindings["matcha.team"])!==xr))return{ok:false,error:"Matcha Team tool binding does not match the native session"};if(!Mr){let Ot=authorizeGatewaySessionCreation({cfg:pr,client:kn,agentId:ea});'],
+      ['Fa=readChannelSourceTurnId(ia),Ia=Hr&&Si?', 'Fa=Dn.run.toolBindings?.["matcha.team"]?.requestId??readChannelSourceTurnId(ia),Ia=Hr&&Si?'],
+      ['restartRecoveryDeliverySourceRunId:Ot.clientRunId,', 'restartRecoveryDeliverySourceRunId:Ot.clientRunId,restartRecoveryToolBindings:Ot.toolBindings?.["matcha.team"]?structuredClone(Ot.toolBindings):void 0,'],
+      ['admission:Zt.restartSafeAdmission,clientRunId:Dn.clientRunId,', 'admission:Zt.restartSafeAdmission,toolBindings:_n.toolBindings,clientRunId:Dn.clientRunId,'],
+      ['createReplyRestartRecoveryClaimController({lifecycleGeneration:Fn.lifecycleGeneration', 'createReplyRestartRecoveryClaimController({toolBindings:Dn.run.toolBindings,lifecycleGeneration:Fn.lifecycleGeneration'],
+      ['wi=buildFollowupTemplateContext(Zt);', 'wi=buildFollowupTemplateContext(Zt);const teamRestartRecovery=Zt.queued.run.toolBindings?.["matcha.team"]&&Zt.session.kind==="session"?createReplyAgentRestartRecoveryController({activeSessionStore:Zt.sessionStore,cfg:Zt.config,followupRun:Zt.queued,getActiveSessionEntry:Zt.session.current,opts:Br,replyOperation:Zt.operation,restartRecoverySourceTurnId:Zt.queued.run.toolBindings["matcha.team"].requestId,runtimePolicySessionKey:Zt.queued.run.runtimePolicySessionKey,sessionCtx:wi,sessionKey:Zt.session.key,setActiveSessionEntry:Zt.session.adopt,storePath:Zt.session.storePath}):void 0;'],
+      ['Di=await(kn?.withPendingInput?kn.withPendingInput(execute):execute())}catch(Ot)', 'Di=await teamRestartRecovery?.admitUserTurn(kn)==="duplicate-source"?{runId:Zt.runId,outcome:{kind:"rejected",payload:{text:SILENT_REPLY_TOKEN}}}:await(kn?.withPendingInput?kn.withPendingInput(execute):execute())}catch(Ot)'],
+      ['cfg:Zt.config})}}}return recordReplyOperationAgentTurn(Zt.queued.replyOperationRunStates,', 'cfg:Zt.config})}}}finally{await teamRestartRecovery?.clear()}return recordReplyOperationAgentTurn(Zt.queued.replyOperationRunStates,'],
+      ['function createReplyRestartRecoveryClaimController(Ot){let Zt=randomUUID()', 'function createReplyRestartRecoveryClaimController(Ot){const teamToolBindings=Ot.toolBindings?.["matcha.team"]?structuredClone(Ot.toolBindings):void 0;let Zt=randomUUID()'],
+      ['xr&&Jn?xr:void 0;if(Mr){', '!teamToolBindings&&xr&&Jn?xr:void 0;if(Mr){'],
+      ['if(!Mr&&!cr)return await persistUserTurnOnly', 'if(!Mr&&!cr&&!teamToolBindings)return await persistUserTurnOnly'],
+      ['}):{},Hr=Mr?{...Br,abortedLastRun:', '}):{},Hr=Mr||teamToolBindings?{...Br,abortedLastRun:'],
+      ['restartRecoveryDeliverySourceRunId:Jn,restartRecoveryRequesterAccountId:', 'restartRecoveryDeliverySourceRunId:Jn,restartRecoveryToolBindings:teamToolBindings,restartRecoveryRequesterAccountId:'],
+      ['restartRecoverySourceIngress:Jn?`channel`:void 0,', 'restartRecoverySourceIngress:teamToolBindings?"control-ui":Jn?`channel`:void 0,'],
+      ['if(Ot.isRestartRecoveryResumeRun&&_n.restartRecoverySourceIngress===`control-ui`', 'if(Ot.isRestartRecoveryResumeRun&&_n.restartRecoveryToolBindings!==void 0)return restoreMatchaTeamToolBindings(_n);if(Ot.isRestartRecoveryResumeRun&&_n.restartRecoverySourceIngress===`control-ui`'],
+      ['pinnedWidgetAuthoring:Br?.pinnedWidgetAuthoring,', 'pinnedWidgetAuthoring:Br?.pinnedWidgetAuthoring,toolBindings:Br?.toolBindings,'],
+      ['clientTools:Ot.opts.clientTools,provider:', 'clientTools:Ot.opts.clientTools,toolBindings:Ot.opts.toolBindings,provider:'],
+      ['restartRecoveryDeliverySourceRunId:Zt?Ot.entry.restartRecoveryDeliverySourceRunId:Ot.sourceRunId,', 'restartRecoveryDeliverySourceRunId:Zt?Ot.entry.restartRecoveryDeliverySourceRunId:Ot.sourceRunId,restartRecoveryToolBindings:Zt?Ot.entry.restartRecoveryToolBindings:void 0,'],
+      ['PRIVATE_SESSION_ENTRY_KEYS=[', 'PRIVATE_SESSION_ENTRY_KEYS=["restartRecoveryToolBindings",'],
+      ['restartRecoveryDeliverySourceRunId:Ot.restartRecoveryDeliverySourceRunId,', 'restartRecoveryDeliverySourceRunId:Ot.restartRecoveryDeliverySourceRunId,restartRecoveryToolBindings:Ot.restartRecoveryToolBindings,'],
+      ['Ot.entry.restartRecoveryDeliverySourceRunId===_n.restartRecoveryDeliverySourceRunId&&', 'Ot.entry.restartRecoveryDeliverySourceRunId===_n.restartRecoveryDeliverySourceRunId&&isDeepStrictEqual(Ot.entry.restartRecoveryToolBindings,_n.restartRecoveryToolBindings)&&'],
+      ['.restartRecoveryDeliverySourceRunId.restartRecoveryBeforeAgentReplyState.', '.restartRecoveryDeliverySourceRunId.restartRecoveryToolBindings.restartRecoveryBeforeAgentReplyState.'],
+    ]) source = replace(source, before, after);
+    // These are the three native cleanup/rotation projections of the same claim.
+    if (!source.includes('restartRecoveryDeliverySourceRunId:void 0,restartRecoveryToolBindings:void 0,')) {
+      if (source.split('restartRecoveryDeliverySourceRunId:void 0,').length !== 4) throw new Error(`${patchId}: worker recovery cleanup anchors changed`);
+      source = source.replaceAll('restartRecoveryDeliverySourceRunId:void 0,', 'restartRecoveryDeliverySourceRunId:void 0,restartRecoveryToolBindings:void 0,');
+    }
+    return source;
+  });
+  for (const [file, source] of edits) writeText(file, source);
+  return edits.length ? { status: 'applied', detail: edits.map(([file]) => path.relative(distDir, file)).join(', ') } : { status: 'clean', detail: 'already patched' };
+}
+
 function patchMcpServerStatusMethod(openclawDir) {
   const patchId = 'mcp-server-status-method';
   const distDir = path.join(openclawDir, 'dist');
@@ -1584,6 +1804,81 @@ function readAgentDeletionJournal(agentId, options = {}) {`;
   return patch.changed;
 }
 
+function patchTeamManagedAgentRemoval(openclawDir) {
+  const patchId = 'team-managed-agent-removal';
+  const distDir = path.join(openclawDir, 'dist');
+  const target = (fileNamePrefix, markers) => locateSingleJavaScriptFile(distDir, patchId, { fileNamePrefix, markers });
+  const agents = target('agents-', ['"agents.delete": async', 'function statAgentCleanupPath(', 'validateAgentsDeleteParams']);
+  const schema = target('agents-models-skills-', ['const AgentsDeleteParamsSchema = closedObject({', 'const AgentsDeleteResultSchema = closedObject({']);
+  const state = target('paths-', ['function resolveStateDir(env = process.env,', 'const NEW_STATE_DIRNAME = ".openclaw"']);
+  const guards = `async function matchaTeamRemovalScope(params, cfg, id, configured, journal) {
+	const { workspace, journalOnly } = params.teamRemoval;
+	const agentDir = configured ? path.resolve(resolveAgentDir(cfg, id)) : journal?.agentDir;
+	if (params.agentId !== id || params.deleteFiles !== true || !path.isAbsolute(workspace) || workspace !== path.resolve(workspace)
+		|| (journalOnly && !journal) || (!configured && !journal) || (configured && journal?.cleanupCompleted)
+		|| (configured && path.resolve(resolveAgentWorkspaceDir(cfg, id)) !== workspace)
+		|| (journal && (journal.agentId !== id || !journal.deleteFiles || journal.workspaceDir !== workspace || journal.agentDir !== agentDir))) {
+		throw new AgentConfigPreconditionError("team removal ownership mismatch");
+	}
+	const stateDir = path.resolve(resolveTeamRemovalStateDir());
+	const realState = await fs.realpath(stateDir);
+	const agentRoot = path.join(stateDir, "agents", id);
+	const sessionDir = path.join(agentRoot, "sessions");
+	const parts = path.relative(path.join(stateDir, "teambuddy"), workspace).split(path.sep);
+	const projected = parts.length === 2 && /^team-[a-f0-9]{16}$/.test(parts[0]) && /^role-[a-f0-9]{16}$/.test(parts[1]);
+	return { workspace, realWorkspace: projected ? path.join(realState, "teambuddy", ...parts) : null,
+		agentDir: agentDir === path.join(agentRoot, "agent") ? agentDir : null,
+		sessionDir: !journal || journal.sessionsDir === sessionDir ? sessionDir : null, realAgentRoot: path.join(realState, "agents", id) };
+}
+async function matchaTeamTrashOptions(cleanupPath, scope) {
+	const target = cleanupPath.trashPath;
+	const expected = (source) => source === scope.workspace ? scope.realWorkspace
+		: source === scope.sessionDir ? path.join(scope.realAgentRoot, "sessions")
+		: scope.agentDir && isPathInside(scope.agentDir, source) ? path.join(scope.realAgentRoot, "agent", path.relative(scope.agentDir, source)) : null;
+	const targets = cleanupPath.sourcePaths.map(expected);
+	if (!targets.some(Boolean)) return; // Historical paths keep native fs-safe's home/tmp boundary.
+	if (cleanupPath.kind !== "target" || !targets.every((file) => file === target) || await fs.realpath(target) !== target) {
+		throw new Error("team removal path redirected");
+	}
+	// fs-safe requires a strict ancestor; only this exact checked workspace can use the team directory.
+	return { allowedRoots: [target === scope.realWorkspace ? path.dirname(scope.realWorkspace) : scope.realAgentRoot] };
+}
+`;
+  const schemaBefore = 'const AgentsDeleteParamsSchema = closedObject({\n\tagentId: NonEmptyString,\n\tdeleteFiles: Type.Optional(Type.Boolean())';
+  const notFound = '(!existingJournal || existingJournal.cleanupCompleted)';
+  const lockedNotFound = '(!lockedJournal || lockedJournal.cleanupCompleted)) throw new AgentConfigPreconditionError';
+  const start = 'if (configured && lockedJournal?.cleanupCompleted) {\n\t\t\t\t\tconst claimed = claimCompletedAgentDeletion(agentId, lockedJournal.operationId);';
+  const edits = [
+    [schema, [[schemaBefore + '\n});', schemaBefore + ',\n\tteamRemoval: Type.Optional(closedObject({ workspace: NonEmptyString, journalOnly: Type.Boolean() }))\n});']]],
+    [agents, [
+      ['async function removeAgentPath(cleanupPath) {', guards + 'async function removeAgentPath(cleanupPath, teamScope) {'],
+      ['await movePathToTrash(trashPath);', 'await movePathToTrash(trashPath, teamScope ? await matchaTeamTrashOptions(cleanupPath, teamScope) : void 0);'],
+      [notFound, '(!existingJournal || existingJournal.cleanupCompleted && !params.teamRemoval)'],
+      [lockedNotFound, '(!lockedJournal || lockedJournal.cleanupCompleted && !params.teamRemoval)) throw new AgentConfigPreconditionError'],
+      [start, `const teamScope = params.teamRemoval ? await matchaTeamRemovalScope(params, lockedConfig, agentId, configured, lockedJournal) : void 0;
+				if (teamScope && !configured && lockedJournal?.cleanupCompleted) return { ok: true, agentId, removedBindings: 0, removed: [], failed: [] };
+				${start}`],
+      ['await removeAgentPath(cleanupPath);', 'await removeAgentPath(cleanupPath, teamScope);'],
+    ]],
+  ];
+  const changes = [];
+  for (const [file, replacements] of edits) {
+    const original = readText(file);
+    let source = file === agents ? ensureNamedImport(original, file, state, 'resolveStateDir', 'resolveTeamRemovalStateDir', patchId).source : original;
+    if (file === agents && original.includes('matchaTeamRemovalScope(') && !replacements.every(([, after]) => original.includes(after))) {
+      throw new Error(`${patchId}: incomplete or changed removal guards`);
+    }
+    for (const [before, after] of replacements) {
+      const count = source.split(after).length - 1;
+      if (count === 0) source = replaceOnce(source, before, after, patchId);
+      else if (count !== 1 || source.replace(after, '').includes(before)) throw new Error(`${patchId}: ambiguous anchor in ${path.basename(file)}`);
+    }
+    if (source !== original) changes.push([file, source]);
+  }
+  for (const [file, source] of changes) writeText(file, source);
+  return changes.length ? { status: 'applied', detail: changes.map(([file]) => path.basename(file)).join(', ') } : { status: 'clean', detail: 'already patched' };
+}
+
 function patchChannelPairingApprovalExport(openclawDir) {
   const patchId = 'channel-pairing-approval-export';
   const distDir = path.join(openclawDir, 'dist');
@@ -1598,6 +1893,60 @@ function patchChannelPairingApprovalExport(openclawDir) {
   if (source.includes(exportLine)) return { status: 'clean', detail: 'already patched' };
   writeText(targetFile, `${source.trimEnd()}\n${exportLine}\n`);
   return { status: 'applied', detail: path.basename(targetFile) };
+}
+
+function patchNativeSessionCwd(openclawDir) {
+  const patchId = 'native-session-cwd';
+  const pkg = JSON.parse(readText(path.join(openclawDir, 'package.json')));
+  if (pkg.name !== 'openclaw' || pkg.version !== '2026.9.3') {
+    throw new Error(`${patchId}: requires openclaw@2026.9.3`);
+  }
+  const distDir = path.join(openclawDir, 'dist');
+  const replyFile = locateSingleJavaScriptFile(distDir, patchId, {
+    fileNamePrefix: 'get-reply-',
+    markers: ['function resolveReplySessionRolloverState(entry, sessionKey) {'],
+  });
+  const before = `\t\t\tsubagentControlScope: entry.subagentControlScope
+\t\t} : {},
+\t\tparentSessionKey: entry.parentSessionKey,`;
+  const after = `\t\t\tsubagentControlScope: entry.subagentControlScope
+\t\t} : {},
+\t\t...normalizeOptionalString(entry.spawnedCwd) ? {
+\t\t\tspawnedCwd: entry.spawnedCwd,
+\t\t\tsessionRoot: entry.sessionRoot
+\t\t} : {},
+\t\tparentSessionKey: entry.parentSessionKey,`;
+  const workerBefore = 'subagentControlScope:Ot.subagentControlScope}:{},parentSessionKey:Ot.parentSessionKey,';
+  const workerAfter = 'subagentControlScope:Ot.subagentControlScope}:{},...normalizeOptionalString(Ot.spawnedCwd)?{spawnedCwd:Ot.spawnedCwd,sessionRoot:Ot.sessionRoot}:{},parentSessionKey:Ot.parentSessionKey,';
+  const digest = (source) => createHash('sha256').update(source).digest('hex');
+  const targets = [
+    [replyFile, before, after, 'function resolveReplySessionRolloverState(entry, sessionKey) {'],
+    [path.join(distDir, 'worker', 'worker.mjs'), workerBefore, workerAfter, 'function resolveReplySessionRolloverState(Ot,Zt){'],
+  ].map(([file, before, after, marker]) => {
+    const source = readText(file);
+    const seals = [];
+    let body = source;
+    for (;;) {
+      const stamp = body.match(/^\/\/ (native-chat-commentary-replacement|native-history-path|native-chat-stream-ownership) sha256=([a-f0-9]{64})\n/);
+      if (!stamp) break;
+      body = body.slice(stamp[0].length);
+      if (digest(body) !== stamp[2]) throw new Error(`${patchId}: ${stamp[1]} source seal mismatch`);
+      seals.push(stamp[1]);
+    }
+    const beforeCount = body.split(before).length - 1;
+    const afterCount = body.split(after).length - 1;
+    if (body.split(marker).length !== 2 || !(beforeCount === 1 && afterCount === 0 || beforeCount === 0 && afterCount === 1)) {
+      throw new Error(`${patchId}: rollover cwd anchor mismatch in ${path.basename(file)}`);
+    }
+    if (beforeCount === 1) body = replaceOnce(body, before, after, patchId);
+    for (const seal of seals.reverse()) body = `// ${seal} sha256=${digest(body)}\n${body}`;
+    return { file, source, next: body };
+  });
+  const changed = targets.filter(({ source, next }) => source !== next);
+  for (const { file, next } of changed) writeText(file, next);
+  return changed.length > 0
+    ? { status: 'applied', detail: changed.map(({ file }) => path.relative(distDir, file)).join(', ') }
+    : { status: 'clean', detail: 'already patched' };
 }
 
 function patchOwnedStdinStop(openclawDir) {
@@ -1702,6 +2051,10 @@ const OPENCLAW_PATCHES = Object.freeze([
     apply: patchAgentDeleteCleanupIdentityString,
   },
   {
+    id: 'team-managed-agent-removal',
+    apply: patchTeamManagedAgentRemoval,
+  },
+  {
     id: 'channel-pairing-approval-export',
     apply: patchChannelPairingApprovalExport,
   },
@@ -1726,6 +2079,10 @@ const OPENCLAW_PATCHES = Object.freeze([
     apply: patchOpenClawImageTasks,
   },
   {
+    id: 'native-account-video',
+    apply: patchOpenClawVideo,
+  },
+  {
     id: 'native-chat-consistency',
     apply(openclawDir) {
       const results = [
@@ -1740,8 +2097,24 @@ const OPENCLAW_PATCHES = Object.freeze([
     },
   },
   {
+    id: 'native-session-cwd',
+    apply: patchNativeSessionCwd,
+  },
+  {
+    id: 'native-request-completion',
+    apply: patchOpenClawRequests,
+  },
+  {
     id: 'owned-stdin-stop',
     apply: patchOwnedStdinStop,
+  },
+  {
+    id: 'matcha-team-tool-context',
+    apply: patchMatchaTeamToolContext,
+  },
+  {
+    id: 'roster-scoped-reload',
+    apply: patchOpenClawRosterReload,
   },
 ]);
 

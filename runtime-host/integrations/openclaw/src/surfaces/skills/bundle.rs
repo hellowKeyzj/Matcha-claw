@@ -1,90 +1,30 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fmt,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use platform::state_dir::CanonicalStateDir;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use skills_module::bundle::MAX_CONTENT_BYTES;
+use skills_module::bundle::{
+    Bundle, BundleFile, MAX_BUNDLES, MAX_CONTENT_BYTES, MAX_FILES_PER_BUNDLE, has_valid_manifest,
+    normalize_skill_key, validate_batch,
+};
 use zip::ZipArchive;
 
 const SKILL_MANIFEST: &str = "SKILL.md";
 const MANAGED_MARKER: &str = ".matchaclaw-managed";
-const MAX_BUNDLES: usize = 32;
-const MAX_FILES_PER_BUNDLE: usize = 64;
-const MAX_PATH_BYTES: usize = 240;
-const MAX_SKILL_KEY_BYTES: usize = 96;
 const MAX_EXPORT_DEPTH: usize = 8;
-const MAX_EXPORT_FILES: usize = 64;
 const MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_ARCHIVE_FILES: usize = 256;
 const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_UPLOAD_SESSIONS: usize = 8;
 const UPLOAD_TTL_MILLIS: u64 = 15 * 60 * 1_000;
 const UPLOAD_DIR: &str = ".uploads";
 static NEXT_STAGING_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Sealed export DTO containing only validated bundle content.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SkillBundle {
-    skill_key: String,
-    files: Vec<SkillBundleFile>,
-}
-
-impl SkillBundle {
-    pub fn try_new(skill_key: String, files: Vec<SkillBundleFile>) -> Result<Self, BundleError> {
-        let mut bundles = normalize_bundles(vec![Self { skill_key, files }])?;
-        bundles.pop().ok_or(BundleError::Rejected)
-    }
-
-    /// Converts a standalone `SKILL.md` document into the same contained bundle
-    /// DTO used for directory imports. The manifest owns the normalized key.
-    pub fn from_markdown(content: String) -> Result<Self, BundleError> {
-        let skill_key = manifest_name(&content).ok_or(BundleError::Rejected)?;
-        Self::try_new(
-            skill_key,
-            vec![SkillBundleFile::try_new(SKILL_MANIFEST.into(), content)?],
-        )
-    }
-
-    pub fn skill_key(&self) -> &str {
-        &self.skill_key
-    }
-
-    pub fn files(&self) -> &[SkillBundleFile] {
-        &self.files
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct SkillBundleFile {
-    path: String,
-    content: String,
-}
-
-impl SkillBundleFile {
-    pub fn try_new(path: String, content: String) -> Result<Self, BundleError> {
-        let path = normalize_file_path(path)?;
-        if content.len() > MAX_CONTENT_BYTES {
-            return Err(BundleError::Rejected);
-        }
-        Ok(Self { path, content })
-    }
-
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    pub fn content(&self) -> &str {
-        &self.content
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImportOutcome {
@@ -160,7 +100,7 @@ impl SkillBundleStore {
         Self { state_dir }
     }
 
-    pub fn export(&self, requested_keys: Vec<String>) -> Result<Vec<SkillBundle>, BundleError> {
+    pub fn export(&self, requested_keys: Vec<String>) -> Result<Vec<Bundle>, BundleError> {
         if self.state_dir.open().is_err() {
             return Err(BundleError::Unknown);
         }
@@ -193,19 +133,23 @@ impl SkillBundleStore {
             if !has_valid_manifest(&files) {
                 continue;
             }
-            bundles.push(SkillBundle { skill_key, files });
+            bundles.push(Bundle::try_new(skill_key, files).map_err(|_| BundleError::Rejected)?);
         }
         Ok(bundles)
     }
 
     pub fn import_markdown(&self, content: String) -> ImportOutcome {
-        match SkillBundle::from_markdown(content) {
-            Ok(bundle) => self.import(vec![bundle]),
-            Err(_) => ImportOutcome::Rejected,
+        let bundle = manifest_name(&content).and_then(|skill_key| {
+            let file = BundleFile::try_new(SKILL_MANIFEST.into(), content).ok()?;
+            Bundle::try_new(skill_key, vec![file]).ok()
+        });
+        match bundle {
+            Some(bundle) => self.import(vec![bundle]),
+            None => ImportOutcome::Rejected,
         }
     }
 
-    pub fn import(&self, bundles: Vec<SkillBundle>) -> ImportOutcome {
+    pub fn import(&self, bundles: Vec<Bundle>) -> ImportOutcome {
         if platform::trace::enabled() {
             eprintln!(
                 "[startup-trace] source=skills-import phase=store detail=begin bundleCount={}",
@@ -218,15 +162,12 @@ impl SkillBundleStore {
             }
             return ImportOutcome::Unknown;
         }
-        let bundles = match normalize_bundles(bundles) {
-            Ok(bundles) => bundles,
-            Err(_) => {
-                if platform::trace::enabled() {
-                    eprintln!("[startup-trace] source=skills-import phase=normalize detail=rejected");
-                }
-                return ImportOutcome::Rejected;
+        if validate_batch(&bundles).is_err() {
+            if platform::trace::enabled() {
+                eprintln!("[startup-trace] source=skills-import phase=normalize detail=rejected");
             }
-        };
+            return ImportOutcome::Rejected;
+        }
         if bundles.is_empty() {
             return ImportOutcome::Accepted;
         }
@@ -417,14 +358,13 @@ impl SkillBundleStore {
         }
     }
 
-    fn import_with_force(&self, bundles: Vec<SkillBundle>, force: bool) -> ImportOutcome {
+    fn import_with_force(&self, bundles: Vec<Bundle>, force: bool) -> ImportOutcome {
         if !force {
             return self.import(bundles);
         }
-        let bundles = match normalize_bundles(bundles) {
-            Ok(bundles) => bundles,
-            Err(_) => return ImportOutcome::Rejected,
-        };
+        if validate_batch(&bundles).is_err() {
+            return ImportOutcome::Rejected;
+        }
         let root = self.root();
         if ensure_root(&root).is_err() {
             return ImportOutcome::Unknown;
@@ -482,56 +422,6 @@ fn normalize_requested_keys(keys: Vec<String>) -> Result<Vec<String>, BundleErro
     Ok(normalized.into_iter().collect())
 }
 
-fn normalize_bundles(bundles: Vec<SkillBundle>) -> Result<Vec<SkillBundle>, BundleError> {
-    if bundles.len() > MAX_BUNDLES {
-        return Err(BundleError::Rejected);
-    }
-    let mut normalized = BTreeMap::new();
-    let mut total_bytes = 0usize;
-    for bundle in bundles {
-        let skill_key = normalize_skill_key(&bundle.skill_key).ok_or(BundleError::Rejected)?;
-        if normalized.contains_key(&skill_key)
-            || bundle.files.is_empty()
-            || bundle.files.len() > MAX_FILES_PER_BUNDLE
-        {
-            return Err(BundleError::Rejected);
-        }
-        let mut files = BTreeMap::new();
-        let mut bundle_bytes = 0usize;
-        for file in bundle.files {
-            let path = normalize_file_path(file.path)?;
-            let bytes = file.content.len();
-            if bytes > MAX_CONTENT_BYTES || files.insert(path, file.content).is_some() {
-                return Err(BundleError::Rejected);
-            }
-            bundle_bytes = bundle_bytes
-                .checked_add(bytes)
-                .ok_or(BundleError::Rejected)?;
-            total_bytes = total_bytes
-                .checked_add(bytes)
-                .ok_or(BundleError::Rejected)?;
-        }
-        if bundle_bytes > MAX_CONTENT_BYTES || total_bytes > MAX_CONTENT_BYTES {
-            return Err(BundleError::Rejected);
-        }
-        let files = files
-            .into_iter()
-            .map(|(path, content)| SkillBundleFile { path, content })
-            .collect::<Vec<_>>();
-        if files.iter().any(|file| file.path == MANAGED_MARKER) {
-            return Err(BundleError::Rejected);
-        }
-        if !has_valid_manifest(&files) {
-            return Err(BundleError::Rejected);
-        }
-        normalized.insert(skill_key, files);
-    }
-    Ok(normalized
-        .into_iter()
-        .map(|(skill_key, files)| SkillBundle { skill_key, files })
-        .collect())
-}
-
 fn import_io_error(phase: &'static str, error: std::io::Error) -> BundleError {
     eprintln!(
         "[startup-trace] source=skills-import phase={phase} detail=io-error kind={:?} osCode={:?}",
@@ -541,7 +431,8 @@ fn import_io_error(phase: &'static str, error: std::io::Error) -> BundleError {
     BundleError::Unknown
 }
 
-fn import_all(root: &Path, staging: &Path, bundles: Vec<SkillBundle>) -> Result<(), BundleError> {
+fn import_all(root: &Path, staging: &Path, mut bundles: Vec<Bundle>) -> Result<(), BundleError> {
+    bundles.sort_by(|left, right| left.skill_key().cmp(right.skill_key()));
     let mut staged = Vec::new();
     for bundle in &bundles {
         let target = root.join(bundle.skill_key());
@@ -564,7 +455,9 @@ fn import_all(root: &Path, staging: &Path, bundles: Vec<SkillBundle>) -> Result<
             format!("{}\nmanaged\n", bundle.skill_key()),
         )
         .map_err(|error| import_io_error("write-marker", error))?;
-        for file in bundle.files() {
+        let mut files = bundle.files().iter().collect::<Vec<_>>();
+        files.sort_by(|left, right| left.path().cmp(right.path()));
+        for file in files {
             let path = directory.join(file.path());
             let parent = path.parent().ok_or(BundleError::Unknown)?;
             fs::create_dir_all(parent)
@@ -683,10 +576,10 @@ fn cleanup_uploads(root: &Path, now: u64) {
     }
 }
 
-fn parse_archive(bytes: &[u8]) -> Result<Vec<SkillBundle>, BundleError> {
+fn parse_archive(bytes: &[u8]) -> Result<Vec<Bundle>, BundleError> {
     let mut archive =
         ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| BundleError::Rejected)?;
-    if archive.len() == 0 || archive.len() > MAX_ARCHIVE_FILES {
+    if archive.len() == 0 || archive.len() > MAX_FILES_PER_BUNDLE {
         return Err(BundleError::Rejected);
     }
     let mut files = Vec::new();
@@ -696,8 +589,7 @@ fn parse_archive(bytes: &[u8]) -> Result<Vec<SkillBundle>, BundleError> {
         if entry.is_dir() || entry.name().contains('\\') || entry.name().contains('\0') {
             return Err(BundleError::Rejected);
         }
-        let path =
-            normalize_file_path(entry.name().to_owned()).map_err(|_| BundleError::Rejected)?;
+        let path = entry.name().to_owned();
         if entry
             .unix_mode()
             .is_some_and(|mode| mode & 0o170000 == 0o120000)
@@ -716,29 +608,20 @@ fn parse_archive(bytes: &[u8]) -> Result<Vec<SkillBundle>, BundleError> {
         let content = String::from_utf8(content).map_err(|_| BundleError::Rejected)?;
         if files
             .iter()
-            .any(|file: &SkillBundleFile| file.path() == path)
+            .any(|file: &BundleFile| file.path() == path)
         {
             return Err(BundleError::Rejected);
         }
-        files.push(SkillBundleFile::try_new(path, content).map_err(|_| BundleError::Rejected)?);
+        files.push(BundleFile::try_new(path, content).map_err(|_| BundleError::Rejected)?);
     }
-    files.sort_by(|left, right| left.path.cmp(&right.path));
-    let manifest_count = files
-        .iter()
-        .filter(|file| file.path == SKILL_MANIFEST)
-        .count();
-    if manifest_count != 1
-        || files.iter().any(|file| file.path == MANAGED_MARKER)
-        || !has_valid_manifest(&files)
-    {
-        return Err(BundleError::Rejected);
-    }
+    files.sort_by(|left, right| left.path().cmp(right.path()));
     let manifest = files
         .iter()
-        .find(|file| file.path == SKILL_MANIFEST)
+        .find(|file| file.path() == SKILL_MANIFEST)
         .ok_or(BundleError::Rejected)?;
     let skill_key = manifest_name(manifest.content()).ok_or(BundleError::Rejected)?;
-    Ok(vec![SkillBundle { skill_key, files }])
+    let bundle = Bundle::try_new(skill_key, files).map_err(|_| BundleError::Rejected)?;
+    Ok(vec![bundle])
 }
 
 fn manifest_name(content: &str) -> Option<String> {
@@ -759,7 +642,7 @@ fn manifest_name(content: &str) -> Option<String> {
     normalize_skill_key(&normalized)
 }
 
-fn stage_bundles(staging: &Path, bundles: Vec<SkillBundle>) -> Result<(), BundleError> {
+fn stage_bundles(staging: &Path, bundles: Vec<Bundle>) -> Result<(), BundleError> {
     for bundle in bundles {
         let directory = staging.join(bundle.skill_key());
         fs::create_dir(&directory).map_err(|_| BundleError::Unknown)?;
@@ -781,7 +664,7 @@ fn stage_bundles(staging: &Path, bundles: Vec<SkillBundle>) -> Result<(), Bundle
 fn publish_force(
     root: &Path,
     staging: &Path,
-    bundles: &[SkillBundle],
+    bundles: &[Bundle],
 ) -> Result<ImportOutcome, BundleError> {
     let backup = root.join(format!(".matchaclaw-skill-backup-{}", next_staging_id()));
     fs::create_dir(&backup).map_err(|_| BundleError::Unknown)?;
@@ -866,8 +749,11 @@ fn collect_files(
     root: &Path,
     directory: &Path,
     total_bytes: &mut usize,
-) -> Result<Vec<SkillBundleFile>, BundleError> {
-    collect_files_at(root, directory, directory, 0, total_bytes)
+) -> Result<Vec<BundleFile>, BundleError> {
+    let mut files = Vec::new();
+    collect_files_at(root, directory, directory, 0, total_bytes, &mut files)?;
+    files.sort_by(|left, right| left.path().cmp(right.path()));
+    Ok(files)
 }
 
 fn collect_files_at(
@@ -876,11 +762,11 @@ fn collect_files_at(
     current: &Path,
     depth: usize,
     total_bytes: &mut usize,
-) -> Result<Vec<SkillBundleFile>, BundleError> {
+    files: &mut Vec<BundleFile>,
+) -> Result<(), BundleError> {
     if depth > MAX_EXPORT_DEPTH {
         return Err(BundleError::Rejected);
     }
-    let mut files = Vec::new();
     for entry in fs::read_dir(current).map_err(|_| BundleError::Unknown)? {
         let entry = entry.map_err(|_| BundleError::Unknown)?;
         if entry.file_name() == std::ffi::OsStr::new(MANAGED_MARKER) {
@@ -896,27 +782,10 @@ fn collect_files_at(
             return Err(BundleError::Rejected);
         }
         if metadata.is_dir() {
-            files.extend(collect_files_at(
-                root,
-                directory,
-                &canonical,
-                depth + 1,
-                total_bytes,
-            )?);
+            collect_files_at(root, directory, &canonical, depth + 1, total_bytes, files)?;
             continue;
         }
-        if !metadata.is_file()
-            || files.len() >= MAX_EXPORT_FILES
-            || metadata.len() > MAX_CONTENT_BYTES as u64
-        {
-            return Err(BundleError::Rejected);
-        }
-        let content = fs::read_to_string(&canonical).map_err(|_| BundleError::Rejected)?;
-        let bytes = content.len();
-        *total_bytes = total_bytes
-            .checked_add(bytes)
-            .ok_or(BundleError::Rejected)?;
-        if *total_bytes > MAX_CONTENT_BYTES {
+        if !metadata.is_file() || files.len() >= MAX_FILES_PER_BUNDLE {
             return Err(BundleError::Rejected);
         }
         let path = canonical
@@ -924,88 +793,21 @@ fn collect_files_at(
             .map_err(|_| BundleError::Rejected)?
             .to_string_lossy()
             .replace('\\', "/");
-        files.push(SkillBundleFile::try_new(path, content)?);
-    }
-    files.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(files)
-}
-
-/// The OpenClaw skill key normalization rule, shared by the Host wire DTO and
-/// the native DTO so both layers accept exactly the same keys.
-pub fn normalize_skill_key(value: &str) -> Option<String> {
-    let value = value.trim().to_ascii_lowercase();
-    if value.is_empty()
-        || value.len() > MAX_SKILL_KEY_BYTES
-        || !value
-            .bytes()
-            .enumerate()
-            .all(|(index, byte)| byte.is_ascii_alphanumeric() || (index > 0 && byte == b'-'))
-        || value.ends_with('-')
-    {
-        return None;
-    }
-    Some(collapse_separators(value))
-}
-
-/// Mirrors OpenClaw's `normalizeSkillIndexName` folding, so `a--b` and `a-b`
-/// resolve to the single key the runtime also uses.
-fn collapse_separators(value: String) -> String {
-    let mut collapsed = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte != b'-' || !collapsed.ends_with('-') {
-            collapsed.push(char::from(byte));
+        let remaining = MAX_CONTENT_BYTES - *total_bytes;
+        if metadata.len() > remaining as u64 {
+            return Err(BundleError::Rejected);
         }
+        let mut content = String::new();
+        File::open(&canonical)
+            .and_then(|file| file.take(remaining as u64 + 1).read_to_string(&mut content))
+            .map_err(|_| BundleError::Rejected)?;
+        if content.len() > remaining {
+            return Err(BundleError::Rejected);
+        }
+        *total_bytes += content.len();
+        files.push(BundleFile::try_new(path, content).map_err(|_| BundleError::Rejected)?);
     }
-    collapsed
-}
-
-fn normalize_file_path(value: String) -> Result<String, BundleError> {
-    if value.is_empty()
-        || value.len() > MAX_PATH_BYTES
-        || value.contains('\\')
-        || value.starts_with('/')
-    {
-        return Err(BundleError::Rejected);
-    }
-    let path = Path::new(&value);
-    let mut components = path.components();
-    if components.any(|component| !matches!(component, Component::Normal(_))) {
-        return Err(BundleError::Rejected);
-    }
-    if value.split('/').any(str::is_empty) {
-        return Err(BundleError::Rejected);
-    }
-    Ok(value)
-}
-
-fn has_valid_manifest(files: &[SkillBundleFile]) -> bool {
-    let Some(manifest) = files.iter().find(|file| file.path == SKILL_MANIFEST) else {
-        return false;
-    };
-    let Some(frontmatter) = manifest
-        .content
-        .strip_prefix("---\n")
-        .or_else(|| manifest.content.strip_prefix("---\r\n"))
-        .and_then(|content| {
-            content
-                .split_once("\n---")
-                .or_else(|| content.split_once("\r\n---"))
-        })
-        .map(|(frontmatter, _)| frontmatter)
-    else {
-        return false;
-    };
-    let has_name = frontmatter.lines().any(|line| nonempty_field(line, "name"));
-    let has_description = frontmatter
-        .lines()
-        .any(|line| nonempty_field(line, "description"));
-    has_name && has_description
-}
-
-fn nonempty_field(line: &str, field: &str) -> bool {
-    line.strip_prefix(field)
-        .and_then(|rest| rest.strip_prefix(':'))
-        .is_some_and(|value| !value.trim().trim_matches(['\'', '"']).is_empty())
+    Ok(())
 }
 
 fn contained(root: &Path, candidate: &Path) -> bool {
@@ -1065,11 +867,11 @@ mod tests {
         archive.finish().unwrap().into_inner()
     }
 
-    fn bundle() -> SkillBundle {
-        SkillBundle::try_new(
+    fn bundle() -> Bundle {
+        Bundle::try_new(
             "web-search".into(),
             vec![
-                SkillBundleFile::try_new(
+                BundleFile::try_new(
                     "SKILL.md".into(),
                     "---\nname: web-search\ndescription: Search the web\n---\n".into(),
                 )
@@ -1110,11 +912,11 @@ mod tests {
     fn rejects_paths_and_missing_manifests_before_writing() {
         let root = Root::new();
         let store = SkillBundleStore::new(root.state_dir());
-        assert!(SkillBundleFile::try_new("../secret".into(), "x".into()).is_err());
+        assert!(BundleFile::try_new("../secret".into(), "x".into()).is_err());
         assert!(
-            SkillBundle::try_new(
+            Bundle::try_new(
                 "missing".into(),
-                vec![SkillBundleFile::try_new("README.md".into(), "x".into()).unwrap()],
+                vec![BundleFile::try_new("README.md".into(), "x".into()).unwrap()],
             )
             .is_err()
         );
@@ -1199,10 +1001,10 @@ mod tests {
         let root = Root::new();
         let store = SkillBundleStore::new(root.state_dir());
         assert_eq!(store.import(vec![bundle()]), ImportOutcome::Accepted);
-        let another = SkillBundle::try_new(
+        let another = Bundle::try_new(
             "another-skill".into(),
             vec![
-                SkillBundleFile::try_new(
+                BundleFile::try_new(
                     "SKILL.md".into(),
                     "---\nname: another-skill\ndescription: Another skill\n---\n".into(),
                 )
@@ -1215,10 +1017,10 @@ mod tests {
         assert_eq!(
             store.import(vec![
                 bundle(),
-                SkillBundle::try_new(
+                Bundle::try_new(
                     "third-skill".into(),
                     vec![
-                        SkillBundleFile::try_new(
+                        BundleFile::try_new(
                             "SKILL.md".into(),
                             "---\nname: third-skill\ndescription: Third skill\n---\n".into(),
                         )

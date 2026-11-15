@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, type PointerEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AgentSessionsPane } from '@/plugins/chat/AgentSessionsPane';
 import { Chat } from '@/plugins/chat';
-import { useLayoutStore } from '@/app/layout/store';
-import { CHAT_WORKSPACE_LAYOUT, NAVIGATION_RAIL_WIDTH, getSidebarResizeMaxWidth, resolveChatWorkspaceLayout } from '@/app/layout/workspace';
+import { selectChatWorkspaceLayout, selectSidebarContainerWidth, useLayoutStore } from '@/app/layout/store';
+import { CHAT_WORKSPACE_LAYOUT, getSidebarResizeMaxWidth } from '@/app/layout/workspace';
+import { useShallow } from 'zustand/react/shallow';
 import { isTraceEnabled } from '@/lib/trace-logger';
 
 interface ChatWorkspaceHostProps {
@@ -11,6 +12,7 @@ interface ChatWorkspaceHostProps {
 }
 
 const STARTUP_TRACE_PREFIX = '[startup-trace]';
+const ChatPane = memo(Chat);
 
 export function ChatWorkspaceHost({
   takeoverMode,
@@ -18,31 +20,26 @@ export function ChatWorkspaceHost({
   const { t } = useTranslation();
   const workspaceFullscreen = takeoverMode === 'workspace';
   const sidebarVisible = useLayoutStore((state) => state.sidebarVisible);
-  const sidebarWidth = useLayoutStore((state) => state.sidebarWidth);
   const setSidebarWidth = useLayoutStore((state) => state.setSidebarWidth);
-  const rightDockLayout = useLayoutStore((state) => state.viewportRightDockLayout);
+  const layoutContainerWidth = useLayoutStore(selectSidebarContainerWidth);
+  const workspaceLayout = useLayoutStore(useShallow(selectChatWorkspaceLayout));
   const hostRef = useRef<HTMLDivElement>(null);
   const resizeGestureRef = useRef<{ pointerId: number; element: HTMLDivElement; offset: number; cursor: string; userSelect: string } | null>(null);
-  const [containerWidth, setContainerWidth] = useState(() => window.innerWidth - NAVIGATION_RAIL_WIDTH);
-  // Dock expansion belongs to the right panel, not to the sessions column's resize budget.
-  const layoutContainerWidth = rightDockLayout && rightDockLayout.dockWidth > 0
-    ? rightDockLayout.baseWidth - (workspaceFullscreen ? 0 : NAVIGATION_RAIL_WIDTH)
-    : containerWidth;
-  const sessionsVisible = sidebarVisible && !workspaceFullscreen;
-  const workspaceLayout = resolveChatWorkspaceLayout({
-    containerWidth: layoutContainerWidth,
-    sidebarVisible: sessionsVisible,
-    sidebarWidth,
-  });
+  const sessionsVisible = sidebarVisible && workspaceLayout.sidebarOccupiedWidth > 0 && !workspaceFullscreen;
 
   useLayoutEffect(() => {
     const node = hostRef.current;
     if (!node) return;
-    const applyResize = () => setContainerWidth(node.clientWidth);
+    const applyResize = () => useLayoutStore.getState().setChatWorkspaceWidth(node.clientWidth);
     applyResize();
     const observer = new ResizeObserver(applyResize);
     observer.observe(node);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      const store = useLayoutStore.getState();
+      store.setChatWorkspaceWidth(0);
+      store.setSidePanelResized(false);
+    };
   }, []);
 
   const finishSessionsResize = useCallback(() => {
@@ -109,11 +106,14 @@ export function ChatWorkspaceHost({
     >
       <div
         id="chat-sessions-column"
-        hidden={!sessionsVisible}
+        inert={!sessionsVisible}
+        aria-hidden={!sessionsVisible}
         className="h-full min-w-0 shrink-0 overflow-hidden bg-[hsl(var(--shell-surface-muted))]"
-        style={{ width: workspaceLayout.sidebarWidth }}
+        style={{ width: Math.max(0, workspaceLayout.sidebarOccupiedWidth - CHAT_WORKSPACE_LAYOUT.paneResizerWidth), visibility: sessionsVisible ? undefined : 'hidden' }}
       >
-        {sessionsVisible ? <AgentSessionsPane /> : null}
+        <div className="h-full" style={{ width: workspaceLayout.sidebarWidth, transform: `translateX(${Math.min(0, workspaceLayout.sidebarOccupiedWidth - workspaceLayout.sidebarWidth - CHAT_WORKSPACE_LAYOUT.paneResizerWidth)}px)` }}>
+          <AgentSessionsPane />
+        </div>
       </div>
       {sessionsVisible ? (
         <div
@@ -126,7 +126,8 @@ export function ChatWorkspaceHost({
           aria-valuemax={getSidebarResizeMaxWidth(layoutContainerWidth)}
           aria-valuenow={workspaceLayout.sidebarWidth}
           data-testid="chat-sessions-resizer"
-          className="group relative w-1.5 shrink-0 touch-none cursor-col-resize bg-[hsl(var(--shell-surface-muted))] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          style={{ width: Math.min(CHAT_WORKSPACE_LAYOUT.paneResizerWidth, workspaceLayout.sidebarOccupiedWidth) }}
+          className="group relative shrink-0 touch-none cursor-col-resize bg-[hsl(var(--shell-surface-muted))] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           onPointerDown={startSessionsResize}
           onPointerMove={moveSessionsResize}
           onPointerUp={finishSessionsResize}
@@ -145,7 +146,7 @@ export function ChatWorkspaceHost({
         </div>
       ) : null}
       <div className="min-w-0 flex-1 overflow-hidden bg-card">
-        <Chat />
+        <ChatPane />
       </div>
     </div>
   );

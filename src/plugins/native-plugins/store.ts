@@ -4,8 +4,10 @@ import { configurePlugin, operatePlugin } from './plugin-client';
 
 import { selectManagementEndpoint, selectManagementAgentScope, useRuntimeEndpointsStore } from '@/plugins/runtime/directory';
 import { buildCapabilityScopeKey, runtimeInstanceScope, runtimeScopeQuery } from '@/types/desktop/runtime-address';
-import { isPluginCatalog, isPluginScope, type PluginCatalogItem, type PluginScope } from '@/types/plugins';
+import { isPluginCatalog, isPluginScope, type PluginCatalogItem, type PluginConfigurationInput, type PluginScope } from '@/types/plugins';
+import type { PluginCallOutcome, PluginConfigurationOutcome } from '@/types/call-log/plugins';
 export type { PluginCatalogItem } from '@/types/plugins';
+export type { PluginConfigurationOutcome } from '@/types/call-log/plugins';
 
 type RuntimeLifecycle = 'starting' | 'running' | 'restarting' | 'stopping' | 'stopped' | 'error';
 
@@ -30,7 +32,6 @@ export type RuntimePayload = {
   };
 };
 
-export type PluginConfigurationOutcome = 'configured' | 'rejected' | 'unknown';
 export type PluginOperation = 'install' | 'update' | 'uninstall';
 
 export type PluginRefreshReason = 'initial' | 'manual' | 'mutation' | 'background';
@@ -39,6 +40,7 @@ type PluginFetchOptions = {
   force?: boolean;
   reason?: PluginRefreshReason;
 };
+type ConfirmedSwitch = Pick<PluginConfigurationInput, 'pluginId' | 'enabled'>;
 type CatalogFetchOptions = PluginFetchOptions & { scope?: PluginScope };
 
 type PluginRefreshOptions = PluginFetchOptions & {
@@ -94,6 +96,16 @@ function writeRuntimeCache(payload: RuntimePayload): RuntimePayload {
 function writeCatalogCache(key: string, plugins: PluginCatalogItem[]): PluginCatalogItem[] {
   catalogCache = { key, plugins: cloneValue(plugins), updatedAt: Date.now() };
   return readCatalogCache(key);
+}
+
+// A native receipt confirms just this switch; the directory supplies the other fields.
+function withConfirmedSwitch(catalog: PluginCatalogItem[], confirmed?: ConfirmedSwitch): PluginCatalogItem[] {
+  if (!confirmed) return catalog;
+  const index = catalog.findIndex((plugin) => plugin.runtime === 'openclaw' && plugin.id === confirmed.pluginId);
+  if (index < 0 || catalog[index].enabled === confirmed.enabled) return catalog;
+  const updated = catalog.slice();
+  updated[index] = { ...catalog[index], enabled: confirmed.enabled };
+  return updated;
 }
 
 function hasFreshRuntimeCache(): boolean {
@@ -195,14 +207,14 @@ async function waitForRuntimeHostReady(): Promise<RuntimePayload> {
     : new Error('Runtime Host did not become ready after restart');
 }
 
-async function fetchCatalogShared(scope: PluginScope, force: boolean): Promise<PluginCatalogItem[]> {
+async function fetchCatalogShared(scope: PluginScope, force: boolean, confirmedSwitch?: ConfirmedSwitch): Promise<PluginCatalogItem[]> {
   const key = buildCapabilityScopeKey(scope);
   if (!force && catalogInflight?.key === key) return catalogInflight.task;
   const generation = ++catalogFetchGeneration;
   const task = (async () => {
     const payload = await hostApiFetch<unknown>(`/api/plugins/catalog?${runtimeScopeQuery(scope)}`);
     if (!isPluginCatalog(payload, scope)) throw new Error('Invalid plugin catalog');
-    const plugins = [...payload.plugins];
+    const plugins = withConfirmedSwitch([...payload.plugins], confirmedSwitch);
     if (generation === catalogFetchGeneration) writeCatalogCache(key, plugins);
     return plugins;
   })();
@@ -238,8 +250,41 @@ interface PluginsStoreState {
   refreshSnapshot: (options?: PluginRefreshOptions) => Promise<void>;
   restartHost: () => Promise<void>;
   togglePluginEnabled: (pluginId: string, nextEnabled: boolean, scope?: PluginScope) => Promise<PluginConfigurationOutcome>;
-  operatePlugin: (pluginId: string, operation: PluginOperation, scope?: PluginScope) => Promise<PluginConfigurationOutcome>;
+  operatePlugin: (pluginId: string, operation: PluginOperation, scope?: PluginScope) => Promise<PluginCallOutcome>;
   clearError: () => void;
+}
+
+async function refreshCatalog(options?: CatalogFetchOptions, confirmedSwitch?: ConfirmedSwitch): Promise<void> {
+  const reason = options?.reason ?? 'background';
+  const force = options?.force ?? (reason === 'manual' || reason === 'mutation');
+  const scope = options?.scope ?? pluginsStore.getState().catalogScope;
+  if (!scope || !isPluginScope(scope)) return;
+  const key = buildCapabilityScopeKey(scope);
+  if (confirmedSwitch && catalogCache?.key === key) {
+    // A receipt updates one field even off-screen; it does not renew the catalog's age.
+    catalogCache.plugins = withConfirmedSwitch(catalogCache.plugins, confirmedSwitch);
+  }
+  const active = key === pluginsStore.getState().catalogScopeKey;
+  if (!active && confirmedSwitch) return;
+  if (!force && hasFreshCatalogCache(key)) {
+    if (active) pluginsStore.setState({ catalog: readCatalogCache(key), catalogReady: true, catalogPending: false });
+    return;
+  }
+  const requestId = active ? ++latestCatalogRequestId : null;
+  if (active) {
+    const catalog = withConfirmedSwitch(pluginsStore.getState().catalog, confirmedSwitch);
+    pluginsStore.setState({ catalog, catalogPending: true, error: null });
+  }
+  try {
+    const catalog = await fetchCatalogShared(scope, force, confirmedSwitch);
+    if (requestId === latestCatalogRequestId && key === pluginsStore.getState().catalogScopeKey) {
+      pluginsStore.setState({ catalog, catalogReady: true, catalogPending: false });
+    }
+  } catch (error) {
+    if (requestId !== latestCatalogRequestId || key !== pluginsStore.getState().catalogScopeKey) return;
+    pluginsStore.setState({ catalogPending: false, error: PLUGIN_LOAD_FAILED_KEY });
+    throw error;
+  }
 }
 
 const pluginsStore = createStore<PluginsStoreState>((set, get) => ({
@@ -312,41 +357,7 @@ const pluginsStore = createStore<PluginsStoreState>((set, get) => ({
     }
   },
 
-  refreshCatalog: async (options) => {
-    const reason = options?.reason ?? 'background';
-    const force = options?.force ?? (reason === 'manual' || reason === 'mutation');
-    const scope = options?.scope ?? get().catalogScope;
-    if (!scope || !isPluginScope(scope)) return;
-    const key = buildCapabilityScopeKey(scope);
-    const active = key === get().catalogScopeKey;
-    if (!force && hasFreshCatalogCache(key)) {
-      if (active) set({ catalog: readCatalogCache(key), catalogReady: true, catalogPending: false });
-      return;
-    }
-    const requestId = active ? ++latestCatalogRequestId : null;
-    if (active) set({ catalogPending: true, error: null });
-
-    try {
-      const catalog = await fetchCatalogShared(scope, force);
-      if (requestId !== latestCatalogRequestId || key !== get().catalogScopeKey) {
-        return;
-      }
-      set({
-        catalog,
-        catalogReady: true,
-        catalogPending: false,
-      });
-    } catch (error) {
-      if (requestId !== latestCatalogRequestId || key !== get().catalogScopeKey) {
-        return;
-      }
-      set({
-        catalogPending: false,
-        error: PLUGIN_LOAD_FAILED_KEY,
-      });
-      throw error;
-    }
-  },
+  refreshCatalog: (options) => refreshCatalog(options),
 
   refreshSnapshot: async (options) => {
     const reason = options?.reason ?? 'background';
@@ -423,17 +434,24 @@ const pluginsStore = createStore<PluginsStoreState>((set, get) => ({
     const key = buildCapabilityScopeKey(scope);
     set({ mutatingPluginId: pluginId, mutating: true, error: null });
     try {
-      const outcome = await configurePlugin(pluginId, nextEnabled, scope);
-      if (outcome !== 'configured') {
-        if (get().catalogScopeKey === key) set({ error: 'plugins:errors.togglePluginFailed' });
-      } else {
-        await get().refreshCatalog({ scope, reason: 'mutation', force: true });
-        if (key === OPENCLAW_SCOPE_KEY) await get().refreshRuntime({ reason: 'mutation', force: true });
+      const outcome = await configurePlugin(pluginId, nextEnabled, scope).catch((error: unknown) => {
+        if (get().catalogScopeKey === key) set({ error: 'plugins:errors.togglePluginUnconfirmed' });
+        throw error;
+      });
+      if (outcome === 'unknown' || outcome === 'rejected') {
+        if (get().catalogScopeKey === key) set({ error: outcome === 'unknown'
+          ? 'plugins:errors.togglePluginUnconfirmed' : 'plugins:errors.togglePluginFailed' });
+        return outcome;
+      }
+      const openClaw = key === OPENCLAW_SCOPE_KEY;
+      const confirmed = openClaw ? { pluginId, enabled: nextEnabled } : undefined;
+      const reads = [refreshCatalog({ scope, reason: 'mutation' }, confirmed)];
+      if (openClaw && get().catalogScopeKey === key) reads.push(get().refreshRuntime({ reason: 'mutation' }));
+      await Promise.allSettled(reads);
+      if (get().catalogScopeKey === key && !get().error && outcome === 'defaultsUnconfirmed' && !(pluginId === 'task-manager' && nextEnabled)) {
+        set({ error: 'plugins:errors.defaultsUnconfirmed' });
       }
       return outcome;
-    } catch (error) {
-      if (get().catalogScopeKey === key) set({ error: 'plugins:errors.togglePluginFailed' });
-      throw error;
     } finally {
       set((state) => {
         const nextPluginId = state.mutatingPluginId === pluginId ? null : state.mutatingPluginId;

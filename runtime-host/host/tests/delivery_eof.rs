@@ -205,6 +205,8 @@ fn bootstrap(root: &TestRoot) -> (Value, DeliveryPorts) {
         "appVersion": "test",
         "appLogDir": root.path("userdata-logs"),
         "runtimeHostStateDir": root.path("runtime-host-state"),
+        "productStateDir": root.path("state"),
+        "runtimeLocalDir": root.path("runtime-local"),
         "searxngResourcesDir": root.path("searxng"),
         "runtimeHostMcpExecutable": format!("{root_path}/missing-runtime-host"),
         "parentCallbackBaseUrl": "http://127.0.0.1:1",

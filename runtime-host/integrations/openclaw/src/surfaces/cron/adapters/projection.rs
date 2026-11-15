@@ -29,35 +29,35 @@ pub(crate) fn cron_update_into_gateway(
     command: ::cron::CronUpdateCommand,
 ) -> Result<(String, crate::gateway::wire::CronJobPatch, Option<String>), ::cron::InvalidCronCommand>
 {
+    use crate::gateway::wire::cron::CronDelivery;
+
     let schedule = command
         .schedule
         .map(cron_schedule_into_gateway)
         .transpose()?;
-    let mut update = crate::gateway::wire::CronJobUpdate::new(
+    let delivery = command.delivery.map(|delivery| match delivery {
+        ::cron::CronDeliveryCommand::None => CronDelivery::None,
+        ::cron::CronDeliveryCommand::Announce {
+            channel,
+            to,
+            account_id,
+        } => CronDelivery::Announce {
+            channel,
+            to,
+            account_id,
+        },
+    });
+    let patch = crate::gateway::wire::CronJobPatch::new(
         command.name,
         command.agent_id,
         command.message,
         command.model,
         schedule,
+        delivery,
         command.enabled,
     )
     .map_err(|_| ::cron::InvalidCronCommand)?;
-    if let Some(delivery) = command.delivery {
-        update = match delivery {
-            ::cron::CronDeliveryCommand::None => update.with_no_delivery(),
-            ::cron::CronDeliveryCommand::Announce {
-                channel,
-                to,
-                account_id,
-            } => update.with_announcement_delivery(channel, to, account_id),
-        }
-        .map_err(|_| ::cron::InvalidCronCommand)?;
-    }
-    Ok((
-        command.job_id,
-        crate::gateway::wire::CronJobPatch::update(update),
-        command.expected_config_revision,
-    ))
+    Ok((command.job_id, patch, command.expected_config_revision))
 }
 
 pub(crate) fn cron_schedule_into_gateway(
@@ -208,11 +208,15 @@ pub(crate) fn project_cron_list(jobs: crate::gateway::wire::CronJobs) -> ::cron:
 }
 
 pub(crate) fn project_cron_job(job: crate::gateway::wire::CronJob) -> ::cron::CronJobView {
-    let state = job.state().clone();
+    let state = job.state;
     ::cron::CronJobView {
         id: job.id,
         name: job.name,
         agent_id: job.agent_id,
+        effective_agent_id: job.effective_agent_id,
+        config_revision: job.config_revision,
+        session_bound: job.session_bound,
+        form_read_only: job.form_read_only,
         message: job.message,
         model: job.model,
         schedule: project_cron_schedule(job.schedule),
@@ -226,7 +230,7 @@ pub(crate) fn project_cron_job(job: crate::gateway::wire::CronJob) -> ::cron::Cr
             running_at_ms: state.running_at_ms,
             last_run_at_ms: state.last_run_at_ms,
             last_run_status: state.last_run_status.map(project_cron_run_status),
-            last_error: state.last_error.clone(),
+            last_error: state.last_error,
             last_duration_ms: state.last_duration_ms,
         },
     }
@@ -247,6 +251,8 @@ pub(crate) fn project_cron_schedule(
         crate::gateway::wire::CronScheduleView::Cron { expr, tz } => {
             ::cron::CronScheduleView::Cron { expr, tz }
         }
+        crate::gateway::wire::CronScheduleView::OnExit => ::cron::CronScheduleView::OnExit,
+        crate::gateway::wire::CronScheduleView::Stream => ::cron::CronScheduleView::Stream,
     }
 }
 
@@ -254,6 +260,7 @@ pub(crate) fn project_cron_delivery(
     delivery: crate::gateway::wire::CronDeliveryView,
 ) -> ::cron::CronDeliveryView {
     match delivery {
+        crate::gateway::wire::CronDeliveryView::Default => ::cron::CronDeliveryView::Default,
         crate::gateway::wire::CronDeliveryView::None => ::cron::CronDeliveryView::None,
         crate::gateway::wire::CronDeliveryView::Announce {
             channel,
@@ -264,6 +271,7 @@ pub(crate) fn project_cron_delivery(
             to,
             account_id,
         },
+        crate::gateway::wire::CronDeliveryView::Webhook => ::cron::CronDeliveryView::Webhook,
     }
 }
 
@@ -304,6 +312,7 @@ mod tests {
 
         let every_command = ::cron::CronUpdateCommand::try_new(
             "cron-job".into(),
+            None,
             None,
             None,
             None,

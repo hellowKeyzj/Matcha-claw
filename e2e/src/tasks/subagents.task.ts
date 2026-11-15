@@ -1,19 +1,21 @@
 import { Ensure, equals } from '@serenity-js/assertions';
-import { Check, Duration, Task, Wait } from '@serenity-js/core';
-import { Clear, Click, Select, Text, isEnabled, isVisible } from '@serenity-js/web';
+import { Check, Duration, Task, Wait, notes } from '@serenity-js/core';
+import { Attribute, Clear, Click, Enter, Select, Text, isEnabled, isVisible } from '@serenity-js/web';
 import { ConfirmWorkspaceAgent } from '../interactions/chat.interaction.js';
 import {
-  BoundSubagentSkillSelection, ChooseExistingSubagentSkill, ObserveDeletedSubagentRoute, ObserveKnownSubagentTemplate,
-  ObserveNativeSubagentsAndRejection, ObserveOpenClawSubagentBoundary, ObserveOwnedSubagentConfiguration,
+  BoundSubagentSkillSelection, ChooseExistingSubagentSkill, ConfirmAgentConfigurationRestored, ObserveDeletedSubagentRoute, ObserveKnownSubagentTemplate,
+  ObserveNativeSubagentsAndRejection, ObserveOpenClawSubagentBoundary, ObserveOwnedAgentJourney, ObserveOwnedSubagentConfiguration,
   RecoverUnconfirmedSubagent, ReloadSubagentProjection, RememberSubagentRoster,
 } from '../interactions/subagents.interaction.js';
+import { AccountPage } from '../pages/account.page.js';
 import { AgentPage } from '../pages/agent.page.js';
 import { ChatPage } from '../pages/chat.page.js';
 import { SubagentsPage } from '../pages/subagents.page.js';
-import { OpenClawManagementIsAvailable, OpenClawManagementIsSelected, WorkspaceAgentCardSelector, WorkspaceAgentName } from '../questions/agent.question.js';
+import { OpenClawManagementIsAvailable, OpenClawManagementIsSelected, WorkspaceAgentCardSelector, WorkspaceAgentName, WorkspaceAgentWasCreated } from '../questions/agent.question.js';
 import {
   BoundedSubagentConfiguration, ChosenSubagentSkillIsChecked, SubagentConfiguration, SubagentRecoveryIsNeeded,
   SubagentRecoverySelector, SubagentSkillsInherit, SubagentToolProfile, SubagentToolsInherit,
+  AgentDraftOriginalUi, AgentDraftRuntime, AgentDraftSidebarCollapsed, AgentDraftUiState, AgentDraftUiWasSaved,
 } from '../questions/subagents.question.js';
 import { CreateWorkspaceAgent, DeleteWorkspaceAgent, DismissAgentDialogs } from './agent.task.js';
 import { EnterChat } from './chat.task.js';
@@ -41,8 +43,13 @@ export const ReadNativeSubagentsAndInvalidRequest = () => Task.where('#actor dis
 export const ProbeDeletedSubagentRoute = () => Task.where('#actor verifies the historical route stays unavailable', ObserveDeletedSubagentRoute());
 export const ReadKnownSubagentTemplate = () => Task.where('#actor reads a known public template with matching identity and recursive redaction', ObserveKnownSubagentTemplate());
 
-export const CreateIndependentSubagent = () => Task.where('#actor creates only a unique independent Agent for configuration persistence',
-  OpenSubagents(), RememberSubagentRoster(), CreateWorkspaceAgent(),
+export const CreateIndependentSubagent = (purpose: 'configuration' | 'avatar' | 'basic' = 'configuration') => Task.where('#actor creates only a unique independent Agent for configuration persistence',
+  EnterChat(), notes().set('agentDraftSidebarCollapsed', AgentDraftSidebarCollapsed()),
+  Check.whether(AccountPage.expandSidebar, isVisible()).andIfSo(Click.on(AccountPage.expandSidebar)),
+  Click.on(AgentPage.navigation), Wait.upTo(Duration.ofSeconds(45)).until(AgentPage.myAgentsTab, isVisible()),
+  notes().set('subagentOriginalTab', Attribute.called('data-state').of(AgentPage.myAgentsTab)), Click.on(AgentPage.myAgentsTab),
+  notes().set('agentDraftUi', AgentDraftUiState()),
+  OpenSubagents(), RememberSubagentRoster(purpose), CreateWorkspaceAgent(), ObserveOwnedAgentJourney('created'),
 );
 
 const OpenOwnedSubagentEditor = () => Task.where('#actor opens only the confirmed new Agent editor',
@@ -69,7 +76,7 @@ export const SaveBoundedSubagentConfiguration = () => Task.where('#actor saves o
   Ensure.that(SubagentToolsInherit(), equals('true')),
   Click.on(SubagentsPage.inheritTools), Select.value('minimal').from(SubagentsPage.toolProfile),
   SaveSubagentConfiguration(), ObserveOwnedSubagentConfiguration(),
-  Ensure.that(SubagentConfiguration(), equals(BoundedSubagentConfiguration())),
+  Ensure.that(SubagentConfiguration(), equals(BoundedSubagentConfiguration())), ObserveOwnedAgentJourney('configured'),
 );
 
 export const ReloadBoundedSubagentConfiguration = () => Task.where('#actor verifies persisted configuration in a new Renderer projection and the public readback',
@@ -82,7 +89,7 @@ export const ReloadBoundedSubagentConfiguration = () => Task.where('#actor verif
   Wait.upTo(Duration.ofSeconds(45)).until(SubagentsPage.inheritTools, isEnabled()),
   Ensure.that(SubagentToolsInherit(), equals('false')),
   Ensure.that(SubagentToolProfile(), equals('minimal')),
-  ObserveOwnedSubagentConfiguration(),
+  ObserveOwnedSubagentConfiguration(), ObserveOwnedAgentJourney('reloaded'),
 );
 
 export const RestoreSubagentInheritance = () => Task.where('#actor restores default inheritance and proves it survives another Renderer reload',
@@ -94,11 +101,13 @@ export const RestoreSubagentInheritance = () => Task.where('#actor restores defa
   Click.on(SubagentsPage.toolsTab),
   Wait.upTo(Duration.ofSeconds(45)).until(SubagentsPage.inheritTools, isEnabled()),
   Ensure.that(SubagentToolsInherit(), equals('true')),
-  ObserveOwnedSubagentConfiguration(),
+  ObserveOwnedSubagentConfiguration(), ObserveOwnedAgentJourney('restored'),
 );
 
 export const CleanUpIndependentSubagent = () => Task.where('#actor precisely deletes only this case’s owned Agent, including a partially confirmed create',
-  Check.whether(SubagentsPage.editor, isVisible()).andIfSo(Click.on(SubagentsPage.close)),
+  Check.whether(SubagentsPage.editDialogs.count(), equals(1)).andIfSo(
+    Click.on(SubagentsPage.close), Wait.until(SubagentsPage.editDialogs.count(), equals(0)),
+  ),
   DismissAgentDialogs(), RecoverUnconfirmedSubagent(),
   Check.whether(SubagentRecoveryIsNeeded(), equals(true)).andIfSo(
     OpenSubagents(),
@@ -106,4 +115,25 @@ export const CleanUpIndependentSubagent = () => Task.where('#actor precisely del
     ConfirmWorkspaceAgent(),
   ),
   DeleteWorkspaceAgent(),
+  Check.whether(WorkspaceAgentWasCreated(), equals(true)).andIfSo(ObserveOwnedAgentJourney('deleted')),
+);
+
+export const RestoreSubagentManagement = () => Task.where('#actor restores Agent page runtime, tab, search, view and sidebar after precise cleanup',
+  Check.whether(SubagentsPage.editDialogs.count(), equals(1)).andIfSo(Click.on(SubagentsPage.close)),
+  DismissAgentDialogs(),
+  Check.whether(AgentDraftUiWasSaved(), equals(true)).andIfSo(
+    Click.on(AgentPage.runtime(AgentDraftOriginalUi().runtime)), Wait.until(AgentDraftRuntime(), equals(AgentDraftOriginalUi().runtime)),
+    Clear.theValueOf(AgentPage.search), Enter.theValue(AgentDraftOriginalUi().search).into(AgentPage.search),
+    Check.whether(AgentDraftOriginalUi().list, equals(true)).andIfSo(Click.on(AgentPage.listView)).otherwise(Click.on(SubagentsPage.gridView)),
+    Ensure.that(AgentDraftUiState(), equals(AgentDraftOriginalUi())),
+    Check.whether(notes<{ subagentOriginalTab: string }>().get('subagentOriginalTab'), equals('active')).andIfSo().otherwise(Click.on(SubagentsPage.templatesTab)),
+  ),
+  EnterChat(),
+  Check.whether(AgentDraftUiWasSaved(), equals(true)).andIfSo(
+    Check.whether(AgentDraftOriginalUi().sidebarCollapsed, equals(true)).andIfSo(Click.on(AccountPage.collapseSidebar)),
+    Ensure.that(AgentDraftSidebarCollapsed(), equals(AgentDraftOriginalUi().sidebarCollapsed)),
+  ),
+);
+export const ConfirmSubagentNativeFacts = () => Task.where('#actor checks final native facts independently of deletion and UI restoration',
+  EnterChat(), ConfirmAgentConfigurationRestored(),
 );

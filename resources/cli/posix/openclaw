@@ -24,6 +24,7 @@ else
   ELECTRON="$INSTALL_DIR/MatchaClaw"
   CLI="$INSTALL_DIR/resources/openclaw/openclaw.mjs"
 fi
+STORAGE_CLI="$SCRIPT_DIR/../storage/openclaw-cli.cjs"
 
 if [ ! -f "$ELECTRON" ]; then
   echo "Error: MatchaClaw executable not found at $ELECTRON" >&2
@@ -39,11 +40,11 @@ case "$1" in
     echo "  Open MatchaClaw > Settings > Check for Updates"
     echo "  Or download the latest version from https://matchaclaw-x.com"
     echo ""
-    ELECTRON_RUN_AS_NODE=1 "$ELECTRON" "$CLI" --version 2>/dev/null || true
+    ELECTRON_RUN_AS_NODE=1 "$ELECTRON" "$STORAGE_CLI" "$CLI" --version 2>/dev/null || true
     exit 0
     ;;
 esac
 
 export OPENCLAW_EMBEDDED_IN="MatchaClaw"
-ELECTRON_RUN_AS_NODE=1 exec "$ELECTRON" "$CLI" "$@"
+ELECTRON_RUN_AS_NODE=1 exec "$ELECTRON" "$STORAGE_CLI" "$CLI" "$@"
 

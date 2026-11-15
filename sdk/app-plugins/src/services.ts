@@ -3,7 +3,7 @@ import { isAppRenderPdfRequest, isAppRenderDocumentRequest, type AppRenderPdfReq
 import type { AppAgentTarget } from './execution.js';
 
 export const APP_SERVICE_MAX_BYTES = 8 * 1024 * 1024;
-export const APP_SERVICE_VERSION = '1.6.0';
+export const APP_SERVICE_VERSION = '1.8.0';
 export const APP_SERVICE_ERROR_CODES = ['invalid-request', 'unavailable', 'outcome-unknown', 'cancelled', 'response-too-large', 'not-found', 'conflict', 'permission-denied', 'storage-unavailable'] as const;
 export type AppServiceErrorCode = typeof APP_SERVICE_ERROR_CODES[number];
 export class AppServiceError extends Error {

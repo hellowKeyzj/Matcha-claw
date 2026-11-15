@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useMemo } from 'react';
+import { useEffect, useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { toast } from 'sonner';
 import { Box, Loader2, Search } from 'lucide-react';
 import { AgentViewToggle } from '@/components/common/AgentViewToggle';
 import { LoadingState } from '@/components/common/LoadingSpinner';
@@ -20,7 +19,6 @@ import { cn } from '@/lib/utils';
 
 export function PluginsPage() {
   const { t } = useTranslation(['plugins', 'common']);
-  const runtime = usePluginsStore((state) => state.runtime);
   const storedCatalog = usePluginsStore((state) => state.catalog);
   const catalogScopeKey = usePluginsStore((state) => state.catalogScopeKey);
   const setScope = usePluginsStore((state) => state.setScope);
@@ -43,7 +41,7 @@ export function PluginsPage() {
   const error = usePluginsStore((state) => state.error);
   const refreshRuntime = usePluginsStore((state) => state.refreshRuntime);
   const refreshCatalog = usePluginsStore((state) => state.refreshCatalog);
-  const togglePluginEnabledAction = usePluginsStore((state) => state.togglePluginEnabled);
+  const togglePluginEnabled = usePluginsStore((state) => state.togglePluginEnabled);
   const [searchParams, setSearchParams] = useSearchParams();
   const search = searchParams.get('q') ?? '';
   const kindFilter = searchParams.get('kind') ?? 'all';
@@ -65,32 +63,17 @@ export function PluginsPage() {
     void refreshCatalog({ scope, reason: 'initial' }).catch(() => {});
   }, [scope, setScope, requiresRuntimeStatus, refreshCatalog, refreshRuntime]);
 
-  const enabledPluginIds = useMemo(
-    () => runtime?.execution.enabledPluginIds ?? [],
-    [runtime],
-  );
-  const enabledPluginIdSet = useMemo(
-    () => new Set(enabledPluginIds),
-    [enabledPluginIds],
-  );
-  const togglePluginEnabled = useCallback(async (pluginId: string, nextEnabled: boolean) => {
-    try {
-      if (scope) await togglePluginEnabledAction(pluginId, nextEnabled, scope);
-    } catch {
-      toast.error(t('plugins:errors.togglePluginFailed'));
-    }
-  }, [togglePluginEnabledAction, scope, t]);
   const showCatalogLoading = Boolean(scope) && (!activeScope || (!catalogReady && (catalogPending || !error)));
   const visiblePlugins = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
     return catalog.flatMap((plugin) => {
-      const card = manager?.card(plugin, enabledPluginIdSet, t);
+      const card = manager?.card(plugin, t);
       if (!card || (supportsKindFilter && kindFilter !== 'all' && card.kind !== kindFilter)
         || (statusFilter !== 'all' && card.enabled !== (statusFilter === 'enabled'))
         || (query && !card.searchText.some((value) => value?.toLocaleLowerCase().includes(query)))) return [];
       return [{ plugin, card }];
     });
-  }, [catalog, manager, enabledPluginIdSet, kindFilter, supportsKindFilter, search, statusFilter, t]);
+  }, [catalog, manager, kindFilter, supportsKindFilter, search, statusFilter, t]);
 
   return (
     <AgentPage>
@@ -159,7 +142,7 @@ export function PluginsPage() {
                   aria-label={t('plugins:catalog.toggle', { name })}
                   checked={enabled}
                   disabled={!activeScope || !catalogReady || catalogPending || (requiresRuntimeStatus && (!runtimeReady || runtimePending)) || mutatingAction !== null || mutatingPluginId !== null}
-                  onCheckedChange={(checked) => { void togglePluginEnabled(plugin.id, checked); }}
+                  onCheckedChange={(checked) => { void togglePluginEnabled(plugin.id, checked, scope).catch(() => {}); }}
                 />
               </div>
             );

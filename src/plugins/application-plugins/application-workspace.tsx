@@ -8,7 +8,7 @@ import { stageComposerPrompt, type ComposerTarget } from '@/plugins/chat/compose
 import { useWorkspace } from '@/plugins/workspace/context';
 import type { WorkspacePage, WorkspacePageProps } from '@/plugins/workspace/extensions';
 import type { AppApplicationManifest, InstalledAppPlugin } from '@/types/desktop/app-plugin';
-import type { AppComposeRequest, AppComposeSource } from '@/types/desktop/app-plugin-sdk';
+import type { AppComposeRequest, AppComposeSource, AppJson } from '@/types/desktop/app-plugin-sdk';
 import { useInstalledAppPlugins } from './installed';
 import type { InstalledApplicationProps } from './InstalledApplication';
 import { createApplicationOpenChannel, type ApplicationOpenChannel, type ApplicationOpenRequest } from './application-open';
@@ -26,22 +26,21 @@ function useOpenApplication(record: InstalledAppPlugin, placement: 'page' | 'cha
   const currentWorkspace = useRef(workspace);
   useLayoutEffect(() => { currentWorkspace.current = workspace; }, [workspace]);
   const navigate = useNavigate();
-  return async (request: ApplicationOpenRequest): Promise<void> => {
+  return async ({ applicationId, data, target }: ApplicationOpenRequest): Promise<void> => {
     const current = catalog.plugins.find(plugin => plugin.enabled && plugin.manifest.id === record.manifest.id && plugin.digest === record.digest);
-    const application = current?.manifest.contributes.applications?.find(entry => entry.id === request.applicationId);
-    if (!current || !application || placement === 'page' && application.scope !== 'workspace'
+    const application = current?.manifest.contributes.applications?.find(entry => entry.id === applicationId);
+    if (!current || !application || placement === 'page' && (application.scope !== 'workspace' || target !== undefined)
       || !(placement === 'page' ? application.placement !== 'chat-panel' : application.placement === 'chat-panel' || application.placement === 'both')) {
       throw new Error(i18n.t('common:appFrame.invalidRequest'));
     }
     const workspace = currentWorkspace.current;
-    const page = applicationWorkspacePage(current, application, request, placement);
-    const existing = workspace.pages.find(entry => entry.id === page.id);
+    const existing = workspace.pages.find(entry => entry.id === applicationWorkspacePageId(current, application));
     if (existing) {
       const channel = openChannels.get(existing.render);
       if (!channel) throw new Error(i18n.t('common:appFrame.unavailable'));
-      channel.open(request);
-      workspace.activatePage(existing.id);
-    } else flushSync(() => workspace.openPage(page));
+      channel.open(data);
+      workspace.activatePage(existing.id, { target });
+    } else flushSync(() => workspace.openPage(applicationWorkspacePage(current, application, data, placement), { target }));
     if (placement === 'page') navigate(applicationPath(current.manifest.id, application.id));
   };
 }
@@ -73,10 +72,10 @@ export function applicationWorkspacePageId(record: InstalledAppPlugin, applicati
   return JSON.stringify([`application:${record.manifest.id}`, application.id]);
 }
 
-export function applicationWorkspacePage(record: InstalledAppPlugin, application: AppApplicationManifest, initial?: ApplicationOpenRequest, placement: 'page' | 'chat-panel' = 'chat-panel'): WorkspacePage {
+export function applicationWorkspacePage(record: InstalledAppPlugin, application: AppApplicationManifest, data?: AppJson, placement: 'page' | 'chat-panel' = 'chat-panel'): WorkspacePage {
   const providerId = `application:${record.manifest.id}`;
   const id = applicationWorkspacePageId(record, application);
-  const applicationOpen = createApplicationOpenChannel(initial);
+  const applicationOpen = createApplicationOpenChannel(data);
   const page: WorkspacePage = {
     id, providerId, title: application.name, icon: applicationIcon(application.icon),
     ...(application.scope === 'workspace' ? { lifetime: 'workspace' as const } : { promoteWithDraft: true }),

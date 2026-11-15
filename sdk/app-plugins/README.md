@@ -74,9 +74,11 @@ node "$CLI" install --connection "$CONNECTION" --digest '<latest-successful-sha2
 
 ## 页面打开与文档资源（SDK 1.5）
 
-依赖以下页面能力的插件声明 `minSdkVersion:"1.5.0"`，需要包含相应实现的新 Host，更新插件包不会更新运行中的 Host。
+依赖本节基础页面打开和文档资源能力的插件声明 `minSdkVersion:"1.5.0"`；下述可选 `target` 另需宿主支持。更新插件包不会更新运行中的 Host。
 
-`window.matchaApp.openApplication({applicationId,data?})` 只打开当前插件、当前 digest 中已声明且当前容器允许的 application；目标沿原 application singleton 页面身份复用，不销毁已有未保存文档。首次打开数据来自冻结的 `context.data`；目标已存在时，通过 `subscribe` 收到 `{topic:'application.open',data:{data?}}`。插件在自己的文档 owner 中确认替换和处理取消，调用返回不代表目标已经接受文档。独立路由不取得聊天身份；不能借此跨 placement 或把 session 页面变成 workspace 页面。积压打开事件在第一个订阅者注册时交付，应用应在一个订阅入口分发业务事件，避免无关订阅抢先消费。
+`window.matchaApp.openApplication({applicationId,data?,target?})` 只打开当前插件、当前 digest 中已声明且当前容器允许的 application；目标沿原 application singleton 页面身份复用，不销毁已有未保存文档。首次打开数据来自冻结的 `context.data`；目标已存在时，通过 `subscribe` 收到 `{topic:'application.open',data:{data?}}`。插件在自己的文档 owner 中确认替换和处理取消，调用返回不代表目标已经接受文档。独立路由不取得聊天身份；不能借此跨 placement 或把 session 页面变成 workspace 页面。积压打开事件在第一个订阅者注册时交付，应用应在一个订阅入口分发业务事件，避免无关订阅抢先消费。
+
+在会话中，按钮可选传 `target`：`main` / `side` 固定打开到主区 / 工作区，`same` / `opposite` 按调用页面当前所在的区域打开到同侧 / 对侧。显式指定时，已打开的页会移到目标区，不另建实例；不传则新页走原默认位置、已打开的页原位激活。`target` 需要支持该参数的 Host；独立应用路由没有双区，传入时会拒绝。
 
 `window.matchaApp.documentResources.create({entry:{path,data,mimeType},resources:[{path,data,mimeType}]})` 创建只读、不可变的资源快照，返回 `{id,url,rootUrl}`；`data` 是 canonical base64，路径为文档内相对路径。每份快照有独立随机 URL 根，用于隔离预览中的标准相对 URL、module import 和 fetch，不接受本机路径、不提供任意文件服务器。`release({id})` 释放客户端持有；frame 关闭、插件停用或 digest 改变会撤销资源。输入及实际字节仍受 Host 预算限制，不能用插件 ZIP 限额推导页面传输容量。
 
@@ -87,6 +89,8 @@ node "$CLI" install --connection "$CONNECTION" --digest '<latest-successful-sha2
 ## Manifest 与三种后台
 
 贡献由 `manifest.json` 选择：`contributes.readers`、`connectors`、`applications`、`tools` 可按包规则合法组合，不由连接固定类别。`init --kind application|reader|connector` 仅选择起始模板（传一个实际值）；后台只支持 TypeScript、Python 3.12 和 Rust。公共合同见 `dist/index.d.ts`，manifest／ZIP 校验规则见 `dist/package.d.ts`。
+
+从 SDK 1.7.0 起，每个插件的 `readers`、`connectors`、`applications`、`tools` 各最多 256 项，分别计数。`manifest.json` 使用通用包文件限额；工具的 `inputSchema`、`outputSchema`、`_meta` 不再另设字节上限。超过旧版数量或大小上限的插件应设置 `minSdkVersion:"1.7.0"`。
 
 依赖下述服务的插件声明正式字段 `minSdkVersion:"1.2.0"`；它只接受 `major.minor.patch`，不是 semver range，`apiVersion` 仍为 `1`。Host 激活时拒绝高于当前 SDK 的最低版本；旧宿主不支持该字段或服务时，需要升级应用，不能只更新插件包。[VERIFY: sdk/app-plugins/src/manifest.ts:56-67] [VERIFY: sdk/app-plugins/src/package.ts:65-80] [VERIFY: electron/main/app-plugins/host.ts:235-241]
 
@@ -208,7 +212,9 @@ service 错误用 `AppServiceError.code`：`invalid-request`、`unavailable`、`
 
 CJS `context.models` 与下述 stdio 扩展共用合同。既有 `list`／`generate`／`generateText`／`submitVideo`／`queryVideo`／`collectVideo` 输入输出不变；`generate` 仍只接受图片／视频。新增 `generateSpeech`、`transcribe`、`generateMusic` 均返回 `AppModelResult {outputs:[{data,mimeType}]}`，`data` 是 base64；转写是 `text/plain` UTF-8 base64，不另返回 `{text}`。`transcribe` 当前须显式传已配置模型的 `selectionId`；其他音频方法可使用对应路由。协议、认证或选项不支持时返回错误，不换模型重提。
 
-视频 `AppVideoTask` 始终只有 `kind`／`selectionId`／`accountId`／`modelId`／`endpointId`／`remoteId` 六字段；`kind` 为 `openai-video`／`google-video`／`openrouter-video`／`dashscope-video`／`ark-video`。完整原回执用于查询／收集，不拼装新回执，不把 `remoteId` 当 URL；`isAppVideoTask` 提供共用严格校验。状态仍为 `queued`／`in-progress`／`completed`／`failed`／`unknown`；`failed` 表示任务无法取得生成结果，可能对应原生失败、取消或过期。请求体最多 48 MiB、输出解码合计最多 64 MiB，沿原 models 权限和取消链；取消／超时不保证上游撤单或退款，未知结果不自动重试。
+视频 `AppVideoTask` 始终只有 `kind`／`selectionId`／`accountId`／`modelId`／`endpointId`／`remoteId` 六字段；`kind` 为 `openai-video`／`google-video`／`openrouter-video`／`dashscope-video`／`ark-video`／`kling-video`。完整原回执用于查询／收集，不拼装新回执，不把 `remoteId` 当 URL；`isAppVideoTask` 提供共用严格校验。状态仍为 `queued`／`in-progress`／`completed`／`failed`／`unknown`；`failed` 表示原生已确认无法取得生成结果，可能对应失败、取消或过期；查询错误或未知状态不证明失败。请求体最多 48 MiB、输出解码合计最多 64 MiB，沿原 models 权限和取消链；取消／超时不保证上游撤单或退款，未知结果不自动重试。
+
+SDK 1.8.0 增加视频请求的可选 `imageInput:'reference'|'first-frame'|'first-last-frame'`，模型目录通过可选 `capabilities.imageInputs` 数组声明实际支持的模式。`reference` 表示人物、主体或场景参考，不等于首帧；两种帧模式分别要求一张、两张图片，且均受 `maxImages` 限制。省略请求字段保留对应协议原有语义，不默认改为 reference；旧宿主或未声明能力的目录不证明支持任何显式模式。Kling 使用当前官方 API Key 的 Bearer 认证，不使用旧 AK/SK。此 SDK 更新本身不会替换正在运行的宿主或新增供应商账号。
 
 ## Python／Rust stdio
 

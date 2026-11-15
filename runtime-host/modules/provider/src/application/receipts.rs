@@ -555,6 +555,7 @@ fn provider_media_api_protocol_name(value: ProviderMediaApiProtocol) -> &'static
         ProviderMediaApiProtocol::OpenRouter => "openRouter",
         ProviderMediaApiProtocol::DashScope => "dashScope",
         ProviderMediaApiProtocol::Ark => "ark",
+        ProviderMediaApiProtocol::Kling => "kling",
     }
 }
 

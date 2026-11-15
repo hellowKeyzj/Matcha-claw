@@ -44,6 +44,7 @@ pub(crate) fn terminal_error(error: &crate::StoreFault) -> Value {
         StoreFault::CommitOutcomeUnknown(_) => ("store", "commit_outcome_unknown"),
         StoreFault::RecoveryRequired => ("store", "recovery_required"),
         StoreFault::MigrationRequired => ("store", "migration_required"),
+        StoreFault::SchemaUpgrade { .. } => ("store", "schema_upgrade"),
         StoreFault::RecordTooLarge => ("store", "record_too_large"),
         StoreFault::LogFull => ("store", "log_full"),
         StoreFault::EpochOverflow => ("store", "epoch_overflow"),

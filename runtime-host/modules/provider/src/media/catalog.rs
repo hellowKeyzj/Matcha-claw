@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ProviderAccount, ProviderModel, ProviderModelCatalog, ProviderRouting};
 
-use super::{Failure, Kind, pixel_size};
+use super::{Failure, ImageInput, Kind, pixel_size};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -30,8 +30,11 @@ pub struct Model {
 #[serde(rename_all = "camelCase")]
 pub struct Capabilities {
     pub max_images: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_inputs: Option<Vec<ImageInput>>,
     pub max_count: u8,
     pub mask: bool,
+    pub endpoint_validates_options: bool,
     pub pixel_size: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pixel_size_limits: Option<pixel_size::Limits>,
@@ -83,6 +86,6 @@ pub(super) fn capabilities(
         return Err(Failure::Unsupported);
     }
     let protocol = super::protocol(account)?;
-    super::endpoint(account, protocol)?;
-    protocol.capabilities(model, kind)
+    let endpoint = super::endpoint(account, protocol)?;
+    protocol.capabilities(model, kind, protocol.endpoint_validates_options(&endpoint))
 }

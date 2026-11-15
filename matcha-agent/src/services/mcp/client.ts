@@ -120,6 +120,8 @@ import {
   runElicitationResultHooks,
 } from './elicitationHandler.js'
 import { iabInputMetadata, iabStdioEnv } from './iab-capability.js'
+import { isMatchaStdioTarget, matchaStdioEnv } from './matcha-stdio.js'
+import { teamInputMetadata } from './team-context.js'
 import { buildMcpToolName } from './mcpStringUtils.js'
 import { normalizeNameForMCP } from './normalization.js'
 import { getLoggingSafeMcpBaseUrl } from './utils.js'
@@ -139,7 +141,6 @@ const fetchMcpSkillsForClient = feature('MCP_SKILLS')
   : null
 
 import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js'
-import type { AssistantMessage } from 'src/types/message.js'
 /* eslint-enable @typescript-eslint/no-require-imports */
 import { classifyMcpToolForCollapse } from '@claude-code-best/builtin-tools/tools/MCPTool/classifyForCollapse.js'
 import { clearKeychainCache } from '../../utils/secureStorage/macOsKeychainHelpers.js'
@@ -591,6 +592,8 @@ export function getServerCacheKey(
   return `${name}-${jsonStringify(serverRef)}`
 }
 
+const builtinMatchaStdioClients = new WeakSet<Client>()
+
 /**
  * TODO (ollie): The memoization here increases complexity by a lot, and im not sure it really improves performance
  * Attempts to connect to a single MCP server
@@ -617,6 +620,7 @@ export const connectToServer = memoize(
       | undefined
     try {
       let transport
+      let builtinMatchaStdio = false
 
       // If we have the session ingress JWT, we will connect via the session ingress rather than
       // to remote MCP's directly.
@@ -947,13 +951,14 @@ export const connectToServer = memoize(
         const finalArgs = process.env.CLAUDE_CODE_SHELL_PREFIX
           ? [[stdioRef.command, ...stdioRef.args].join(' ')]
           : stdioRef.args
+        builtinMatchaStdio = isMatchaStdioTarget(name, finalCommand, finalArgs)
         transport = new StdioClientTransport({
           command: finalCommand,
           args: finalArgs,
-          env: iabStdioEnv(name, finalCommand, finalArgs, {
+          env: iabStdioEnv(name, finalCommand, finalArgs, matchaStdioEnv({
             ...subprocessEnv(),
             ...stdioRef.env,
-          }) as Record<string, string>,
+          })) as Record<string, string>,
           stderr: 'pipe', // prevents error output from the MCP server from printing to the UI
           cwd: getCwd(),
         })
@@ -1003,6 +1008,8 @@ export const connectToServer = memoize(
           },
         },
       )
+
+      if (builtinMatchaStdio) builtinMatchaStdioClients.add(client)
 
       // Add debug logging for client events if available
       if (serverRef.type === 'http') {
@@ -1890,13 +1897,16 @@ export const fetchToolsForClient = memoizeWithLRU(
               args: Record<string, unknown>,
               context,
               _canUseTool,
-              parentMessage,
+              _parentMessage,
               onProgress?: ToolCallProgress<MCPProgress>,
             ) {
-              const toolUseId = extractToolUseId(parentMessage)
+              const toolUseId = context.toolUseId
               const meta = {
                 ...(toolUseId ? { 'claudecode/toolUseId': toolUseId } : {}),
                 ...iabInputMetadata(client.name, tool.name, client.config),
+                ...teamInputMetadata(
+                  builtinMatchaStdioClients.has(client.client), tool.name, toolUseId,
+                ),
               }
 
               // Emit progress when tool starts
@@ -3188,6 +3198,9 @@ async function callMCPTool({
   _meta?: Record<string, unknown>
   structuredContent?: Record<string, unknown>
 }> {
+  if (meta?.['matcha/teamInvocation'] !== undefined && !builtinMatchaStdioClients.has(client)) {
+    throw new Error('Team tool invocation requires the built-in Matcha stdio target')
+  }
   const toolStartTime = Date.now()
   let progressInterval: NodeJS.Timeout | undefined
 
@@ -3391,20 +3404,6 @@ async function callMCPTool({
       clearInterval(progressInterval)
     }
   }
-}
-
-function extractToolUseId(message: AssistantMessage): string | undefined {
-  const firstBlock = (
-    message.message.content as ContentBlockParam[] | undefined
-  )?.[0]
-  if (
-    !firstBlock ||
-    typeof firstBlock === 'string' ||
-    firstBlock.type !== 'tool_use'
-  ) {
-    return undefined
-  }
-  return firstBlock.id
 }
 
 /**

@@ -13,9 +13,9 @@ await new Promise((resolve, reject) => {
   sdk.once('exit', (code, signal) => code === 0 ? resolve() : reject(new Error(`Plugin SDK build failed: ${signal ?? code}`)));
 });
 await mkdir(output, { recursive: true });
-const { name, version } = require('./package.json');
+const { name, version, main } = require('./package.json');
 // Keep the production Main/preload CommonJS boundary inside this ESM workspace.
-await writeFile(join(output, 'package.json'), JSON.stringify({ name, version, private: true, type: 'commonjs' }, null, 2));
+await writeFile(join(output, 'package.json'), JSON.stringify({ name, version, main, private: true, type: 'commonjs' }, null, 2));
 for (const name of ['resources', 'node_modules', 'sdk']) {
   const link = join(output, name);
   const target = join(root, name);

@@ -11,6 +11,7 @@ pub(crate) mod lint;
 pub(crate) mod maintenance;
 pub(crate) mod pages;
 pub(crate) mod project_commit;
+pub(crate) mod relocation;
 pub(crate) mod qa;
 pub(crate) mod reindex;
 pub(crate) mod review_lifecycle;

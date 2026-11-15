@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useShallow } from 'zustand/react/shallow';
 import { useContributions } from '@/plugin-host/react';
 import { useChatStore } from '@/plugins/chat/store';
-import { useLayoutStore } from '@/app/layout/store';
+import { selectChatContainerWidth, useLayoutStore } from '@/app/layout/store';
 import { CHAT_WORKSPACE_LAYOUT, clampChatSidePanelWidth } from '@/app/layout/workspace';
 import { sessionIdentitiesEqual, type SessionIdentity } from '@/types/desktop/runtime-address';
 import { ChatShell } from '@/plugins/chat/components/ChatShell';
@@ -55,23 +55,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({ isActive, enabled, se
     };
   }));
   const [width, setWidth] = useState(readPanelWidth);
-  const [containerWidth, setContainerWidth] = useState(() => window.innerWidth);
+  const containerWidth = useLayoutStore(selectChatContainerWidth);
   const preferredWidth = clampChatSidePanelWidth(width, Number.POSITIVE_INFINITY);
   const setPanelWidth = useCallback((next: number, commit = true) => {
-    const width = clampChatSidePanelWidth(Math.round(next), chatLayoutRef.current?.clientWidth ?? window.innerWidth);
+    const width = clampChatSidePanelWidth(Math.round(next), Number.POSITIVE_INFINITY);
     setWidth(width);
     if (commit) {
       try { window.sessionStorage.setItem('chat:side-panel-width', String(width)); } catch { /* Storage may be unavailable. */ }
     }
-  }, []);
-  useLayoutEffect(() => {
-    const node = chatLayoutRef.current;
-    if (!node) return;
-    const measure = () => setContainerWidth(node.clientWidth);
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(node);
-    return () => observer.disconnect();
   }, []);
   const { open, show, hide, layout } = workspace;
   const fullscreen = isActive && open && layout.fullscreen;
@@ -112,6 +103,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({ isActive, enabled, se
   const threadHeaderContent = useMemo(() => threadHeader.map(({ id, component: Content }) => <Suspense key={id} fallback={null}>
     <Content isActive={isActive} enabled={enabled} visible={workspaceVisible} sessionIdentity={sessionIdentity} ownership={ownership} />
   </Suspense>), [threadHeader, enabled, isActive, ownership, sessionIdentity, workspaceVisible]);
+  const renderViewportPane = slots.viewportPane;
+  const viewportPane = useMemo(() => renderViewportPane(), [renderViewportPane]);
   const header = useMemo(() => <ChatHeaderBar {...slots.headerProps} sidePanelOpen={chatWindowDock.sidePanelExpanded} onToggleSidePanel={chatWindowDock.toggleSidePanel} />,
     [chatWindowDock.sidePanelExpanded, chatWindowDock.toggleSidePanel, slots.headerProps]);
   const renderWorkspace = useCallback<ComponentProps<typeof ChatShell>['renderWorkspace']>((metrics) => panels.map(({ id, component: Panel }) => <Suspense key={id} fallback={null}>
@@ -141,7 +134,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({ isActive, enabled, se
       offline={offline}
       header={header}
       threadHeader={threadHeaderContent}
-      viewportPane={slots.viewportPane()}
+      viewportPane={viewportPane}
       renderWorkspace={renderWorkspace}
     />
   </>;

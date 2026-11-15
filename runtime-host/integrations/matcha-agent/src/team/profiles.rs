@@ -92,9 +92,7 @@ pub(super) async fn set_file(
         "agentId": id, "name": file.name, "content": content, "expectedRevision": file.revision,
     }), cancellation).await.map_err(|error| reason(&error))?;
     let observed = self::file(client, id, &file.name, cancellation).await?;
-    if observed.content.as_deref() != Some(content)
-        || !observed.instructions.managed_imports_present
-    {
+    if observed.content.as_deref() != Some(content) {
         return Err(TeamCreationFailureReason::NativeReadbackMismatch);
     }
     Ok(())
@@ -144,13 +142,14 @@ pub(super) async fn read(
         let soul = file(&client, id.as_str(), "SOUL.md", &cancellation)
             .await
             .map_err(|reason| failure(reason, Some(TeamCreationFile::SoulMarkdown)))?;
+        let managed_owner = (agent.custody.get("kind").and_then(Value::as_str) == Some("managed"))
+            .then(|| agent.custody.get("owner").and_then(Value::as_str))
+            .flatten();
         profiles.push(MemberProfile {
             description,
             agents_markdown: agents
                 .content
-                .map(|content| super::materialization::strip_blocks(&content))
-                .transpose()
-                .map_err(|reason| failure(reason, Some(TeamCreationFile::AgentsMarkdown)))?,
+                .map(|content| super::materialization::strip_blocks(&content, managed_owner)),
             soul_markdown: soul.content,
         });
     }

@@ -5,7 +5,7 @@ use std::{
     path::Path,
 };
 
-pub(super) fn acquire(root: &Path) -> rpc::Result<File> {
+pub(crate) fn acquire(root: &Path) -> rpc::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]

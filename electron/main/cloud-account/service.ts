@@ -16,7 +16,8 @@ import type {
   AuthSendVerifyCodeRequest, AuthSendVerifyCodeResult, AuthTokenResult, BillingCheckoutInfo, BillingPlan,
   CloudPackageAuthorization, CloudPackageAuthorizationRequest,
   CloudPackageDownloadRequest, CloudPackageListPage, CloudPackageListQuery,
-  CloudPackageLocalDownload, CloudPackageVersion, CloudSealedCloudKey, CreatePaymentOrderRequest,
+  CloudPackageLocalDownload, CloudPackageVersion, CloudSealedCloudKey,
+  CloudFeedbackSubmission, CloudFeedbackSubmissionResult, CreatePaymentOrderRequest,
   CreatePaymentOrderResult, PaymentOrder, PlatformQuota, PublicCloudSettings, SubscriptionProgress,
   SubscriptionSummary, UserSubscription,
 } from './types';
@@ -56,6 +57,7 @@ export type CloudAccountService = Readonly<{
   acknowledgePackageInstall(callId: string, confirmed: boolean): void;
   confirmPackageInstall(callId: string): Promise<PackageInstallConfirmation>;
   exportSealedSkillPackage(request: SealedSkillPackageExportRequest): Promise<SealedSkillPackageExport>;
+  submitFeedbackIssue(submission: CloudFeedbackSubmission): Promise<CloudFeedbackSubmissionResult>;
   runtimeExited(): void;
   runtimeRestarted(): Promise<void>;
   admitPackageOperation<K extends CloudPackageOperationKind>(kind: K, request: CloudPackageOperationRequests[K]): CloudPackageOperationReceipt;
@@ -678,6 +680,7 @@ export function createCloudAccountService(
     listMarketPackages: (query) => withSession((session) => client.listMarketPackages(session.accessToken, query)),
     fetchSealedCloudKey: () => withSession((session) => client.fetchSealedCloudKey(session.accessToken)),
     uploadPackage: (upload) => withSession((session) => client.uploadPackage(session.accessToken, upload)),
+    submitFeedbackIssue: (submission) => withSession((session) => client.submitFeedbackIssue(session.accessToken, submission)),
     publishPackage: (packageVersionId) => withSession((session) => client.publishPackage(session.accessToken, packageVersionId)),
     authorizePackage,
     downloadPackage,

@@ -145,7 +145,7 @@ impl WikiOwner {
             .map_err(|error| WikiFailure::io(path_text(&state_root), error))?;
         let registry: WikiProjectRegistry = read_json(state_root.join(PROJECT_REGISTRY_FILE))?;
         for project in registry.projects() {
-            source_lifecycle::recover_source_tasks(project_root(project))?;
+            source_lifecycle::recover_source_tasks(project_root(project), project.project_id())?;
         }
         let blocking = Arc::new(super::blocking::BlockingTasks::default());
         let question_tasks = crate::qa::QuestionTasks::recover(
@@ -912,7 +912,7 @@ async fn create_project(
         .map_err(|error| WikiFailure::io(path_text(&root), error))?;
 
     let mut state = shared.state.write().await;
-    if state.current_project_id.as_deref() != Some(&project_id_for_root(&root)) {
+    if state.current_project_id.as_deref() != Some(&registered_project_id(&state, &root)) {
         if let Some(previous) = state.current_project_id.as_deref() {
             shared.dedup.pause(previous).await?;
         }
@@ -929,7 +929,6 @@ pub(super) fn prepare_open_project(input: WikiOpenProjectInput) -> Result<PathBu
         return Err(WikiFailure::not_found(path_text(&root)));
     }
     ensure_project_layout(&root).map_err(|error| WikiFailure::io(path_text(&root), error))?;
-    source_lifecycle::recover_source_tasks(&root)?;
     Ok(root)
 }
 
@@ -948,7 +947,11 @@ async fn register_project(
     title: Option<String>,
 ) -> Result<WikiProjectsReceipt, WikiFailure> {
     let mut state = shared.snapshot().await;
-    if state.current_project_id.as_deref() != Some(&project_id_for_root(&root)) {
+    let project_id = registered_project_id(&state, &root);
+    let recovery_root = root.clone();
+    let recovery_project_id = project_id.clone();
+    shared.blocking.run(move || source_lifecycle::recover_source_tasks(&recovery_root, &recovery_project_id)).await?;
+    if state.current_project_id.as_deref() != Some(&project_id) {
         if let Some(previous) = state.current_project_id.as_deref() {
             shared.dedup.pause(previous).await?;
         }
@@ -1582,7 +1585,7 @@ fn stage_refresh_sources(
     let project_id = project.project_id().to_owned();
     let root = project_root(project);
     ensure_project_layout(root).map_err(|error| WikiFailure::io(path_text(root), error))?;
-    source_lifecycle::recover_source_tasks(root)?;
+    source_lifecycle::recover_source_tasks(root, &project_id)?;
     let previous = read_json::<FileSnapshot>(root.join(FILE_SNAPSHOT))?;
     let mut current = FileSnapshot {
         pending_source_task_settlements: previous.pending_source_task_settlements.clone(),
@@ -1729,7 +1732,7 @@ fn stage_refresh_source_paths(
     let project_id = project.project_id().to_owned();
     let root = project_root(project);
     ensure_project_layout(root).map_err(|error| WikiFailure::io(path_text(root), error))?;
-    source_lifecycle::recover_source_tasks(root)?;
+    source_lifecycle::recover_source_tasks(root, &project_id)?;
     let previous = read_json::<FileSnapshot>(root.join(FILE_SNAPSHOT))?;
     let mut relative_paths = BTreeSet::new();
     for path in paths {
@@ -4671,13 +4674,20 @@ struct ImportedImage {
     caption: Option<String>,
 }
 
+fn registered_project_id(state: &WikiState, root: &Path) -> String {
+    state.registry.projects().iter()
+        .find(|project| project_root(project) == root)
+        .map(|project| project.project_id().to_owned())
+        .unwrap_or_else(|| project_id_for_root(root))
+}
+
 fn upsert_project(
     global: &mut WikiState,
     root: &Path,
     title: Option<String>,
 ) -> Result<WikiProjectsReceipt, WikiFailure> {
     let now = now_ms();
-    let project_id = project_id_for_root(root);
+    let project_id = registered_project_id(global, root);
     let created_at_ms = global
         .registry
         .find(&project_id)

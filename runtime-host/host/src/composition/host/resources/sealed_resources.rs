@@ -55,33 +55,25 @@ impl sealed_resource::SealedAgentRuntimeProjection for OpenClawSealedAgentRuntim
 
 pub(in crate::composition::host) fn provision_sealed_resources(
     runtime_state_dir: &Path,
-    diagnostics_state_root: &CanonicalStateDir,
+    runtime_local_dir: &Path,
+    openclaw_state_root: &CanonicalStateDir,
     sealed_runtime_token: Option<Arc<str>>,
 ) -> Result<SealedResources, ConstructionError> {
     fs::create_dir_all(runtime_state_dir).map_err(|_| ConstructionError::RuntimeState)?;
-    let runtime_local_root = runtime_roots::runtime_local_root(runtime_state_dir)?;
     let sealed_resource = sealed_resource::SealedResourceModule::openclaw(
-        diagnostics_state_root.clone(),
+        openclaw_state_root.clone(),
         Arc::new(OpenClawSealedAgentRuntimeProjection::new(
-            diagnostics_state_root.clone(),
+            openclaw_state_root.clone(),
         )),
-        runtime_local_root
-            .join("runtime-local")
-            .join("sealed-skills"),
-        runtime_local_root
-            .join("runtime-local")
-            .join("sealed-agents"),
+        runtime_local_dir.join("sealed-skills"),
+        runtime_local_dir.join("sealed-agents"),
         sealed_runtime_token,
     )
     .map_err(|error| match error {
         sealed_resource::SealedResourceProvisionError::Skills => ConstructionError::SealedSkills,
         sealed_resource::SealedResourceProvisionError::Agents => ConstructionError::SealedAgents,
     })?;
-    let matcha_root = CanonicalStateDir::provision_private(
-        runtime_local_root
-            .join("runtime-local")
-            .join("matcha-agent"),
-    )
+    let matcha_root = CanonicalStateDir::provision_private(runtime_local_dir.join("matcha-agent"))
     .map_err(|_| ConstructionError::SealedSkills)?;
     let sealed_resource = sealed_resource
         .with_matcha_skills(matcha_root)

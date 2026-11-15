@@ -1,6 +1,5 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{future::Future, io, pin::Pin, sync::Arc, time::Duration};
 
-use base64::Engine as _;
 use foundation::execution::{
     ControlObservation, ControlReason, ControlStage, EventObservation, EventReason, EventStage,
     ObservationRecord, ObservationSink, TraceContext,
@@ -9,11 +8,11 @@ use platform::{
     capability::CapabilityDecisionVerifier,
     loopback::{
         BodyPolicy, ModuleDescriptor, ModuleId, Request, RequestHead, Response, RouteDescriptor,
-        RouteFuture, RouteHeadPlan, RoutePath,
+        RouteFuture, RouteHeadPlan, RouteOutcome, RoutePath, StreamHandler, StreamResponse,
     },
 };
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::{io::AsyncWriteExt, net::TcpStream, sync::Mutex, time::timeout};
 
 use crate::{
     DiagnosticsArchiveError, api::DiagnosticsHandle, ports::DiagnosticsArchiveCancellation,
@@ -30,6 +29,7 @@ const AUTHORIZATION_HEADER: &str = "authorization";
 const BEARER_PREFIX: &str = "Bearer ";
 const REQUEST_BYTES: usize = 4 * 1024;
 const SHORT_DEADLINE: Duration = Duration::from_secs(5);
+const DOWNLOAD_DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct Dependencies {
@@ -70,9 +70,14 @@ pub fn descriptor(dependencies: Dependencies) -> ModuleDescriptor {
 fn head_plan(head: &RequestHead) -> Option<RouteHeadPlan> {
     let path = pathname(&head.path);
     is_diagnostics_route(path).then(|| {
+        let deadline = if path == DOWNLOAD_PATH {
+            DOWNLOAD_DEADLINE
+        } else {
+            SHORT_DEADLINE
+        };
         RouteHeadPlan::new(
             body_policy_for_method(head.method.as_str(), REQUEST_BYTES),
-            SHORT_DEADLINE,
+            deadline,
             timeout_response,
         )
     })
@@ -81,21 +86,20 @@ fn head_plan(head: &RequestHead) -> Option<RouteHeadPlan> {
 fn route(dependencies: Dependencies, request: Request) -> RouteFuture {
     Box::pin(async move {
         match handle(request, dependencies).await {
-            Ok(response) => response,
-            Err(_) => Response::error(503, "Diagnostics archive is unavailable"),
+            Ok(outcome) => outcome,
+            Err(_) => Response::error(503, "Diagnostics archive is unavailable").into(),
         }
-        .into()
     })
 }
 
-async fn handle(request: Request, dependencies: Dependencies) -> io::Result<Response> {
+async fn handle(request: Request, dependencies: Dependencies) -> io::Result<RouteOutcome> {
     let endpoint = EndpointKind::from_path(request.path());
     if request.method() != "POST" || endpoint == EndpointKind::Unknown {
         observe_diagnostics_transport(
             &dependencies.observation,
             DiagnosticsTransportObservation::MethodOrPathRejected { endpoint },
         );
-        return Ok(ResponseBody::not_found().into_response());
+        return Ok(ResponseBody::not_found().into_response().into());
     }
     let Some(authorization) = request
         .headers()
@@ -107,7 +111,7 @@ async fn handle(request: Request, dependencies: Dependencies) -> io::Result<Resp
             &dependencies.observation,
             DiagnosticsTransportObservation::MissingAuthorization { endpoint },
         );
-        return Ok(ResponseBody::unauthorized().into_response());
+        return Ok(ResponseBody::unauthorized().into_response().into());
     };
     let value = match serde_json::from_slice::<Value>(&request.body) {
         Ok(value) => value,
@@ -116,7 +120,7 @@ async fn handle(request: Request, dependencies: Dependencies) -> io::Result<Resp
                 &dependencies.observation,
                 DiagnosticsTransportObservation::BadJson { endpoint },
             );
-            return Ok(ResponseBody::bad_request().into_response());
+            return Ok(ResponseBody::bad_request().into_response().into());
         }
     };
     let mut verifier = dependencies.verifier.lock().await;
@@ -130,7 +134,7 @@ async fn handle(request: Request, dependencies: Dependencies) -> io::Result<Resp
                     &dependencies.observation,
                     DiagnosticsTransportObservation::CapabilityRejected { endpoint },
                 );
-                return Ok(ResponseBody::unauthorized().into_response());
+                return Ok(ResponseBody::unauthorized().into_response().into());
             }
         };
         drop(verifier);
@@ -140,7 +144,7 @@ async fn handle(request: Request, dependencies: Dependencies) -> io::Result<Resp
         );
         let download = download(&dependencies.diagnostics, archive_id).await;
         observe_download_delivery(&dependencies.observation, &download);
-        return Ok(ResponseBody::from_download(download).into_response());
+        return Ok(download.into_outcome());
     }
     if authorize(value, authorization, &mut verifier, now_millis()).is_err() {
         drop(verifier);
@@ -148,7 +152,7 @@ async fn handle(request: Request, dependencies: Dependencies) -> io::Result<Resp
             &dependencies.observation,
             DiagnosticsTransportObservation::CapabilityRejected { endpoint },
         );
-        return Ok(ResponseBody::unauthorized().into_response());
+        return Ok(ResponseBody::unauthorized().into_response().into());
     }
     drop(verifier);
     observe_diagnostics_transport(
@@ -161,9 +165,9 @@ async fn handle(request: Request, dependencies: Dependencies) -> io::Result<Resp
         .admit_archive(DiagnosticsArchiveCancellation::new())
         .await
     {
-        Ok(receipt) => Ok(Response::json(202, serde_json::to_value(receipt)?)),
+        Ok(receipt) => Ok(Response::json(202, serde_json::to_value(receipt)?).into()),
         Err(_) => {
-            Ok(ResponseBody::fixed(503, "Diagnostics archive is unavailable").into_response())
+            Ok(ResponseBody::fixed(503, "Diagnostics archive is unavailable").into_response().into())
         }
     }
 }
@@ -254,35 +258,51 @@ enum DiagnosticsArchiveDelivery {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum DiagnosticsArchiveDownload {
-    Ok { archive_id: String, data: String },
+    Ok { archive_id: String, bytes: Vec<u8> },
     NotFound,
     Unavailable,
 }
 
 impl DiagnosticsArchiveDownload {
-    const fn status_code(&self) -> u16 {
+    fn into_outcome(self) -> RouteOutcome {
         match self {
-            Self::Ok { .. } => 200,
-            Self::NotFound => 404,
-            Self::Unavailable => 503,
+            Self::Ok { archive_id, bytes } => {
+                RouteOutcome::Stream(StreamResponse::owned(ArchiveZipStream { archive_id, bytes }))
+            }
+            Self::NotFound => ResponseBody::fixed(404, "Diagnostics archive was not found")
+                .into_response()
+                .into(),
+            Self::Unavailable => ResponseBody::fixed(503, "Diagnostics archive is unavailable")
+                .into_response()
+                .into(),
         }
     }
+}
 
-    fn body(&self) -> Value {
-        match self {
-            Self::Ok { archive_id, data } => serde_json::json!({
-                "archiveId": archive_id,
-                "data": data,
-            }),
-            Self::NotFound => serde_json::json!({
-                "success": false,
-                "error": "Diagnostics archive was not found",
-            }),
-            Self::Unavailable => serde_json::json!({
-                "success": false,
-                "error": "Diagnostics archive is unavailable",
-            }),
-        }
+struct ArchiveZipStream {
+    archive_id: String,
+    bytes: Vec<u8>,
+}
+
+impl StreamHandler for ArchiveZipStream {
+    fn write(
+        self: Box<Self>,
+        mut stream: TcpStream,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send>> {
+        Box::pin(async move {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nX-Diagnostics-Archive-Id: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                self.archive_id,
+                self.bytes.len(),
+            );
+            timeout(DOWNLOAD_DEADLINE, async {
+                stream.write_all(head.as_bytes()).await?;
+                stream.write_all(&self.bytes).await?;
+                stream.flush().await
+            })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "archive download timed out"))?
+        })
     }
 }
 
@@ -305,10 +325,7 @@ async fn download(
     archive_id: String,
 ) -> DiagnosticsArchiveDownload {
     match diagnostics.download_archive(archive_id.clone()).await {
-        Ok(bytes) => DiagnosticsArchiveDownload::Ok {
-            archive_id,
-            data: base64::engine::general_purpose::STANDARD.encode(bytes),
-        },
+        Ok(bytes) => DiagnosticsArchiveDownload::Ok { archive_id, bytes },
         Err(DiagnosticsArchiveError::ArchiveNotFound) => DiagnosticsArchiveDownload::NotFound,
         Err(_) => DiagnosticsArchiveDownload::Unavailable,
     }
@@ -489,13 +506,6 @@ impl ResponseBody {
         Self {
             status,
             body: serde_json::json!({ "success": false, "error": error }),
-        }
-    }
-
-    fn from_download(download: DiagnosticsArchiveDownload) -> Self {
-        Self {
-            status: download.status_code(),
-            body: download.body(),
         }
     }
 

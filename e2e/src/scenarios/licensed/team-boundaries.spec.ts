@@ -7,7 +7,7 @@ import {
 import { EnterChat } from '../../tasks/chat.task.js';
 import {
   CancelInvalidTeamSkillReview, CheckElectronTeamBoundary, CheckInvalidTeamSkillPackage, CheckRustTeamBoundary,
-  CleanupInvalidTeamSkillPackage, RestoreTeamBoundaryDialog, ReviewInvalidTeamSkillThroughUI,
+  CleanupInvalidTeamSkillPackage, RestoreTeamBoundaryDialog, RestoreTeamBoundarySidebar, ReviewInvalidTeamSkillThroughUI,
 } from '../../tasks/team-boundaries.task.js';
 
 test('非法 TeamSkill 经 Renderer、Electron、Rust 返回封闭 invalid 且不泄露路径或正文', async ({ actor }) => {
@@ -31,6 +31,11 @@ test('非法 TeamSkill 经 Renderer、Electron、Rust 返回封闭 invalid 且�
   } finally {
     try {
       await actor.attemptsTo(RestoreTeamBoundaryDialog());
+    } catch (error) {
+      failures.push(error);
+    }
+    try {
+      await actor.attemptsTo(RestoreTeamBoundarySidebar());
     } catch (error) {
       failures.push(error);
     }

@@ -1,9 +1,16 @@
 import envPaths from 'env-paths'
-import { join } from 'path'
+import { isAbsolute, join } from 'path'
 import { getFsImplementation } from './fsOperations.js'
 import { djb2Hash } from './hash.js'
 
-const paths = envPaths('claude-cli')
+const managedCacheDir = process.env.MATCHA_AGENT_CACHE_DIR
+if (
+  managedCacheDir !== undefined &&
+  (!isAbsolute(managedCacheDir) || managedCacheDir.includes('\0'))
+) {
+  throw new Error('MATCHA_AGENT_CACHE_DIR must be an absolute directory path')
+}
+const cacheDir = managedCacheDir ?? envPaths('claude-cli').cache
 
 // Local sanitizePath using djb2Hash — NOT the shared version from
 // sessionStoragePortable.ts which uses Bun.hash (wyhash) when available.
@@ -23,14 +30,14 @@ function getProjectDir(cwd: string): string {
 }
 
 export const CACHE_PATHS = {
-  baseLogs: () => join(paths.cache, getProjectDir(getFsImplementation().cwd())),
+  baseLogs: () => join(cacheDir, getProjectDir(getFsImplementation().cwd())),
   errors: () =>
-    join(paths.cache, getProjectDir(getFsImplementation().cwd()), 'errors'),
+    join(cacheDir, getProjectDir(getFsImplementation().cwd()), 'errors'),
   messages: () =>
-    join(paths.cache, getProjectDir(getFsImplementation().cwd()), 'messages'),
+    join(cacheDir, getProjectDir(getFsImplementation().cwd()), 'messages'),
   mcpLogs: (serverName: string) =>
     join(
-      paths.cache,
+      cacheDir,
       getProjectDir(getFsImplementation().cwd()),
       // Sanitize server name for Windows compatibility (colons are reserved for drive letters)
       `mcp-logs-${sanitizePath(serverName)}`,

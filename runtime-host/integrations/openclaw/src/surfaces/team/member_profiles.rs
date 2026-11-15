@@ -247,17 +247,7 @@ fn description(
             session_trace("runtime.team.profile.description.end", || json!({"index":index,"agentHash":agent_hash(),"outcome":"Succeeded","reason":"description-missing"}));
             Ok(None)
         }
-        Some(Value::String(content)) => strip_teamrun_blocks(content)
-            .inspect(|stripped| session_trace("runtime.team.profile.description.end", || json!({"index":index,"agentHash":agent_hash(),"outcome":"Succeeded","contentBytes":content.len(),"strippedBytes":stripped.len()})))
-            .map(Some)
-            .map_err(|_| {
-                session_trace("runtime.team.profile.description.end", || json!({"index":index,"agentHash":agent_hash(),"outcome":"Unavailable","reason":"strip-error"}));
-                TeamCreationFailure {
-                    member_index: Some(index),
-                    file: Some(TeamCreationFile::Description),
-                    ..failure(TeamCreationFailureReason::InvalidTeamRunBlocks)
-                }
-            }),
+        Some(Value::String(content)) => Ok(Some(strip_teamrun_blocks(content))),
         Some(_) => {
             session_trace("runtime.team.profile.description.end", || json!({"index":index,"agentHash":agent_hash(),"outcome":"Unavailable","reason":"description-shape"}));
             Err(TeamCreationFailure {
@@ -286,17 +276,7 @@ fn markdown(
             ..failure(TeamCreationFailureReason::InvalidContent)
         }
     })?;
-    strip_teamrun_blocks(&content)
-        .inspect(|stripped| session_trace("runtime.team.profile.file.strip-end", || json!({"index":index,"agentHash":identifier_hash(agent_id),"file":name,"outcome":"Succeeded","strippedBytes":stripped.len()})))
-        .map(Some)
-        .map_err(|_| {
-            session_trace("runtime.team.profile.file.strip-end", || json!({"index":index,"agentHash":identifier_hash(agent_id),"file":name,"outcome":"Unavailable","reason":"strip-error"}));
-            TeamCreationFailure {
-                member_index: Some(index),
-                file: Some(name),
-                ..failure(TeamCreationFailureReason::InvalidTeamRunBlocks)
-            }
-        })
+    Ok(Some(strip_teamrun_blocks(&content)))
 }
 
 fn failure(reason: TeamCreationFailureReason) -> TeamCreationFailure {

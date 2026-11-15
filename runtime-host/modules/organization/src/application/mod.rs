@@ -2,8 +2,8 @@ pub mod decision;
 pub(crate) mod design;
 pub(crate) mod design_prompt;
 pub(crate) mod member_introduction;
+pub(crate) mod node_continuation;
 pub mod projection;
-pub mod review;
 pub mod start_gate_control;
 pub mod task_board;
 pub(crate) mod team_mcp;
@@ -23,6 +23,6 @@ pub use team_runtime::{
 pub use team_runtime_control::{
     TEAM_PUBLIC_PLACEHOLDER_PATH, TeamRuntimeCapabilityRequest, TeamRuntimeControlOutcome,
     decode_team_runtime_capability_request, execute_team_runtime_capability_request,
-    is_team_runtime_facade_scope, project_team_runtime_outcome,
+    is_team_runtime_facade_scope,
     summarize_team_runtime_control_outcome, team_public_unavailable_section_name,
 };

@@ -8,8 +8,7 @@ export const CHAT_WORKSPACE_LAYOUT = {
   sidePanelMaxWidth: 1600,
   sidePanelDefaultWidth: 640,
   paneResizerWidth: 6,
-  chatMainLightMinWidth: 360,
-  chatMainMinWidth: 180,
+  chatMainMinWidth: 360,
 } as const;
 
 export interface ChatWorkspaceLayoutInput {
@@ -36,12 +35,18 @@ export function clampPaneWidth(value: number, min: number, max: number): number 
   return Math.min(Math.max(value, min), max);
 }
 
+export function getSidebarLayoutContainerWidth(containerWidth: number, baseWidth: number, sidePanelOpen: boolean): number {
+  return sidePanelOpen
+    ? Math.min(baseWidth, containerWidth - CHAT_WORKSPACE_LAYOUT.sidePanelMinWidth - CHAT_WORKSPACE_LAYOUT.paneResizerWidth)
+    : baseWidth;
+}
+
 export function getSidebarResizeMaxWidth(containerWidth: number): number {
   const maxWidth = Math.min(
     CHAT_WORKSPACE_LAYOUT.sidebarMaxWidth,
     containerWidth
       - CHAT_WORKSPACE_LAYOUT.paneResizerWidth
-      - CHAT_WORKSPACE_LAYOUT.chatMainLightMinWidth,
+      - CHAT_WORKSPACE_LAYOUT.chatMainMinWidth,
   );
   return Math.max(CHAT_WORKSPACE_LAYOUT.sidebarMinWidth, maxWidth);
 }
@@ -83,6 +88,7 @@ export function resolveChatWorkspaceLayout(
 export function canDockSidePanel(containerWidth: number): boolean {
   return containerWidth >= (
     CHAT_WORKSPACE_LAYOUT.sidePanelMinWidth
+    + CHAT_WORKSPACE_LAYOUT.paneResizerWidth
     + CHAT_WORKSPACE_LAYOUT.chatMainMinWidth
   );
 }
@@ -90,7 +96,9 @@ export function canDockSidePanel(containerWidth: number): boolean {
 export function getChatSidePanelMaxWidth(containerWidth: number): number {
   const bounded = Math.min(
     CHAT_WORKSPACE_LAYOUT.sidePanelMaxWidth,
-    containerWidth - CHAT_WORKSPACE_LAYOUT.chatMainMinWidth,
+    containerWidth
+      - CHAT_WORKSPACE_LAYOUT.paneResizerWidth
+      - CHAT_WORKSPACE_LAYOUT.chatMainMinWidth,
   );
   return Math.max(CHAT_WORKSPACE_LAYOUT.sidePanelMinWidth, bounded);
 }

@@ -12,7 +12,7 @@ export const WorkspaceAgentCardSelector = () => WorkspaceAgentId().as(id => `art
 export const WorkspaceAgentChatSelector = () => WorkspaceAgentId().as(id => `[data-testid=${JSON.stringify(`agent-item-${id}`)}]`);
 export const WorkspaceAgentNameCount = () => AgentPage.namedCards(WorkspaceAgentName()).count();
 export const AvailableModelCount = () => AgentPage.availableModels.count();
-export const ExistingModelValue = () => Attribute.called('value').of(AgentPage.availableModels.first());
+export const ExistingModelValue = () => notes<{ workspaceAgentModel: string }>().get('workspaceAgentModel');
 export const OpenClawManagementIsAvailable = () => Question.about('OpenClaw management is available in the UI', async actor =>
   await actor.answer(AgentPage.openClawRuntime.isVisible()) || await actor.answer(AgentPage.onlyOpenClawRuntime.isVisible()),
 );

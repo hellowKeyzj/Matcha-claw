@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { TeamChange, TeamRunInvalidation } from '../../../src/types/team-events';
 import type { AccessPolicyRef, AccessScope, Effect, PolicyRule, RetentionPolicy, Timestamp, WorldRef } from '../../../src/types/world';
 import { decodeBoardChangedEvent, decodeBoardCommandEvent, type BoardChangedEvent, type BoardCommandEvent } from '../../../src/types/board';
 import { isProductRuntimeEndpoint, type ProductRuntimeEndpoint } from './transport/runtime-scope';
@@ -136,7 +137,7 @@ export type RuntimeHostSafeEvent =
   | { readonly type: 'openclaw.progress.changed' }
   | { readonly type: 'call.changed'; readonly callId: string; readonly revision: number }
   | { readonly type: 'calls.resync' }
-  | { readonly type: 'organization.changed' }
+  | { readonly type: 'organization.changed'; readonly change: TeamChange }
   | { readonly type: 'sessions.catalogChanged'; readonly endpoint: ProductRuntimeEndpoint }
   | { readonly type: 'cron.changed'; readonly endpoint: ProductRuntimeEndpoint }
   | {
@@ -761,8 +762,9 @@ function isRuntimeHostSafeEvent(value: unknown): value is RuntimeHostSafeEvent {
         && typeof value.hasRun === 'boolean'
         && typeof value.hasMessage === 'boolean'
         && typeof value.hasSessionActivity === 'boolean';
-    case 'calls.resync':
     case 'organization.changed':
+      return hasExactKeys(value, ['type', 'change']) && isTeamChange(value.change);
+    case 'calls.resync':
     case 'openclaw.runtime':
     case 'openclaw.questions.changed':
       return hasExactKeys(value, ['type']);
@@ -772,10 +774,12 @@ function isRuntimeHostSafeEvent(value: unknown): value is RuntimeHostSafeEvent {
         && typeof value.ready === 'boolean'
         && isNonNegativeSafeInteger(value.observedAtMs);
     case 'sessions.catalogChanged':
-    case 'cron.changed':
       return hasExactKeys(value, ['type', 'endpoint'])
         && isProductRuntimeEndpoint(value.endpoint)
         && value.endpoint.runtimeAdapterId === 'matcha-agent';
+    case 'cron.changed':
+      return hasExactKeys(value, ['type', 'endpoint'])
+        && isProductRuntimeEndpoint(value.endpoint);
     case 'openclaw.cron.execution':
       return hasExactKeys(value, ['type', 'jobId', 'runId', 'status'])
         && isCronExecutionId(value.jobId)
@@ -784,6 +788,38 @@ function isRuntimeHostSafeEvent(value: unknown): value is RuntimeHostSafeEvent {
     default:
       return false;
   }
+}
+
+function isTeamChange(value: unknown): value is TeamChange {
+  if (!isRecord(value)) return false;
+  if (value.kind === 'resync') return hasExactKeys(value, ['kind']);
+  if (value.kind === 'team') {
+    return hasExactKeys(value, ['kind', 'teamId', 'list', 'snapshot'])
+      && isOrganizationIdentifier(value.teamId)
+      && typeof value.list === 'boolean' && typeof value.snapshot === 'boolean'
+      && (value.list || value.snapshot);
+  }
+  if (value.kind !== 'run') return false;
+  const hasIdempotencyKey = hasOwn(value, 'idempotencyKey');
+  return hasExactKeys(value, ['kind', 'teamId', 'runId', 'projections', ...(hasIdempotencyKey ? ['idempotencyKey'] : [])])
+    && (value.teamId === null || isOrganizationIdentifier(value.teamId))
+    && isOrganizationIdentifier(value.runId)
+    && isTeamRunInvalidation(value.projections)
+    && (!hasIdempotencyKey || typeof value.idempotencyKey === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(value.idempotencyKey));
+}
+
+function isTeamRunInvalidation(value: unknown): value is TeamRunInvalidation {
+  return isRecord(value)
+    && hasExactKeys(value, ['list', 'design', 'snapshot', 'reviews'])
+    && (value.list === 'none' || value.list === 'changed' || value.list === 'unavailable')
+    && typeof value.snapshot === 'boolean' && typeof value.reviews === 'boolean'
+    && (value.design === 'none' || value.design === 'workspace' || value.design === 'all')
+    && (value.list !== 'none' || value.design !== 'none' || value.snapshot || value.reviews);
+}
+
+function isOrganizationIdentifier(value: unknown): value is string {
+  // Rust's non-blank String rule uses Unicode White_Space and excludes lone surrogates.
+  return typeof value === 'string' && /\P{White_Space}/u.test(value) && !/[\ud800-\udfff]/u.test(value);
 }
 
 function isRuntimeHostPeerLifecycle(value: unknown): value is RuntimeHostPeerLifecycle {

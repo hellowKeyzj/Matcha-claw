@@ -1,4 +1,4 @@
-import type { CallDetailByModule, CallModule } from '../call-log';
+import type { CallDetailByModule, CallModule, CallStatus } from '../call-log';
 import { decodeChannelsCallDetail } from './channels';
 import { decodeConnectorsCallDetail } from './connectors';
 import { decodeCronCallDetail } from './cron';
@@ -48,7 +48,7 @@ export const callDetailDecoders = {
   usage: decodeUsageCallDetail,
   workspace: decodeWorkspaceCallDetail,
   wiki: decodeWikiCallDetail,
-} satisfies { [M in CallModule]: (value: unknown) => CallDetailByModule[M] | null | undefined };
+} satisfies { [M in CallModule]: (value: unknown, status: CallStatus) => CallDetailByModule[M] | null | undefined };
 
 export const callModules = Object.keys(callDetailDecoders) as CallModule[];
 
@@ -56,10 +56,10 @@ export function isCallModule(value: unknown): value is CallModule {
   return typeof value === 'string' && Object.hasOwn(callDetailDecoders, value);
 }
 
-export function decodeCallDetail<M extends CallModule>(module: M, value: unknown): CallDetailByModule[M] | undefined {
+export function decodeCallDetail<M extends CallModule>(module: M, value: unknown, status: CallStatus): CallDetailByModule[M] | undefined {
   if (!isCallModule(module)) return undefined;
   try {
-    return callDetailDecoders[module](value) as CallDetailByModule[M] | null | undefined ?? undefined;
+    return callDetailDecoders[module](value, status) as CallDetailByModule[M] | null | undefined ?? undefined;
   } catch {
     return undefined;
   }

@@ -1,6 +1,20 @@
 import { existsSync, readFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
+import { resolveStateDir } from "openclaw/plugin-sdk/state-paths";
 import { fileURLToPath } from "node:url";
+import type { MemoryPluginApi } from "./plugin-api.js";
+
+export function resolveOpenClawStateDir(api?: Pick<MemoryPluginApi, "runtime">): string {
+  return api?.runtime?.state?.resolveStateDir?.() ?? resolveStateDir();
+}
+
+export function getManagedMemoryOauthPath(): string | undefined {
+  const path = process.env.MATCHA_MEMORY_OAUTH_PATH;
+  if (path !== undefined && (!isAbsolute(path) || path.includes("\0"))) {
+    throw new Error("MATCHA_MEMORY_OAUTH_PATH must be an absolute file path");
+  }
+  return path;
+}
 
 export function getPluginPackageRoot(metaUrl: string): string {
   const moduleDir = dirname(fileURLToPath(metaUrl));

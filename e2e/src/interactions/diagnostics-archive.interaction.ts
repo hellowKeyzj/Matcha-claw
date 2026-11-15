@@ -1,10 +1,10 @@
 import { equals, not } from '@serenity-js/assertions';
 import { Duration, Interaction, Wait, notes } from '@serenity-js/core';
-import { Click, Value, isEnabled, isVisible } from '@serenity-js/web';
+import { Click, Text, Value, isEnabled, isVisible } from '@serenity-js/web';
 import { DiagnosticsArchive } from '../abilities/diagnostics-archive.ability.js';
 import { DiagnosticsArchivePage } from '../pages/diagnostics-archive.page.js';
 
-export const ExportFreshDiagnosticsArchive = () => Interaction.where('#actor saves and inspects only this run\'s local diagnostics export without reading its contents', async actor => {
+export const ExportFreshDiagnosticsArchive = () => Interaction.where('#actor saves and verifies only this run\'s diagnostics archive and exact native receipt', async actor => {
   const archive = actor.abilityTo(DiagnosticsArchive);
   const previousId = await actor.answer(DiagnosticsArchivePage.archiveId.isPresent())
     ? await actor.answer(Value.of(DiagnosticsArchivePage.archiveId)) : '';
@@ -13,9 +13,13 @@ export const ExportFreshDiagnosticsArchive = () => Interaction.where('#actor sav
     await archive.prepare();
     await Click.on(DiagnosticsArchivePage.export).performAs(actor);
     await Wait.upTo(Duration.ofSeconds(45)).until(DiagnosticsArchivePage.saved, isVisible()).performAs(actor);
+    const saved = await actor.answer(Text.of(DiagnosticsArchivePage.saved));
     await Wait.until(DiagnosticsArchivePage.export, isEnabled()).performAs(actor);
     await Wait.until(Value.of(DiagnosticsArchivePage.archiveId), not(equals(previousId))).performAs(actor);
-    await notes<{ diagnosticsArchiveSavedBytes: number }>().set('diagnosticsArchiveSavedBytes', await archive.savedBytes()).performAs(actor);
+    const bytes = await archive.inspectSaved(
+      await actor.answer(Value.of(DiagnosticsArchivePage.archiveId)), await actor.answer(Text.of(DiagnosticsArchivePage.metadata)), saved,
+    );
+    await notes().set('diagnosticsArchiveSavedBytes', bytes).set('diagnosticsArchiveSavedConfirmation', saved).performAs(actor);
   } catch (error) { failures.push(error); }
   finally {
     try { await archive.discard(); } catch (error) { failures.push(error); }

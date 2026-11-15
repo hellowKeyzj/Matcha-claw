@@ -188,7 +188,7 @@ export function registerHostEventBridge(deps: {
         emit('calls:resync', {});
         return;
       case 'organization.changed':
-        emit('team:changed', {});
+        emit('team:changed', event.change);
         return;
       case 'sessions.catalogChanged':
         emit('sessions:catalog-changed', { endpoint: event.endpoint });

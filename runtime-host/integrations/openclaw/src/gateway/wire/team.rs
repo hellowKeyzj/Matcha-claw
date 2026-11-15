@@ -78,6 +78,21 @@ pub(crate) fn agents_delete_request(
     )
 }
 
+pub(crate) fn removal_agent_delete_request(
+    request_id: String,
+    agent_id: &str,
+    workspace: &str,
+    journal_only: bool,
+) -> Result<RpcRequest, WireError> {
+    if !valid_string(agent_id) || !std::path::Path::new(workspace).is_absolute() {
+        return Err(WireError::InvalidAgentsDeleteRequest);
+    }
+    rpc_request(request_id, super::agents::AGENTS_DELETE_METHOD, Some(serde_json::json!({
+        "agentId": agent_id, "deleteFiles": true,
+        "teamRemoval": { "workspace": workspace, "journalOnly": journal_only },
+    }))).map_err(|_| WireError::InvalidAgentsDeleteRequest)
+}
+
 pub(crate) fn config_get_request(request_id: String) -> Result<RpcRequest, WireError> {
     if !valid_string(&request_id) {
         return Err(WireError::InvalidConfigGetRequest);

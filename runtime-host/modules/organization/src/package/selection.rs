@@ -61,6 +61,7 @@ impl fmt::Debug for TeamSkillSelectionId {
 /// Persistence stores only the canonical root necessary to re-open a previously
 /// authorized selection. Its serialized form is private to this Domain owner;
 /// Delivery continues to receive only `TeamSkillSelectionId`.
+#[derive(Clone)]
 pub struct TeamSkillSelectionResolver {
     path: PathBuf,
     selections: BTreeMap<TeamSkillSelectionId, TeamSkillPackageRoot>,
@@ -75,6 +76,52 @@ impl TeamSkillSelectionResolver {
             Err(_) => return Err(TeamSkillSelectionError::Unavailable),
         };
         Ok(Self { path, selections })
+    }
+
+    /// Rebind copied package roots and their path-derived identities without changing materialization facts.
+    pub fn relocate_storage(
+        path: impl AsRef<Path>,
+        directories: &[(&Path, &Path)],
+    ) -> Result<usize, TeamSkillSelectionError> {
+        let path = path.as_ref();
+        if !path.try_exists().map_err(|_| TeamSkillSelectionError::Unavailable)? {
+            return Ok(0);
+        }
+        let directory = platform::state_dir::CanonicalStateDir::open_existing(
+            path.parent().ok_or(TeamSkillSelectionError::Unavailable)?,
+        ).map_err(|_| TeamSkillSelectionError::Unavailable)?;
+        let file = directory.open_regular_file_readonly(
+            path.file_name().and_then(|name| name.to_str()).ok_or(TeamSkillSelectionError::Unavailable)?,
+        ).map_err(|_| TeamSkillSelectionError::Unavailable)?
+            .ok_or(TeamSkillSelectionError::Unavailable)?;
+        let selections = decode_registry(&std::io::read_to_string(file)
+            .map_err(|_| TeamSkillSelectionError::Unavailable)?)?;
+        let directories = directories.iter().filter_map(|(source, target)| {
+            fs::canonicalize(source).ok().map(|source| (source, *target))
+        }).collect::<Vec<_>>();
+        let mut relocated = BTreeMap::new();
+        let mut count = 0;
+        for (identity, root) in selections {
+            let replacement = directories.iter().find_map(|(source, target)| {
+                root.canonical_path().strip_prefix(source).ok().map(|relative| target.join(relative))
+            });
+            let (identity, root) = if let Some(replacement) = replacement {
+                platform::state_dir::CanonicalStateDir::open_existing(&replacement)
+                    .map_err(|_| TeamSkillSelectionError::Unavailable)?;
+                let replacement = TeamSkillPackageRoot::open(replacement).map_err(TeamSkillSelectionError::from)?;
+                count += usize::from(replacement != root);
+                (selection_id(&replacement), replacement)
+            } else {
+                (identity, root)
+            };
+            if relocated.insert(identity, root).is_some() {
+                return Err(TeamSkillSelectionError::Unavailable);
+            }
+        }
+        if count != 0 {
+            Self { path: path.to_owned(), selections: relocated }.persist()?;
+        }
+        Ok(count)
     }
 
     #[cfg(test)]
@@ -95,6 +142,13 @@ impl TeamSkillSelectionResolver {
         root: impl AsRef<Path>,
     ) -> Result<TeamSkillSelectionId, TeamSkillSelectionError> {
         let root = TeamSkillPackageRoot::open(root).map_err(TeamSkillSelectionError::from)?;
+        self.authorize_root(root)
+    }
+
+    pub(crate) fn authorize_root(
+        &mut self,
+        root: TeamSkillPackageRoot,
+    ) -> Result<TeamSkillSelectionId, TeamSkillSelectionError> {
         let selection_id = selection_id(&root);
         if self.selections.contains_key(&selection_id) {
             return Ok(selection_id);
@@ -120,13 +174,7 @@ impl TeamSkillSelectionResolver {
     }
 
     pub fn validate(&self, selection_id: &TeamSkillSelectionId) -> TeamSkillPackageValidation {
-        match self.read(selection_id) {
-            Ok(package) => TeamSkillPackageValidation::Valid {
-                package: TeamSkillPackageView::from_package(selection_id.clone(), &package),
-            },
-            Err(TeamSkillSelectionError::InvalidSelection) => TeamSkillPackageValidation::Invalid,
-            Err(TeamSkillSelectionError::Unavailable) => TeamSkillPackageValidation::Unavailable,
-        }
+        TeamSkillPackageValidation::from_package(selection_id.clone(), self.read(selection_id))
     }
 
     pub fn with_package<T>(
@@ -143,18 +191,7 @@ impl TeamSkillSelectionResolver {
         selection_id: &TeamSkillSelectionId,
         catalog: &TeamSkillDependencyCatalog,
     ) -> TeamSkillDependencyPlanResult {
-        let package = match self.read(selection_id) {
-            Ok(package) => package,
-            Err(TeamSkillSelectionError::InvalidSelection) => {
-                return TeamSkillDependencyPlanResult::Invalid;
-            }
-            Err(TeamSkillSelectionError::Unavailable) => {
-                return TeamSkillDependencyPlanResult::Unavailable;
-            }
-        };
-        TeamSkillDependencyPlanResult::Available {
-            plan: TeamSkillDependencyPlan::from_package(selection_id.clone(), &package, catalog),
-        }
+        TeamSkillDependencyPlanResult::from_package(selection_id.clone(), self.read(selection_id), catalog)
     }
 
     pub fn compile_team_skill_materialization(
@@ -259,17 +296,20 @@ impl TeamSkillSelectionResolver {
         }
     }
 
+    pub(crate) fn package_reader(
+        &self,
+        selection_id: &TeamSkillSelectionId,
+    ) -> Result<TeamSkillPackageReader, TeamSkillSelectionError> {
+        self.selections.get(selection_id).cloned()
+            .map(TeamSkillPackageReader::new)
+            .ok_or(TeamSkillSelectionError::Unavailable)
+    }
+
     fn read(
         &self,
         selection_id: &TeamSkillSelectionId,
     ) -> Result<TeamSkillPackage, TeamSkillSelectionError> {
-        let root = self
-            .selections
-            .get(selection_id)
-            .ok_or(TeamSkillSelectionError::Unavailable)?;
-        TeamSkillPackageReader::new(root.clone())
-            .read()
-            .map_err(TeamSkillSelectionError::from)
+        self.package_reader(selection_id)?.read().map_err(TeamSkillSelectionError::from)
     }
 }
 
@@ -450,12 +490,49 @@ impl fmt::Display for TeamSkillSelectionError {
 
 impl std::error::Error for TeamSkillSelectionError {}
 
+#[derive(Debug)]
+pub enum TeamSkillPackageInspection {
+    Available {
+        package: TeamSkillPackageView,
+        plan: TeamSkillDependencyPlan,
+    },
+    InvalidPackage,
+    PackageUnavailable,
+    DependenciesUnavailable,
+}
+
+pub(crate) fn inspect_read_package(
+    selection_id: TeamSkillSelectionId,
+    package: &TeamSkillPackage,
+    catalog: &TeamSkillDependencyCatalog,
+) -> TeamSkillPackageInspection {
+    TeamSkillPackageInspection::Available {
+        package: TeamSkillPackageView::from_package(selection_id.clone(), package),
+        plan: TeamSkillDependencyPlan::from_package(selection_id, package, catalog),
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", tag = "status")]
 pub enum TeamSkillPackageValidation {
     Valid { package: TeamSkillPackageView },
     Invalid,
     Unavailable,
+}
+
+impl TeamSkillPackageValidation {
+    pub(crate) fn from_package(
+        selection_id: TeamSkillSelectionId,
+        package: Result<TeamSkillPackage, TeamSkillSelectionError>,
+    ) -> Self {
+        match package {
+            Ok(package) => Self::Valid {
+                package: TeamSkillPackageView::from_package(selection_id, &package),
+            },
+            Err(TeamSkillSelectionError::InvalidSelection) => Self::Invalid,
+            Err(TeamSkillSelectionError::Unavailable) => Self::Unavailable,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -525,6 +602,22 @@ pub enum TeamSkillDependencyPlanResult {
     Unavailable,
 }
 
+impl TeamSkillDependencyPlanResult {
+    pub(crate) fn from_package(
+        selection_id: TeamSkillSelectionId,
+        package: Result<TeamSkillPackage, TeamSkillSelectionError>,
+        catalog: &TeamSkillDependencyCatalog,
+    ) -> Self {
+        match package {
+            Ok(package) => Self::Available {
+                plan: TeamSkillDependencyPlan::from_package(selection_id, &package, catalog),
+            },
+            Err(TeamSkillSelectionError::InvalidSelection) => Self::Invalid,
+            Err(TeamSkillSelectionError::Unavailable) => Self::Unavailable,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamSkillDependencyPlan {
@@ -536,7 +629,7 @@ pub struct TeamSkillDependencyPlan {
 }
 
 impl TeamSkillDependencyPlan {
-    fn from_package(
+    pub(crate) fn from_package(
         selection_id: TeamSkillSelectionId,
         package: &TeamSkillPackage,
         catalog: &TeamSkillDependencyCatalog,

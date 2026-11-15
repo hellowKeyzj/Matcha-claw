@@ -15,9 +15,223 @@ Var /GLOBAL matchaclawRollbackDir
   ; Show install details by default so users can see what stage is running.
   ShowInstDetails show
   ShowUninstDetails show
+
+  !ifndef BUILD_UNINSTALLER
+    ; Defer UAC macro expansion until electron-builder registers the plugin path.
+    ; $0/$1 are the action/root; $2/$3 return the exit code/root.
+    Function MatchaClawStorageSetup
+      ${if} ${UAC_IsInnerInstance}
+        !insertmacro UAC_AsUser_Call Function MatchaClawStorageSetupAsUser ${UAC_SYNCREGISTERS}|${UAC_SYNCINSTDIR}
+      ${else}
+        Call MatchaClawStorageSetupAsUser
+      ${endIf}
+    FunctionEnd
+  !endif
 !macroend
 
 !ifndef BUILD_UNINSTALLER
+!include "UAC.nsh"
+!include "nsDialogs.nsh"
+!include "StrFunc.nsh"
+${StrStr}
+
+Var matchaclawStorageRoot
+Var matchaclawStorageInput
+Var matchaclawStorageDialog
+
+!macro matchaclawStorageEnglish LANGUAGE_ID
+LangString matchaclawStorageTitle ${LANGUAGE_ID} "MatchaClaw data folder"
+LangString matchaclawStorageSubtitle ${LANGUAGE_ID} "Choose where MatchaClaw stores your data."
+LangString matchaclawStorageHelp ${LANGUAGE_ID} "Choose an empty folder outside the application installation folder."
+LangString matchaclawStorageLabel ${LANGUAGE_ID} "&Data folder:"
+LangString matchaclawStorageBrowse ${LANGUAGE_ID} "&Browse..."
+LangString matchaclawStorageError ${LANGUAGE_ID} "Unable to prepare the data folder. Check the folder, drive, permissions and storage.json. Existing data has not been reset."
+!macroend
+!insertmacro matchaclawStorageEnglish 1033
+; Other installer languages use English, matching electron-builder's message fallback.
+!insertmacro matchaclawStorageEnglish 1031
+!insertmacro matchaclawStorageEnglish 1036
+!insertmacro matchaclawStorageEnglish 3082
+!insertmacro matchaclawStorageEnglish 1028
+!insertmacro matchaclawStorageEnglish 1042
+!insertmacro matchaclawStorageEnglish 1040
+!insertmacro matchaclawStorageEnglish 1043
+!insertmacro matchaclawStorageEnglish 1030
+!insertmacro matchaclawStorageEnglish 1053
+!insertmacro matchaclawStorageEnglish 1044
+!insertmacro matchaclawStorageEnglish 1035
+!insertmacro matchaclawStorageEnglish 2070
+!insertmacro matchaclawStorageEnglish 1046
+!insertmacro matchaclawStorageEnglish 1045
+!insertmacro matchaclawStorageEnglish 1058
+!insertmacro matchaclawStorageEnglish 1029
+!insertmacro matchaclawStorageEnglish 1051
+!insertmacro matchaclawStorageEnglish 1038
+!insertmacro matchaclawStorageEnglish 1025
+!insertmacro matchaclawStorageEnglish 1055
+!insertmacro matchaclawStorageEnglish 1054
+!insertmacro matchaclawStorageEnglish 1066
+LangString matchaclawStorageTitle 2052 "MatchaClaw 数据目录"
+LangString matchaclawStorageSubtitle 2052 "选择 MatchaClaw 存储数据的位置。"
+LangString matchaclawStorageHelp 2052 "请选择应用安装目录以外的空目录。"
+LangString matchaclawStorageLabel 2052 "数据目录(&D)："
+LangString matchaclawStorageBrowse 2052 "浏览(&B)..."
+LangString matchaclawStorageError 2052 "无法准备数据目录。请检查目录、磁盘、访问权限和 storage.json；现有数据未被重置。"
+LangString matchaclawStorageTitle 1041 "MatchaClaw のデータフォルダー"
+LangString matchaclawStorageSubtitle 1041 "MatchaClaw のデータの保存先を選択してください。"
+LangString matchaclawStorageHelp 1041 "アプリのインストール先以外の空のフォルダーを選択してください。"
+LangString matchaclawStorageLabel 1041 "データフォルダー(&D):"
+LangString matchaclawStorageBrowse 1041 "参照(&B)..."
+LangString matchaclawStorageError 1041 "データフォルダーを準備できません。フォルダー、ドライブ、アクセス権、storage.json を確認してください。既存のデータはリセットされていません。"
+LangString matchaclawStorageTitle 1049 "Папка данных MatchaClaw"
+LangString matchaclawStorageSubtitle 1049 "Выберите, где MatchaClaw будет хранить ваши данные."
+LangString matchaclawStorageHelp 1049 "Выберите пустую папку вне каталога установки приложения."
+LangString matchaclawStorageLabel 1049 "Папка &данных:"
+LangString matchaclawStorageBrowse 1049 "&Обзор..."
+LangString matchaclawStorageError 1049 "Не удалось подготовить папку данных. Проверьте папку, диск, права доступа и storage.json. Существующие данные не сброшены."
+
+Function MatchaClawStorageSetupAsUser
+  StrCpy $2 1
+  StrCpy $3 ""
+  ; Environment APPDATA belongs to this user; $APPDATA can mean ProgramData.
+  ReadEnvStr $4 "APPDATA"
+  ${if} $4 == ""
+    Return
+  ${endIf}
+  StrCpy $4 "$4\matchaclaw"
+
+  ${if} $0 == "inspect"
+    ; Keep Unicode paths out of nsExec's code-page-dependent stdout conversion.
+    InitPluginsDir
+    ClearErrors
+    GetTempFileName $5 "$PLUGINSDIR"
+    IfErrors _matchaclaw_storage_return
+    Delete "$5"
+    IfErrors _matchaclaw_storage_return
+    nsExec::ExecToStack '"$INSTDIR\resources\bin\bun.exe" "$INSTDIR\resources\storage\setup.cjs" inspect --bootstrap "$4" --install "$INSTDIR\." --output "$5"'
+    Pop $2
+    Pop $7
+    ${if} $2 == 0
+    ${orIf} $2 == 10
+    ${orIf} $2 == 20
+      ClearErrors
+      FileOpen $6 "$5" r
+      ${if} ${Errors}
+        StrCpy $2 1
+      ${else}
+        FileReadUTF16LE $6 $3
+        FileReadUTF16LE $6 $7
+        FileClose $6
+        ${if} $3 == ""
+        ${orIf} $7 != ""
+          StrCpy $2 1
+          StrCpy $3 ""
+        ${endIf}
+      ${endIf}
+    ${endIf}
+    Delete "$5"
+  ${else}
+    ${if} $1 == ""
+      nsExec::ExecToStack '"$INSTDIR\resources\bin\bun.exe" "$INSTDIR\resources\storage\setup.cjs" apply --bootstrap "$4" --install "$INSTDIR\."'
+    ${else}
+      ; A quote is not a Windows path character and must not become a CLI flag.
+      ${StrStr} $7 $1 '$\"'
+      ${if} $7 != ""
+        Return
+      ${endIf}
+      nsExec::ExecToStack '"$INSTDIR\resources\bin\bun.exe" "$INSTDIR\resources\storage\setup.cjs" apply --bootstrap "$4" --install "$INSTDIR\." --root "$1\."'
+    ${endIf}
+    Pop $2
+    Pop $7
+  ${endIf}
+  _matchaclaw_storage_return:
+FunctionEnd
+
+Function MatchaClawStorageSetupFailed
+  MessageBox MB_OK|MB_ICONSTOP "$(matchaclawStorageError)" /SD IDOK
+  SetErrorLevel 2
+  Quit
+FunctionEnd
+
+!macro customFinishPage
+Function MatchaClawStoragePageCreate
+  StrCpy $0 "inspect"
+  StrCpy $1 ""
+  Call MatchaClawStorageSetup
+  ${if} $2 == 0
+    Abort
+  ${elseIf} $2 == 10
+    StrCpy $0 "apply"
+    Call MatchaClawStorageSetup
+    ${if} $2 != 0
+      Call MatchaClawStorageSetupFailed
+    ${endIf}
+    Abort
+  ${elseIf} $2 != 20
+    Call MatchaClawStorageSetupFailed
+  ${endIf}
+  StrCpy $matchaclawStorageRoot $3
+  !insertmacro MUI_HEADER_TEXT "$(matchaclawStorageTitle)" "$(matchaclawStorageSubtitle)"
+  nsDialogs::Create 1018
+  Pop $matchaclawStorageDialog
+  ${if} $matchaclawStorageDialog == error
+    Call MatchaClawStorageSetupFailed
+  ${endIf}
+  ${NSD_CreateLabel} 0u 0u 100% 26u "$(matchaclawStorageHelp)"
+  Pop $0
+  ${NSD_CreateLabel} 0u 34u 100% 12u "$(matchaclawStorageLabel)"
+  Pop $0
+  ${NSD_CreateDirRequest} 0u 50u 220u 14u "$matchaclawStorageRoot"
+  Pop $matchaclawStorageInput
+  ${NSD_CreateBrowseButton} 226u 49u 74u 16u "$(matchaclawStorageBrowse)"
+  Pop $0
+  ${NSD_OnClick} $0 MatchaClawStorageBrowse
+  SendMessage $mui.Button.Next ${WM_SETTEXT} 0 "STR:$(^NextBtn)"
+  EnableWindow $mui.Button.Cancel 1
+  nsDialogs::Show
+FunctionEnd
+
+Function MatchaClawStorageBrowse
+  Pop $0
+  ${NSD_GetText} $matchaclawStorageInput $0
+  nsDialogs::SelectFolderDialog "$(matchaclawStorageTitle)" "$0"
+  Pop $0
+  ${if} $0 != error
+    ${NSD_SetText} $matchaclawStorageInput $0
+  ${endIf}
+FunctionEnd
+
+Function MatchaClawStoragePageLeave
+  ${NSD_GetText} $matchaclawStorageInput $matchaclawStorageRoot
+  ${if} $matchaclawStorageRoot != ""
+    StrCpy $0 "apply"
+    StrCpy $1 $matchaclawStorageRoot
+    Call MatchaClawStorageSetup
+    ${if} $2 == 0
+      Return
+    ${endIf}
+  ${endIf}
+  MessageBox MB_OK|MB_ICONEXCLAMATION "$(matchaclawStorageError)"
+  Abort
+FunctionEnd
+
+  Page custom MatchaClawStoragePageCreate MatchaClawStoragePageLeave
+  ; Preserve electron-builder's normal Finish-page launch behavior.
+  !ifndef HIDE_RUN_AFTER_FINISH
+    Function StartApp
+      ${if} ${isUpdated}
+        StrCpy $1 "--updated"
+      ${else}
+        StrCpy $1 ""
+      ${endif}
+      ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" "$1"
+    FunctionEnd
+    !define MUI_FINISHPAGE_RUN
+    !define MUI_FINISHPAGE_RUN_FUNCTION "StartApp"
+  !endif
+  !insertmacro MUI_PAGE_FINISH
+!macroend
+
 Function MatchaClawMoveLegacyInstallDir
   Exch $R6
 
@@ -256,6 +470,16 @@ FunctionEnd
 !macroend
 
 !macro customInstall
+  ${if} ${Silent}
+  ${orIf} ${isUpdated}
+    StrCpy $0 "apply"
+    StrCpy $1 ""
+    Call MatchaClawStorageSetup
+    ${if} $2 != 0
+      Call MatchaClawStorageSetupFailed
+    ${endIf}
+  ${endIf}
+
   ; Now that new files and current-hive registry entries have been written, remove
   ; stale entries from the opposite install scope.
   DetailPrint "Clearing stale MatchaClaw registry entries from the opposite install scope..."
@@ -352,6 +576,11 @@ FunctionEnd
 
   _cu_pathDone:
 
+  ; Configured storage is independent of the application installation.
+  IfFileExists "$APPDATA\matchaclaw\storage.json" _cu_skipRemove 0
+  ReadEnvStr $R4 "APPDATA"
+  IfFileExists "$R4\matchaclaw\storage.json" _cu_skipRemove 0
+
   ; Ask user if they want to remove AppData (preserves .openclaw)
   MessageBox MB_YESNO|MB_ICONQUESTION \
     "Do you want to remove MatchaClaw application data?$\r$\n$\r$\nThis will delete:$\r$\n  • AppData\Local\MatchaClaw (local app data)$\r$\n  • AppData\Roaming\MatchaClaw (roaming app data)$\r$\n$\r$\nYour .openclaw folder (configuration & skills) will be preserved.$\r$\nSelect 'No' to keep all data for future reinstallation." \
@@ -419,6 +648,7 @@ FunctionEnd
     StrCmp $R3 $PROFILE _cu_enumNext
 
     ; NOTE: .openclaw directory is intentionally preserved for all users
+    IfFileExists "$R3\AppData\Roaming\MatchaClaw\storage.json" _cu_enumNext 0
     RMDir /r "$R3\AppData\Local\MatchaClaw"
     RMDir /r "$R3\AppData\Roaming\MatchaClaw"
 

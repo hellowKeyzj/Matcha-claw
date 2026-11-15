@@ -2,6 +2,7 @@ use std::{path::PathBuf, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey};
+use organization::TeamMcpInvocation;
 use platform::mcp::{ToolCallError, ToolCallOutcome};
 use serde_json::{Map, Value, json};
 use zeroize::{Zeroize, Zeroizing};
@@ -29,6 +30,25 @@ impl Client {
         name: &str,
         arguments: &Map<String, Value>,
     ) -> ToolCallOutcome {
+        let body = serde_json::to_vec(&json!({ "name": name, "arguments": arguments }))
+            .map_err(|_| ToolCallError::Internal)?;
+        self.send(family, name, body).await
+    }
+
+    pub(super) async fn call_team(
+        &self,
+        name: &str,
+        arguments: &Map<String, Value>,
+        invocation: TeamMcpInvocation,
+    ) -> ToolCallOutcome {
+        let body = serde_json::to_vec(&json!({
+            "name": name, "arguments": arguments, "invocation": invocation,
+        }))
+        .map_err(|_| ToolCallError::Internal)?;
+        self.send(Family::Team, name, body).await
+    }
+
+    async fn send(&self, family: Family, name: &str, body: Vec<u8>) -> ToolCallOutcome {
         let mut metadata = discovery::read(&self.state_dir).map_err(|_| ToolCallError::Internal)?;
         let key = URL_SAFE_NO_PAD.decode(&metadata.signing_key);
         metadata.signing_key.zeroize();
@@ -38,8 +58,6 @@ impl Client {
             .try_into()
             .map_err(|_| ToolCallError::Internal)?;
         let signing_key = SigningKey::from_bytes(key);
-        let body = serde_json::to_vec(&json!({ "name": name, "arguments": arguments }))
-            .map_err(|_| ToolCallError::Internal)?;
         if matches!(family, Family::Team | Family::Maintenance) && body.len() > MAX_BYTES {
             return Err(ToolCallError::InvalidParams);
         }

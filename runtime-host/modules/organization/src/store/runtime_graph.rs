@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 
 use crate::{
-    ActivityKind, ActivityPhase, DeliveryId, DeliveryPhase, EdgeAction,
+    ActivityId, ActivityKind, ActivityPhase, Delivery, DeliveryId, DeliveryPhase, EdgeAction,
     GraphPatchOperation, GraphRunFacts, GraphRunId, GraphRunLifecycleState, NodeExecutionId,
     NodeId, NodeKind, OrganizationFacts, OrganizationStore, RunStartGate, StoreFault,
     TeamGraphPatchDraft, TeamId, run::event::OpaqueId,
@@ -55,7 +55,7 @@ impl OrganizationStore {
         scope: &TeamRunExecutionScope,
     ) -> Result<Value, StoreFault> {
         self.read_locked(|facts| {
-            let run = execution_run(facts, scope)?;
+            let (run, _) = execution_run(facts, scope)?;
             let definition = run.graph().definition();
             let nodes = definition
                 .nodes()
@@ -70,8 +70,10 @@ impl OrganizationStore {
                         NodeKind::Join => "join",
                         NodeKind::End => "end",
                     };
-                    let mut value =
-                        json!({"nodeId": node.id().as_str(), "kind": kind, "title": node.title()});
+                    let mut value = json!({
+                        "nodeId": node.id().as_str(), "kind": kind, "title": node.title(),
+                        "reworkLimits": node.rework_limits(),
+                    });
                     if let Some((role, prompt)) = node
                         .work_assignment()
                         .map(|work| (work.role_id(), work.prompt()))
@@ -119,7 +121,7 @@ impl OrganizationStore {
         patch: RuntimePromptPatch,
     ) -> Result<Value, StoreFault> {
         self.transact(|facts| {
-            let run = execution_run(facts, scope)?;
+            let (run, _) = execution_run(facts, scope)?;
             let definition = run.graph().definition();
             let mut operations = Vec::with_capacity(patch.operations.len());
             for operation in patch.operations {
@@ -172,7 +174,10 @@ impl OrganizationStore {
                         RuntimeGraphError::StaleGraphVersion,
                     ));
                 }
-                let graph_patch = draft.resolve(definition, run.runtime().map_or(&[], |runtime| runtime.bindings()))?;
+                let graph_patch = draft.resolve(
+                    definition,
+                    run.runtime().map_or(&[], |runtime| runtime.bindings()),
+                )?;
                 facts.team_graph_patch(command, &graph_patch)?;
                 false
             };
@@ -193,6 +198,25 @@ impl OrganizationStore {
 fn execution_run<'a>(
     facts: &'a OrganizationFacts,
     scope: &TeamRunExecutionScope,
+) -> Result<(&'a GraphRunFacts, &'a Delivery), StoreFault> {
+    active_run(facts, scope)?;
+    let inactive = || StoreFault::RuntimeGraph(RuntimeGraphError::ExecutionInactive);
+    let mut candidates = facts
+        .activities_for_run(scope.run_id.as_str())
+        .filter_map(|activity| {
+            let delivery_id = DeliveryId::new(activity.facts().activity_id.as_str()).ok()?;
+            execution_delivery(facts, scope, &delivery_id).ok()
+        });
+    let candidate = candidates.next().ok_or_else(inactive)?;
+    if candidates.next().is_some() {
+        return Err(inactive());
+    }
+    Ok(candidate)
+}
+
+fn active_run<'a>(
+    facts: &'a OrganizationFacts,
+    scope: &TeamRunExecutionScope,
 ) -> Result<&'a GraphRunFacts, StoreFault> {
     let run = facts
         .run(&scope.run_id)
@@ -208,6 +232,15 @@ fn execution_run<'a>(
     {
         return Err(StoreFault::RuntimeGraph(RuntimeGraphError::RunInactive));
     }
+    Ok(run)
+}
+
+pub(super) fn execution_delivery<'a>(
+    facts: &'a OrganizationFacts,
+    scope: &TeamRunExecutionScope,
+    delivery_id: &DeliveryId,
+) -> Result<(&'a GraphRunFacts, &'a Delivery), StoreFault> {
+    let run = active_run(facts, scope)?;
     let inactive = || StoreFault::RuntimeGraph(RuntimeGraphError::ExecutionInactive);
     let current = run
         .graph()
@@ -216,16 +249,15 @@ fn execution_run<'a>(
     if current.fence().node_execution_id() != &scope.node_execution_id {
         return Err(inactive());
     }
-    let activity_key = crate::run::scheduler::activity_idempotency_key(&scope.run_id, current.fence());
+    let activity_id = ActivityId::new(delivery_id.as_str()).map_err(|_| inactive())?;
     let activity = facts
         .activities()
-        .activity_by_idempotency_key(scope.run_id.as_str(), &activity_key)
+        .activity(&activity_id)
         .ok_or_else(inactive)?;
     let request = activity.facts();
-    let delivery_id = DeliveryId::new(request.activity_id.as_str()).map_err(|_| inactive())?;
     let delivery = facts
         .deliveries()
-        .delivery(&delivery_id)
+        .delivery(delivery_id)
         .ok_or_else(inactive)?;
     let ActivityKind::AgentTask {
         task_id,
@@ -243,6 +275,7 @@ fn execution_run<'a>(
         || request.node_id != scope.node_id
         || target.node_id != request.node_id.as_str()
         || target.node_execution_id != scope.node_execution_id.as_str()
+        || request.node_execution_id != scope.node_execution_id
         || request.fence.node_execution_id() != &scope.node_execution_id
         || current.fence() != &request.fence
         || !matches!(current.node_kind(), NodeKind::Work | NodeKind::Review)
@@ -250,6 +283,7 @@ fn execution_run<'a>(
         || target.task_id != *task_id
         || target.role_id != *role_id
         || target.session_ref != *session_ref
+        || target.idempotency_key != request.idempotency_key
         || target.message != *prompt
         || !matches!(
             activity.phase(),
@@ -262,5 +296,5 @@ fn execution_run<'a>(
     {
         return Err(inactive());
     }
-    Ok(run)
+    Ok((run, delivery))
 }

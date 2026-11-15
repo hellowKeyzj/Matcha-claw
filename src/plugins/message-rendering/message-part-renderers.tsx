@@ -44,7 +44,7 @@ export function ThinkingPart({ segment, itemKey, sessionIdentity, isStreaming, s
   );
 }
 
-export function ToolPart({ segment, toolSlot, collapseVersion, toolSessionIdentity, toolIsImmutable, disclosure, latestBrowserTools, onOpenToolSurface, onRuntimeSendMessage, onRuntimeOpenLink }: MessagePartProps) {
+export function ToolPart({ segment, toolSlot, collapseVersion, toolSessionIdentity, toolIsImmutable, disclosure, latestBrowserTools, onOpenToolSurface, onRuntimeSendMessage, onRuntimeOpenLink, onRefreshMediaTask }: MessagePartProps) {
   if (segment.kind !== 'tool') return null;
   const tool = segment.tool;
   const result = tool.result;
@@ -82,21 +82,24 @@ export function ToolPart({ segment, toolSlot, collapseVersion, toolSessionIdenti
           onOpenToolSurface={onOpenToolSurface}
           onRuntimeSendMessage={toolSessionIdentity ? onRuntimeSendMessage : undefined}
           onRuntimeOpenLink={toolSessionIdentity ? onRuntimeOpenLink : undefined}
+          onRefreshMediaTask={toolSessionIdentity ? onRefreshMediaTask : undefined}
         />
       ) : null}
     </div>
   );
 }
 
-export function TextPart({ segment, itemKey, createdAt, renderText, attachedFiles, isStreaming, sessionIdentity, endpointSessionId, onBodyClick, onOpenFile }: MessagePartProps) {
+export function TextPart({ segment, itemKey, createdAt, renderText, tagView, projectText, attachedFiles, isStreaming, sessionIdentity, endpointSessionId, onBodyClick, onOpenFile }: MessagePartProps) {
   if (segment.kind !== 'message') return null;
   const text = renderText ?? segment.text;
-  if (!segment.largeText && !text.trim()) return null;
+  if (!segment.largeText && !tagView?.visible && !text.trim()) return null;
   return (
     <AssistantMessageBody
       itemKey={`${itemKey}:segment:${segment.key}`}
       createdAt={createdAt}
-      text={text}
+      text={segment.largeText ? segment.text : text}
+      tagView={tagView}
+      projectText={projectText}
       attachedFiles={attachedFiles}
       isStreaming={isStreaming}
       largeText={segment.largeText}

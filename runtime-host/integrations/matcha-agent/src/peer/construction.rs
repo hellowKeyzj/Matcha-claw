@@ -15,6 +15,7 @@ use crate::{
     client::Client,
     lifecycle::{
         launch::{LaunchError, LaunchFactory, LaunchInput},
+        logs::MatchaLifecycleLogBuffer,
         output::StartupDiagnosticCategory,
         readiness::AppServerReadiness,
         recovery::StartupRecovery,
@@ -107,10 +108,14 @@ impl MatchaPeerFactory {
 
     pub fn build(self) -> MatchaPeer {
         let native = Client::new(self.endpoint, self.secret);
+        let lifecycle_logs = MatchaLifecycleLogBuffer::new();
         let report_diagnostic = self.report_diagnostic;
-        let stdio_activation = MatchaStdioActivation::new(Arc::new(move |diagnostic| {
-            report_diagnostic(diagnostic.category());
-        }));
+        let stdio_activation = MatchaStdioActivation::with_log_buffer(
+            Arc::new(move |diagnostic| {
+                report_diagnostic(diagnostic.category());
+            }),
+            lifecycle_logs.clone(),
+        );
         let readiness = AppServerReadiness::new(native.clone());
         let graceful_stop = MatchaGracefulStop::new(native.clone());
 
@@ -136,6 +141,7 @@ impl MatchaPeerFactory {
             self.working_directory,
             native,
             self.search,
+            lifecycle_logs,
         )
     }
 }

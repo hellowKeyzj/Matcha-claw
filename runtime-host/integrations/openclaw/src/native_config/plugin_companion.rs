@@ -222,30 +222,16 @@ impl ManifestSkillEffect {
 pub struct CompanionSkillEffect {
     state_dir: CanonicalStateDir,
     intent: CompanionSkillIntent,
-    pending_entries: Option<SkillEntryStates>,
 }
 
 impl CompanionSkillEffect {
     pub fn new(state_dir: CanonicalStateDir, intent: CompanionSkillIntent) -> Self {
-        Self { state_dir, intent, pending_entries: None }
-    }
-
-    pub(crate) fn pending(mut self, entries: SkillEntryStates) -> Self {
-        self.pending_entries = Some(entries);
-        self
+        Self { state_dir, intent }
     }
 
     pub fn apply(self, source_root: &Path) -> Result<CompanionSkillOutcome, CompanionSkillError> {
         install_companion_skills(&self.state_dir, &self.intent, source_root)?;
-        let config_changed = if let Some(entries) = &self.pending_entries {
-            apply_pending_config_state(&self.state_dir, entries, &self.intent.slugs, &self.intent.plugin_id, self.intent.enabled)
-                .map_err(|error| match error {
-                    OpenClawConfigStoreError::CommittedButNotDurable => CompanionSkillError::ConfigNotDurable,
-                    _ => CompanionSkillError::ConfigStore,
-                })?
-        } else {
-            apply_config_state(&self.state_dir, &self.intent)?
-        };
+        let config_changed = apply_config_state(&self.state_dir, &self.intent)?;
         Ok(CompanionSkillOutcome {
             plugin_id: self.intent.plugin_id,
             slugs: self.intent.slugs,
@@ -437,23 +423,6 @@ pub(super) fn apply_pending_skill_entries(
     Ok(apply_skill_entries(document, &eligible, enabled))
 }
 
-fn apply_pending_config_state(
-    state_dir: &CanonicalStateDir,
-    entries: &SkillEntryStates,
-    slugs: &[String],
-    plugin_id: &str,
-    enabled: bool,
-) -> Result<bool, OpenClawConfigStoreError> {
-    OpenClawConfigStore::new(state_dir.clone()).try_update_private_document(|document| {
-        Ok(if super::plugins::plugin_enabled(document, plugin_id) == enabled
-            && apply_pending_skill_entries(document, slugs, enabled, entries)? {
-            OpenClawConfigMutation::changed()
-        } else {
-            OpenClawConfigMutation::unchanged()
-        })
-    }).map(|update| update.changed)
-}
-
 fn apply_skill_entries(
     document: &mut OpenClawConfigDocument,
     slugs: &[String],
@@ -614,7 +583,7 @@ fn has_regular_skill_file(directory: &Path) -> Result<bool, ManifestSkillError> 
     Ok(metadata.is_file())
 }
 
-fn install_companion_skills(
+pub(super) fn install_companion_skills(
     state_dir: &CanonicalStateDir,
     intent: &CompanionSkillIntent,
     source_root: &Path,

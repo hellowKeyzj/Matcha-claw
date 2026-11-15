@@ -6,8 +6,8 @@
 import { Type } from "@sinclair/typebox";
 import type { MemoryPluginApi as OpenClawPluginApi } from "./plugin-api.js";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { resolveOpenClawStateDir } from "./runtime-paths.js";
 import type { MemoryRetriever, RetrievalResult } from "./retriever.js";
 import type { MemoryEntry, MemoryStore } from "./store.js";
 import { isNoise, ENVELOPE_NOISE_PATTERNS } from "./noise-filter.js";
@@ -251,12 +251,12 @@ async function resolveMemoryId(
   };
 }
 
-function resolveWorkspaceDir(toolCtx: unknown, fallback?: string): string {
+function resolveWorkspaceDir(toolCtx: unknown, fallback: string | undefined, api: OpenClawPluginApi): string {
   const runtime = toolCtx as Record<string, unknown> | undefined;
   const runtimePath = typeof runtime?.workspaceDir === "string" ? runtime.workspaceDir.trim() : "";
   if (runtimePath) return runtimePath;
   if (fallback && fallback.trim()) return fallback;
-  return join(homedir(), ".openclaw", "workspace");
+  return join(resolveOpenClawStateDir(api), "workspace");
 }
 
 function escapeRegExp(input: string): string {
@@ -297,7 +297,7 @@ export function registerSelfImprovementLogTool(api: OpenClawPluginApi, context: 
           priority?: string;
         };
         try {
-          const workspaceDir = resolveWorkspaceDir(toolCtx, context.workspaceDir);
+          const workspaceDir = resolveWorkspaceDir(toolCtx, context.workspaceDir, api);
           const result = await appendSelfImprovementEntry({
             baseDir: workspaceDir,
             type,
@@ -385,7 +385,7 @@ export function registerSelfImprovementExtractSkillTool(api: OpenClawPluginApi, 
             };
           }
 
-          const workspaceDir = resolveWorkspaceDir(toolCtx, context.workspaceDir);
+          const workspaceDir = resolveWorkspaceDir(toolCtx, context.workspaceDir, api);
           await ensureSelfImprovementLearningFiles(workspaceDir);
           const learningsPath = join(workspaceDir, ".learnings", sourceFile);
           const learningBody = await readFile(learningsPath, "utf-8");
@@ -480,7 +480,7 @@ export function registerSelfImprovementReviewTool(api: OpenClawPluginApi, contex
       parameters: Type.Object({}),
       async execute() {
         try {
-          const workspaceDir = resolveWorkspaceDir(toolCtx, context.workspaceDir);
+          const workspaceDir = resolveWorkspaceDir(toolCtx, context.workspaceDir, api);
           await ensureSelfImprovementLearningFiles(workspaceDir);
           const learningsDir = join(workspaceDir, ".learnings");
           const files = ["LEARNINGS.md", "ERRORS.md"] as const;

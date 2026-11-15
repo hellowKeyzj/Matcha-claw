@@ -8,6 +8,7 @@ use std::{
 };
 
 use skills_module::{
+    bundle,
     install::{Command as SkillInstallCommand, Outcome as SkillInstallOutcome},
     management::{Command as SkillManagementCommand, Outcome as SkillManagementOutcome},
 };
@@ -297,7 +298,7 @@ impl OpenClawSkillProvider {
             }
             skills_module::management::Command::ImportBundle { bundle } => {
                 SkillManagementOutcome::Import(map_import(
-                    self.skill_bundles().import(vec![to_native_bundle(bundle)]),
+                    self.skill_bundles().import(vec![bundle]),
                 ))
             }
             skills_module::management::Command::Readme {
@@ -466,37 +467,22 @@ impl OpenClawSkillProvider {
         }
     }
 
-    pub async fn bundles(
-        &self,
-        command: skills_module::bundle::Command,
-    ) -> skills_module::bundle::Outcome {
+    pub async fn bundles(&self, command: bundle::Command) -> bundle::Outcome {
         let store = self.skill_bundles();
         tokio::task::spawn_blocking(move || match command {
-            skills_module::bundle::Command::Export { skill_keys } => store
-                .export(skill_keys)
-                .map(|bundles| {
-                    skills_module::bundle::Outcome::Exported(
-                        bundles.into_iter().map(from_native_bundle).collect(),
-                    )
-                })
-                .map_err(map_bundle_error)
-                .unwrap_or_else(|_| skills_module::bundle::Outcome::Unknown),
-            skills_module::bundle::Command::Import { bundles } => {
-                match store.import(bundles.into_iter().map(to_native_bundle).collect()) {
-                    native_bundle::ImportOutcome::Accepted => {
-                        skills_module::bundle::Outcome::Accepted
-                    }
-                    native_bundle::ImportOutcome::Rejected => {
-                        skills_module::bundle::Outcome::Rejected
-                    }
-                    native_bundle::ImportOutcome::Unknown => {
-                        skills_module::bundle::Outcome::Unknown
-                    }
-                }
-            }
+            bundle::Command::Export { skill_keys } => match store.export(skill_keys) {
+                Ok(bundles) => bundle::Outcome::Exported(bundles),
+                Err(native_bundle::BundleError::Rejected) => bundle::Outcome::Rejected,
+                Err(native_bundle::BundleError::Unknown) => bundle::Outcome::Unknown,
+            },
+            bundle::Command::Import { bundles } => match store.import(bundles) {
+                native_bundle::ImportOutcome::Accepted => bundle::Outcome::Accepted,
+                native_bundle::ImportOutcome::Rejected => bundle::Outcome::Rejected,
+                native_bundle::ImportOutcome::Unknown => bundle::Outcome::Unknown,
+            },
         })
         .await
-        .unwrap_or(skills_module::bundle::Outcome::Unknown)
+        .unwrap_or(bundle::Outcome::Unknown)
     }
 
     async fn skill_status_catalog(&self) -> Result<SkillStatusCatalog, SkillStatusCatalogError> {
@@ -932,41 +918,4 @@ fn map_readme_error(v: native_readme::SkillReadmeError) -> skills_module::manage
         }
         native_readme::SkillReadmeError::Unknown => skills_module::management::ReadmeError::Unknown,
     }
-}
-
-fn map_bundle_error(v: native_bundle::BundleError) -> skills_module::management::BundleError {
-    match v {
-        native_bundle::BundleError::Rejected => skills_module::management::BundleError::Rejected,
-        native_bundle::BundleError::Unknown => skills_module::management::BundleError::Unknown,
-    }
-}
-
-fn to_native_bundle(bundle: skills_module::bundle::Bundle) -> native_bundle::SkillBundle {
-    native_bundle::SkillBundle::try_new(
-        bundle.skill_key().into(),
-        bundle
-            .files()
-            .iter()
-            .map(|f| {
-                native_bundle::SkillBundleFile::try_new(f.path().into(), f.content().into())
-                    .expect("validated bundle file")
-            })
-            .collect(),
-    )
-    .expect("validated bundle")
-}
-
-fn from_native_bundle(bundle: native_bundle::SkillBundle) -> skills_module::bundle::Bundle {
-    skills_module::bundle::Bundle::try_new(
-        bundle.skill_key().into(),
-        bundle
-            .files()
-            .iter()
-            .map(|f| {
-                skills_module::bundle::BundleFile::try_new(f.path().into(), f.content().into())
-                    .expect("native bundle is validated")
-            })
-            .collect(),
-    )
-    .expect("native bundle is validated")
 }

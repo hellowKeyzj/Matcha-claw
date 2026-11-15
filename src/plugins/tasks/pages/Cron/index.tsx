@@ -46,7 +46,7 @@ import {
   TaskCenterSurface,
   TaskCenterToolbar,
 } from '@/plugins/tasks/components/task-center/surface';
-import { useCronStore } from '@/plugins/tasks/stores/cron';
+import { initCronEvents, useCronStore } from '@/plugins/tasks/stores/cron';
 import { isRuntimeEndpointReady, isRuntimeEndpointStarting, selectManagementEndpoint, selectManagementRuntime, useRuntimeEndpointsStore } from '@/plugins/runtime/directory';
 import { agentScope as createAgentScope, buildCapabilityScopeKey, buildRuntimeEndpointKey, runtimeInstanceScope, type RuntimeEndpointRef } from '@/types/desktop/runtime-address';
 import { useSkillsStore } from '@/plugins/skills/stores/skills';
@@ -71,7 +71,7 @@ const periodicOptions: { type: ScheduleType; expr: string }[] = [
 
 const DEFAULT_CRON_EXPR = '0 9 * * *';
 
-type ScheduleMode = 'periodic' | 'once';
+type ScheduleMode = 'periodic' | 'once' | 'every';
 
 type ScheduleForm = {
   mode: ScheduleMode;
@@ -82,7 +82,7 @@ type ScheduleForm = {
 };
 
 type BuildScheduleResult =
-  | { ok: true; schedule: CronJobCreateInput['schedule']; previewExpr?: string }
+  | { ok: true; schedule: CronJobCreateInput['schedule'] }
   | { ok: false; errorKey: 'toast.scheduleRequired' | 'toast.onceTimeRequired' | 'toast.onceFutureRequired' };
 
 type DeliveryChannelAccount = {
@@ -130,17 +130,8 @@ function createDefaultOnceDateTime(): { onceDate: string; onceTime: string } {
   };
 }
 
-function getCronExprFromSchedule(schedule: CronJob['schedule'] | undefined): string | null {
-  if (!schedule) {
-    return null;
-  }
-  if (typeof schedule === 'string') {
-    return schedule;
-  }
-  if (schedule.kind === 'cron') {
-    return schedule.expr;
-  }
-  return null;
+function getCronExprFromSchedule(schedule: CronJob['schedule'] | undefined): string | undefined {
+  return typeof schedule === 'string' ? schedule : schedule?.kind === 'cron' ? schedule.expr : undefined;
 }
 
 function getPeriodicTypeFromCron(expr: string): ScheduleType {
@@ -150,7 +141,7 @@ function getPeriodicTypeFromCron(expr: string): ScheduleType {
 
 function createScheduleForm(schedule: CronJob['schedule'] | undefined): ScheduleForm {
   const defaultOnce = createDefaultOnceDateTime();
-  if (schedule && typeof schedule === 'object' && schedule.kind === 'at') {
+  if (typeof schedule === 'object' && schedule.kind === 'at') {
     const at = new Date(schedule.at);
     if (!Number.isNaN(at.getTime())) {
       return {
@@ -165,7 +156,7 @@ function createScheduleForm(schedule: CronJob['schedule'] | undefined): Schedule
 
   const expr = getCronExprFromSchedule(schedule) ?? DEFAULT_CRON_EXPR;
   return {
-    mode: 'periodic',
+    mode: typeof schedule === 'object' && schedule.kind === 'every' ? 'every' : 'periodic',
     periodicType: getPeriodicTypeFromCron(expr),
     cronExpr: expr,
     onceDate: defaultOnce.onceDate,
@@ -173,15 +164,32 @@ function createScheduleForm(schedule: CronJob['schedule'] | undefined): Schedule
   };
 }
 
+function scheduleFormCronExpr(form: ScheduleForm): string {
+  return form.periodicType === 'custom'
+    ? form.cronExpr.trim()
+    : periodicOptions.find((option) => option.type === form.periodicType)?.expr ?? DEFAULT_CRON_EXPR;
+}
+
+function scheduleChangedFrom(initial: ScheduleForm, next: ScheduleForm): boolean {
+  if (initial.mode !== next.mode) return true;
+  if (next.mode === 'periodic') return scheduleFormCronExpr(initial) !== scheduleFormCronExpr(next);
+  return next.mode === 'once' && (next.onceDate !== initial.onceDate
+    || normalizeTimeInput(next.onceTime) !== normalizeTimeInput(initial.onceTime));
+}
+
+// Native time inputs may strip :00 or trailing fractional zeros without changing the local time.
+function normalizeTimeInput(value: string): string {
+  const [time, fraction = ''] = value.split('.');
+  return `${time.length === 5 ? `${time}:00` : time}.${fraction.padEnd(3, '0')}`;
+}
+
 function buildScheduleInput(form: ScheduleForm, timezone?: string): BuildScheduleResult {
   if (form.mode === 'periodic') {
-    const expr = form.periodicType === 'custom'
-      ? form.cronExpr.trim()
-      : periodicOptions.find((option) => option.type === form.periodicType)?.expr ?? DEFAULT_CRON_EXPR;
+    const expr = scheduleFormCronExpr(form);
     if (!expr) {
       return { ok: false, errorKey: 'toast.scheduleRequired' };
     }
-    return { ok: true, schedule: { kind: 'cron', expr, ...(timezone ? { tz: timezone } : {}) }, previewExpr: expr };
+    return { ok: true, schedule: { kind: 'cron', expr, ...(timezone ? { tz: timezone } : {}) } };
   }
 
   if (!form.onceDate || !form.onceTime) {
@@ -199,7 +207,8 @@ function isWeChatDeliveryChannel(channelType: string): boolean {
 }
 
 function isSupportedCronDeliveryChannel(channelType: string): boolean {
-  return normalizeCronDeliveryChannel(channelType).length > 0;
+  const channel = normalizeCronDeliveryChannel(channelType);
+  return channel.length > 0 && channel !== 'last';
 }
 
 function parseDeliveryChannelGroups(snapshot: unknown): DeliveryChannelGroup[] {
@@ -250,41 +259,25 @@ function parseDeliveryChannelGroups(snapshot: unknown): DeliveryChannelGroup[] {
   return groups;
 }
 
-// Parse cron schedule to human-readable format
-// Handles both plain cron strings and Gateway CronSchedule objects:
-//   { kind: "cron", expr: "...", tz?: "..." }
-//   { kind: "every", everyMs: number }
-//   { kind: "at", at: "..." }
-function parseCronSchedule(schedule: unknown, t: TFunction<'cron'>): string {
-  // Handle Gateway CronSchedule object format
-  if (schedule && typeof schedule === 'object') {
-    const s = schedule as { kind?: string; expr?: string; tz?: string; everyMs?: number; at?: string };
-    if (s.kind === 'cron' && typeof s.expr === 'string') {
-      return `${parseCronExpr(s.expr, t)}${s.tz ? ` (${s.tz})` : ''}`;
+function parseCronSchedule(schedule: CronJob['schedule'], t: TFunction<'cron'>): string {
+  if (typeof schedule === 'string') return parseCronExpr(schedule, t);
+  switch (schedule.kind) {
+    case 'cron':
+      return `${parseCronExpr(schedule.expr, t)}${schedule.tz ? ` (${schedule.tz})` : ''}`;
+    case 'every': {
+      const ms = schedule.everyMs;
+      if (ms % 86_400_000 === 0) return t('schedule.everyDays', { count: ms / 86_400_000 });
+      if (ms % 3_600_000 === 0) return t('schedule.everyHours', { count: ms / 3_600_000 });
+      if (ms % 60_000 === 0) return t('schedule.everyMinutes', { count: ms / 60_000 });
+      return t('schedule.everySeconds', { count: ms / 1000 });
     }
-    if (s.kind === 'every' && typeof s.everyMs === 'number') {
-      const ms = s.everyMs;
-      if (ms < 60_000) return t('schedule.everySeconds', { count: Math.round(ms / 1000) });
-      if (ms < 3_600_000) return t('schedule.everyMinutes', { count: Math.round(ms / 60_000) });
-      if (ms < 86_400_000) return t('schedule.everyHours', { count: Math.round(ms / 3_600_000) });
-      return t('schedule.everyDays', { count: Math.round(ms / 86_400_000) });
-    }
-    if (s.kind === 'at' && typeof s.at === 'string') {
-      try {
-        return t('schedule.onceAt', { time: new Date(s.at).toLocaleString() });
-      } catch {
-        return t('schedule.onceAt', { time: s.at });
-      }
-    }
-    return String(schedule);
+    case 'at':
+      return t('schedule.onceAt', { time: formatCronDateTime(schedule.at) });
+    case 'on-exit':
+      return t('schedule.onExit');
+    case 'stream':
+      return t('schedule.stream');
   }
-
-  // Handle plain cron string
-  if (typeof schedule === 'string') {
-    return parseCronExpr(schedule, t);
-  }
-
-  return String(schedule ?? t('schedule.unknown'));
 }
 
 // Parse a plain cron expression string to human-readable text
@@ -318,20 +311,44 @@ function formatCronDateTime(value: string | undefined): string {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
 }
 
-function formatCronDeliveryText(job: CronJob): string | null {
-  if (job.delivery?.mode === 'announce' && job.delivery.channel) {
-    const channelName = CHANNEL_NAMES[job.delivery.channel as ChannelType] || job.delivery.channel;
-    const account = job.delivery.accountId ? ` (${job.delivery.accountId})` : '';
-    const target = job.delivery.to ? ` -> ${job.delivery.to}` : '';
-    return `${channelName}${account}${target}`;
-  }
+function cronDeliveryChannelName(channel: string | undefined, t: TFunction<'cron'>): string {
+  if (!channel) return t('delivery.automaticChannel');
+  if (channel === 'last') return t('delivery.lastChannel');
+  return CHANNEL_NAMES[channel as ChannelType] || channel;
+}
 
-  if (job.target) {
-    const channelName = job.target.channelName || CHANNEL_NAMES[job.target.channelType as ChannelType] || job.target.channelType;
-    const recipient = job.target.recipient ? ` -> ${job.target.recipient}` : '';
-    return `${channelName}${recipient}`;
+function formatCronDeliveryText(delivery: NonNullable<CronJob['delivery']>, t: TFunction<'cron'>): string {
+  switch (delivery.mode) {
+    case 'none': return t('dialog.deliveryModeNone');
+    case 'default': return t('delivery.default');
+    case 'webhook': return t('delivery.webhook');
+    case 'announce': {
+      const channelName = cronDeliveryChannelName(delivery.channel, t);
+      const account = delivery.accountId ? ` (${delivery.accountId})` : '';
+      const target = delivery.to ? ` → ${delivery.to}` : '';
+      return `${channelName}${account}${target}`;
+    }
   }
+}
 
+function deliveryChangedFrom(job: CronJob, next: NonNullable<CronJobCreateInput['delivery']>): boolean {
+  const previous = job.delivery;
+  if ((previous?.mode ?? 'none') !== next.mode) return true;
+  return previous?.mode === 'announce' && (
+    normalizeCronDeliveryChannel(previous.channel ?? '') !== next.channel
+    || (previous.to?.trim() ?? '') !== next.to
+    || (previous.accountId?.trim() ?? '') !== next.accountId
+  );
+}
+
+function cronDeliveryInputError(delivery: CronJobCreateInput['delivery'], isMatcha: boolean) {
+  if (delivery?.mode !== 'announce') return null;
+  if (isMatcha) return 'toast.deliveryChannelUnsupported';
+  if (!delivery.channel) return 'toast.deliveryChannelRequired';
+  if (!isSupportedCronDeliveryChannel(delivery.channel)) return 'toast.deliveryChannelUnsupported';
+  if (!delivery.to) return 'toast.deliveryTargetRequired';
+  if (!delivery.accountId) return isWeChatDeliveryChannel(delivery.channel)
+    ? 'toast.deliveryAccountRequiredWeChat' : 'dialog.selectDeliveryAccount';
   return null;
 }
 
@@ -393,6 +410,14 @@ function estimateNextRun(scheduleExpr: string): string | null {
   return null;
 }
 
+function normalizeCronFormName(value: string): string {
+  return value.replace(/[\r\n]/g, '').trim();
+}
+
+function normalizeCronFormMessage(value: string): string {
+  return value.replace(/\r\n?/g, '\n').trim();
+}
+
 // Create/Edit Task Dialog
 interface TaskDialogProps {
   job?: CronJob;
@@ -411,51 +436,46 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
-  const [name, setName] = useState(job?.name || '');
-  const [agentId, setAgentId] = useState(job?.agentId || defaultAgentId);
-  const [message, setMessage] = useState(job?.message || '');
-  const [selectedModel, setSelectedModel] = useState(job?.model || '');
-  const [modelTouched, setModelTouched] = useState(false);
+  const [name, setName] = useState(job?.name ?? '');
+  const originalAgentId = job?.agentId ?? '';
+  const [agentId, setAgentId] = useState(job ? originalAgentId : defaultAgentId);
+  const resolvedAgentId = agentId === originalAgentId && job?.effectiveAgentId ? job.effectiveAgentId : agentId || undefined;
+  const [message, setMessage] = useState(job?.message ?? '');
+  const [selectedModel, setSelectedModel] = useState(job?.model ?? '');
   const availableModels = useSubagentsStore((state) => state.availableModels);
   const modelsLoading = useSubagentsStore((state) => state.modelsLoading);
   const loadAvailableModels = useSubagentsStore((state) => state.loadAvailableModels);
   const selectedModelEntry = resolveModelCatalogEntry(availableModels, selectedModel);
   const selectedModelLabel = selectedModelEntry?.displayLabel || selectedModel || t('dialog.followAgent');
-  const initialScheduleForm = useMemo(() => createScheduleForm(job?.schedule), [job?.schedule]);
-  const initialDelivery = job?.delivery
-    ? job.delivery.mode === 'announce' ? job.delivery : null
-    : job?.target
-      ? {
-        mode: 'announce' as const,
-        channel: normalizeCronDeliveryChannel(job.target.channelType),
-        to: job.target.recipient || job.target.channelId,
-        ...(job.target.channelId ? { accountId: job.target.channelId } : {}),
-      }
-      : null;
+  const resolveModelInput = (value: string | undefined) => (isMatcha ? value?.trim() : resolveModelRuntimeReference(availableModels, value)) || null;
+  const originalSchedule = job?.schedule;
+  const [initialScheduleForm] = useState(() => createScheduleForm(originalSchedule));
+  const initialDelivery = job?.delivery?.mode === 'announce' ? job.delivery : undefined;
   const [scheduleMode, setScheduleMode] = useState<ScheduleMode>(initialScheduleForm.mode);
   const [periodicType, setPeriodicType] = useState<ScheduleType>(initialScheduleForm.periodicType);
   const [cronExpr, setCronExpr] = useState(initialScheduleForm.cronExpr);
   const [onceDate, setOnceDate] = useState(initialScheduleForm.onceDate);
   const [onceTime, setOnceTime] = useState(initialScheduleForm.onceTime);
-  const [scheduleTouched, setScheduleTouched] = useState(false);
-  const [deliveryMode, setDeliveryMode] = useState<'none' | 'announce'>(initialDelivery?.mode === 'announce' ? 'announce' : 'none');
-  const [deliveryTouched, setDeliveryTouched] = useState(false);
-  const [deliveryChannel, setDeliveryChannel] = useState(initialDelivery?.channel?.trim() || '');
-  const [deliveryTarget, setDeliveryTarget] = useState(initialDelivery?.to || '');
-  const [selectedDeliveryAccountId, setSelectedDeliveryAccountId] = useState(initialDelivery?.accountId || '');
-  const [deliveryChannelTouched, setDeliveryChannelTouched] = useState(false);
-  const [deliveryAccountTouched, setDeliveryAccountTouched] = useState(false);
+  const initialDeliveryMode = job?.delivery?.mode ?? 'none';
+  const [deliveryMode, setDeliveryMode] = useState(initialDeliveryMode);
+  const initialDeliveryChannel = initialDelivery?.channel?.trim() ?? '';
+  const [deliveryChannel, setDeliveryChannel] = useState(initialDeliveryChannel);
+  const [deliveryTarget, setDeliveryTarget] = useState(initialDelivery?.to ?? '');
+  const [selectedDeliveryAccountId, setSelectedDeliveryAccountId] = useState(initialDelivery?.accountId ?? '');
   const [deliveryChannels, setDeliveryChannels] = useState<DeliveryChannelGroup[]>([]);
   const [deliveryChannelsLoading, setDeliveryChannelsLoading] = useState(false);
   const [deliveryChannelsLoaded, setDeliveryChannelsLoaded] = useState(false);
   const skillsScopeKey = useSkillsStore((state) => state.scopeKey);
-  const skillsScope = useMemo(() => isMatcha ? createAgentScope(endpoint, agentId) : runtimeInstanceScope(endpoint), [isMatcha, endpoint, agentId]);
-  const expectedSkillsScopeKey = buildCapabilityScopeKey(skillsScope);
+  const skillsScope = useMemo(() => isMatcha
+    ? resolvedAgentId?.trim() ? createAgentScope(endpoint, resolvedAgentId) : null
+    : runtimeInstanceScope(endpoint), [isMatcha, endpoint, resolvedAgentId]);
+  const expectedSkillsScopeKey = skillsScope && buildCapabilityScopeKey(skillsScope);
   const skills = useSkillsStore((state) => state.skills);
   const skillsInitialLoading = useSkillsStore((state) => state.initialLoading);
   const fetchSkills = useSkillsStore((state) => state.fetchSkills);
   const availableSkills = useMemo(() => skills.filter((skill) => (
-    skillsScopeKey === expectedSkillsScopeKey
+    expectedSkillsScopeKey !== null
+    && skillsScopeKey === expectedSkillsScopeKey
     && skill.enabled
     && skill.eligible === true
     && skill.selectable !== false
@@ -463,23 +483,21 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
     && !skill.missingCategories?.length
   )), [skills, skillsScopeKey, expectedSkillsScopeKey]);
   const localTimezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const timezone = job && typeof job.schedule === 'object' && job.schedule.kind === 'cron'
-    ? job.schedule.tz ?? (isMatcha ? 'UTC' : localTimezone)
-    : localTimezone;
-  const scheduleResult = buildScheduleInput({ mode: scheduleMode, periodicType, cronExpr, onceDate, onceTime }, timezone);
-  const schedulePreview = timezone === localTimezone && scheduleResult.ok && scheduleResult.previewExpr ? estimateNextRun(scheduleResult.previewExpr) : null;
+  const timezone = typeof originalSchedule === 'string' ? undefined : originalSchedule?.kind === 'cron' ? originalSchedule.tz : localTimezone;
+  const scheduleForm = { mode: scheduleMode, periodicType, cronExpr, onceDate, onceTime };
+  const schedulePreview = scheduleMode === 'periodic' && timezone === localTimezone
+    ? estimateNextRun(scheduleFormCronExpr(scheduleForm)) : null;
   const deliveryChannelOptions = useMemo(() => {
     const options = [...deliveryChannels];
-    if (deliveryChannel && !options.some((entry) => entry.channelType === deliveryChannel)) {
-      options.push({
-        channelType: deliveryChannel,
-        accounts: [],
-      });
+    if (initialDeliveryChannel && !options.some((entry) => entry.channelType === initialDeliveryChannel)) {
+      options.push({ channelType: initialDeliveryChannel, accounts: [] });
     }
     return options;
-  }, [deliveryChannel, deliveryChannels]);
+  }, [deliveryChannels, initialDeliveryChannel]);
   const selectedDeliveryChannelGroup = deliveryChannelOptions.find((entry) => entry.channelType === deliveryChannel);
   const deliveryAccountOptions = selectedDeliveryChannelGroup?.accounts ?? [];
+  const unlistedDeliveryAccount = selectedDeliveryAccountId
+    && !deliveryAccountOptions.some((account) => account.accountId === selectedDeliveryAccountId);
   const requiresExplicitDeliveryAccount = deliveryMode === 'announce' && isWeChatDeliveryChannel(deliveryChannel);
   const agentOptions = useMemo(() => {
     const options = new Map<string, string>();
@@ -489,22 +507,24 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
       }
       options.set(agent.id, agent.name || agent.id);
     }
-    if (defaultAgentId && !options.has(defaultAgentId)) {
+    if (!job && defaultAgentId && !options.has(defaultAgentId)) {
       options.set(defaultAgentId, defaultAgentId);
     }
     if (job?.agentId && !options.has(job.agentId)) {
       options.set(job.agentId, job.agentId);
     }
     return Array.from(options, ([id, name]) => ({ id, name }));
-  }, [agents, defaultAgentId, job?.agentId]);
-  const selectedAgentName = agentOptions.find((agent) => agent.id === agentId)?.name ?? agentId ?? defaultAgentId;
+  }, [agents, defaultAgentId, job]);
+  const followingDefaultAgent = Boolean(job && !job.agentId);
+  const selectedAgentName = agentOptions.find((agent) => agent.id === resolvedAgentId)?.name
+    ?? resolvedAgentId ?? t('card.agentUnknown');
 
   useEffect(() => {
-    if (!isMatcha) void loadAvailableModels();
-  }, [loadAvailableModels, isMatcha]);
+    if (!job && !isMatcha) void loadAvailableModels();
+  }, [job, loadAvailableModels, isMatcha]);
 
   useEffect(() => {
-    void fetchSkills({ silent: true, scope: skillsScope });
+    if (skillsScope) void fetchSkills({ silent: true, scope: skillsScope });
   }, [fetchSkills, skillsScope]);
 
   useEffect(() => {
@@ -546,19 +566,13 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
   }, [deliveryChannels, deliveryChannel, deliveryChannelsLoaded, deliveryMode, job]);
 
   useEffect(() => {
-    if (!agentId) {
-      setAgentId(job?.agentId || defaultAgentId);
+    if (!job && !agentId) {
+      setAgentId(defaultAgentId);
     }
-  }, [agentId, defaultAgentId, job?.agentId]);
+  }, [agentId, defaultAgentId, job]);
 
   useEffect(() => {
-    if (deliveryMode !== 'announce') {
-      return;
-    }
-    if (!deliveryChannelsLoaded || selectedDeliveryAccountId || deliveryAccountTouched) {
-      return;
-    }
-    if (job && !deliveryChannelTouched) {
+    if (deliveryMode !== 'announce' || !deliveryChannelsLoaded || selectedDeliveryAccountId) {
       return;
     }
     const currentChannel = deliveryChannelOptions.find((entry) => entry.channelType === deliveryChannel);
@@ -567,13 +581,10 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
       setSelectedDeliveryAccountId(nextDefault);
     }
   }, [
-    deliveryAccountTouched,
     deliveryChannel,
     deliveryChannelOptions,
-    deliveryChannelTouched,
     deliveryChannelsLoaded,
     deliveryMode,
-    job,
     selectedDeliveryAccountId,
   ]);
 
@@ -582,71 +593,70 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
     setMessage((current) => `${current}${current && !/\s$/.test(current) ? '\n' : ''}${instruction}`);
   };
 
-  const handleSubmit = async () => {
+  async function handleSubmit() {
     if (!isCurrentScope()) return;
-    if (!name.trim()) {
+    const nextName = name.trim();
+    const nextMessage = message.trim();
+    const nextAgentId = agentId.trim();
+    const nameChanged = !job || normalizeCronFormName(nextName) !== normalizeCronFormName(job.name);
+    const messageChanged = !job || normalizeCronFormMessage(nextMessage) !== normalizeCronFormMessage(job.message ?? '');
+    const agentChanged = !job || nextAgentId !== originalAgentId.trim();
+    if (nameChanged && !nextName) {
       toast.error(t('toast.nameRequired'));
       return;
     }
-    if (!message.trim()) {
+    if (messageChanged && !nextMessage) {
       toast.error(t('toast.messageRequired'));
       return;
     }
-
-    if (!agentId.trim()) {
+    if (!job && !nextAgentId) {
       toast.error(t('dialog.agent', { defaultValue: 'Select an Agent' }));
       return;
     }
-    if (isMatcha && deliveryMode === 'announce') {
-      toast.error(t('toast.deliveryChannelUnsupported'));
-      return;
-    }
 
-    const shouldSubmitSchedule = !job || scheduleTouched;
-    const finalSchedule = shouldSubmitSchedule
-      ? buildScheduleInput({ mode: scheduleMode, periodicType, cronExpr, onceDate, onceTime }, timezone)
-      : null;
+    // Compare before validation so reselecting a past one-time task is still a no-op.
+    const finalSchedule = scheduleMode !== 'every' && (!job || scheduleChangedFrom(initialScheduleForm, scheduleForm))
+      ? buildScheduleInput(scheduleForm, timezone) : null;
     if (finalSchedule && !finalSchedule.ok) {
       toast.error(t(finalSchedule.errorKey));
       return;
     }
 
-    const shouldSubmitDelivery = !job || deliveryTouched;
-    const normalizedDeliveryChannel = normalizeCronDeliveryChannel(deliveryChannel);
-    const finalDelivery = deliveryMode === 'announce'
-      ? {
-        mode: 'announce' as const,
-        channel: normalizedDeliveryChannel,
-        to: deliveryTarget.trim(),
-        ...(selectedDeliveryAccountId.trim() ? { accountId: selectedDeliveryAccountId.trim() } : {}),
-      }
-      : { mode: 'none' as const };
-    if (shouldSubmitDelivery && finalDelivery.mode === 'announce' && !finalDelivery.channel) {
-      toast.error(t('toast.deliveryChannelRequired'));
-      return;
-    }
-    if (shouldSubmitDelivery && finalDelivery.mode === 'announce' && !isSupportedCronDeliveryChannel(finalDelivery.channel)) {
-      toast.error(t('toast.deliveryChannelUnsupported'));
-      return;
-    }
-    if (shouldSubmitDelivery && finalDelivery.mode === 'announce' && !finalDelivery.to) {
-      toast.error(t('toast.deliveryTargetRequired'));
-      return;
-    }
-    if (shouldSubmitDelivery && finalDelivery.mode === 'announce' && isWeChatDeliveryChannel(finalDelivery.channel) && !selectedDeliveryAccountId.trim()) {
-      toast.error(t('toast.deliveryAccountRequiredWeChat'));
+    const deliveryCandidate: CronJobCreateInput['delivery'] = deliveryMode === 'announce' ? {
+      mode: 'announce',
+      channel: normalizeCronDeliveryChannel(deliveryChannel),
+      to: deliveryTarget.trim(),
+      accountId: selectedDeliveryAccountId.trim(),
+    } : deliveryMode === 'none' ? { mode: 'none' } : undefined;
+    const finalDelivery = deliveryCandidate && (!job || deliveryChangedFrom(job, deliveryCandidate))
+      ? deliveryCandidate : undefined;
+    const deliveryError = cronDeliveryInputError(finalDelivery, isMatcha);
+    if (deliveryError) {
+      toast.error(t(deliveryError));
       return;
     }
 
-    const input: CronJobCreateInput | CronJobUpdateInput = {
-      name: name.trim(),
-      agentId: agentId.trim(),
-      message: message.trim(),
-      enabled: job?.enabled ?? true,
-      ...(!job || modelTouched ? { model: isMatcha ? selectedModel.trim() || null : resolveModelRuntimeReference(availableModels, selectedModel) ?? null } : {}),
-      ...(shouldSubmitDelivery ? { delivery: finalDelivery } : {}),
-      ...(finalSchedule && finalSchedule.ok ? { schedule: finalSchedule.schedule } : {}),
-    };
+    const modelChanged = !job || selectedModel.trim() !== (job.model ?? '').trim();
+    const modelInput = modelChanged ? resolveModelInput(selectedModel) : undefined;
+    let input: CronJobCreateInput | CronJobUpdateInput;
+    if (job) {
+      const patch: CronJobUpdateInput = {
+        ...(nameChanged ? { name: nextName } : {}),
+        ...(agentChanged && nextAgentId ? { agentId: nextAgentId } : {}),
+        ...(messageChanged ? { message: nextMessage } : {}),
+        ...(modelChanged && modelInput !== resolveModelInput(job.model) ? { model: modelInput } : {}),
+        ...(finalDelivery ? { delivery: finalDelivery } : {}),
+        ...(finalSchedule?.ok ? { schedule: finalSchedule.schedule } : {}),
+      };
+      if (Object.keys(patch).length === 0) {
+        onClose();
+        return;
+      }
+      input = job.configRevision === undefined ? patch : { ...patch, expectedConfigRevision: job.configRevision };
+    } else {
+      if (!finalSchedule?.ok) return;
+      input = { name: nextName, agentId: nextAgentId, message: nextMessage, model: modelInput, schedule: finalSchedule.schedule, delivery: finalDelivery };
+    }
 
     setSaving(true);
     try {
@@ -659,7 +669,7 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
     } finally {
       if (mounted.current) setSaving(false);
     }
-  };
+  }
 
   return (
     <div
@@ -699,6 +709,7 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
                     value={agentId}
                     onChange={(event) => setAgentId(event.target.value)}
                   >
+                    {followingDefaultAgent && <option value="">{t('dialog.followDefaultAgent')}</option>}
                     {agentOptions.map((agent) => (
                       <option key={agent.id} value={agent.id}>
                         {agent.name}
@@ -711,9 +722,9 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
                     <Bot className="h-4 w-4 shrink-0 text-muted-foreground" />
                     <p className="truncate text-sm font-medium text-foreground">{selectedAgentName}</p>
                   </div>
-                  <p className="mt-1 truncate font-mono text-[11px] text-muted-foreground">
-                    {agentId || defaultAgentId}
-                  </p>
+                  {resolvedAgentId && (
+                    <p className="mt-1 truncate font-mono text-[11px] text-muted-foreground">{resolvedAgentId}</p>
+                  )}
                 </div>
               </section>
 
@@ -724,10 +735,7 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
                     type="button"
                     variant={deliveryMode === 'none' ? 'default' : 'outline'}
                     size="sm"
-                    onClick={() => {
-                      setDeliveryMode('none');
-                      setDeliveryTouched(true);
-                    }}
+                    onClick={() => setDeliveryMode('none')}
                   >
                     {t('dialog.deliveryModeNone')}
                   </Button>
@@ -735,17 +743,28 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
                     type="button"
                     variant={deliveryMode === 'announce' ? 'default' : 'outline'}
                     size="sm"
-                    disabled={isMatcha}
+                    aria-disabled={isMatcha || undefined}
+                    className={isMatcha ? 'cursor-not-allowed opacity-45' : undefined}
+                    title={isMatcha ? t('toast.deliveryChannelUnsupported') : undefined}
                     onClick={() => {
+                      if (isMatcha) return;
                       setDeliveryMode('announce');
-                      setDeliveryTouched(true);
                     }}
                   >
                     {t('dialog.deliveryModeAnnounce')}
                   </Button>
                 </div>
 
-                {isMatcha && <p className="text-xs text-muted-foreground">{t('toast.deliveryChannelUnsupported')}</p>}
+                {initialDeliveryMode === 'default' && (
+                  <Button
+                    type="button"
+                    variant={deliveryMode === 'default' ? 'secondary' : 'outline'}
+                    size="sm"
+                    onClick={() => setDeliveryMode('default')}
+                  >
+                    {t('delivery.default')}
+                  </Button>
+                )}
                 {deliveryMode === 'announce' && (
                   <div className="space-y-3">
                     <div className="space-y-1.5">
@@ -755,17 +774,15 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
                         value={deliveryChannel}
                         disabled={deliveryChannelsLoading}
                         onChange={(event) => {
-                          setDeliveryChannel(event.target.value);
-                          setSelectedDeliveryAccountId('');
-                          setDeliveryTouched(true);
-                          setDeliveryChannelTouched(true);
-                          setDeliveryAccountTouched(false);
+                          const channel = event.target.value;
+                          setDeliveryChannel(channel);
+                          setSelectedDeliveryAccountId(channel === initialDeliveryChannel ? initialDelivery?.accountId ?? '' : '');
                         }}
                       >
                         <option value="">{t('dialog.selectDeliveryChannel')}</option>
                         {deliveryChannelOptions.map((group) => (
                           <option key={group.channelType} value={group.channelType}>
-                            {CHANNEL_NAMES[group.channelType as ChannelType] || group.channelType}
+                            {cronDeliveryChannelName(group.channelType, t)}
                           </option>
                         ))}
                       </Select>
@@ -780,15 +797,10 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
                         id="delivery-account"
                         value={selectedDeliveryAccountId}
                         disabled={deliveryAccountOptions.length === 0}
-                        onChange={(event) => {
-                          setSelectedDeliveryAccountId(event.target.value);
-                          setDeliveryTouched(true);
-                          setDeliveryAccountTouched(true);
-                        }}
+                        onChange={(event) => setSelectedDeliveryAccountId(event.target.value)}
                       >
-                        {!requiresExplicitDeliveryAccount && (
-                          <option value="">{t('dialog.deliveryAccountAuto')}</option>
-                        )}
+                        <option value="" disabled>{t('dialog.selectDeliveryAccount')}</option>
+                        {unlistedDeliveryAccount && <option value={selectedDeliveryAccountId}>{selectedDeliveryAccountId}</option>}
                         {deliveryAccountOptions.map((account) => (
                           <option key={account.accountId} value={account.accountId}>
                             {account.name}
@@ -806,10 +818,7 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
                         id="delivery-target"
                         placeholder={t('dialog.deliveryTargetPlaceholder')}
                         value={deliveryTarget}
-                        onChange={(event) => {
-                          setDeliveryTarget(event.target.value);
-                          setDeliveryTouched(true);
-                        }}
+                        onChange={(event) => setDeliveryTarget(event.target.value)}
                       />
                       <p className="text-xs text-muted-foreground">{t('dialog.deliveryTargetDesc')}</p>
                     </div>
@@ -846,18 +855,17 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
                           <Input
                             aria-label={t('dialog.model')}
                             placeholder={t('dialog.followAgent')}
-                            title={t('dialog.nativeModelHint', { defaultValue: 'Native model ID; uses the Agent’s existing provider binding.' })}
+                            title={t('dialog.nativeModelHint')}
                             value={selectedModel}
-                            onChange={(event) => { setSelectedModel(event.target.value); setModelTouched(true); }}
+                            onChange={(event) => setSelectedModel(event.target.value)}
                             className="h-8 max-w-64 font-mono text-xs"
                           />
-                        ) : <DropdownMenu>
+                        ) : <DropdownMenu onOpenChange={(open) => { if (open) void loadAvailableModels(); }}>
                           <DropdownMenuTrigger asChild>
                             <Button
                               type="button"
                               variant="ghost"
                               size="sm"
-                              disabled={modelsLoading}
                               aria-label={t('dialog.model')}
                               title={selectedModelLabel}
                               className="h-8 min-w-0 max-w-[min(65%,16rem)] shrink rounded-full px-3 text-xs text-muted-foreground"
@@ -875,19 +883,15 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
                             className="w-72 max-h-[min(16rem,var(--radix-dropdown-menu-content-available-height))] max-w-[calc(100vw-2rem)] overflow-y-auto"
                           >
                             <DropdownMenuItem
-                              onSelect={() => {
-                                setSelectedModel('');
-                                setModelTouched(true);
-                              }}
+                              disabled={modelsLoading}
+                              onSelect={() => setSelectedModel('')}
                             >
                               <span className="truncate">{t('dialog.followAgent')}</span>
                             </DropdownMenuItem>
                             {selectedModel && !selectedModelEntry && (
                               <DropdownMenuItem
-                                onSelect={() => {
-                                  setSelectedModel(selectedModel);
-                                  setModelTouched(true);
-                                }}
+                                disabled={modelsLoading}
+                                onSelect={() => setSelectedModel(selectedModel)}
                               >
                                 <span className="truncate" title={selectedModel}>{selectedModel}</span>
                               </DropdownMenuItem>
@@ -895,10 +899,8 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
                             {availableModels.map((model) => (
                               <DropdownMenuItem
                                 key={model.id}
-                                onSelect={() => {
-                                  setSelectedModel(resolveModelRuntimeReference(availableModels, model.id) || '');
-                                  setModelTouched(true);
-                                }}
+                                disabled={modelsLoading}
+                                onSelect={() => setSelectedModel(resolveModelRuntimeReference(availableModels, model.id) || '')}
                               >
                                 <span className="truncate" title={model.displayLabel}>{model.displayLabel}</span>
                               </DropdownMenuItem>
@@ -941,21 +943,30 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
                       {t('dialog.schedulePlan', { defaultValue: 'Schedule plan' })}
                     </h3>
                     <p className="mt-1 text-xs text-muted-foreground">
-                      {schedulePreview
-                        ? t('dialog.schedulePreview', { time: schedulePreview, defaultValue: `Next run: ${schedulePreview}` })
-                        : t('dialog.noSchedulePreview', { defaultValue: 'Next run appears after the schedule is saved.' })}
+                      {scheduleMode === 'every' && originalSchedule ? parseCronSchedule(originalSchedule, t)
+                        : schedulePreview
+                          ? t('dialog.schedulePreview', { time: schedulePreview, defaultValue: `Next run: ${schedulePreview}` })
+                          : t('dialog.noSchedulePreview', { defaultValue: 'Next run appears after the schedule is saved.' })}
                     </p>
                   </div>
-                  <div className="grid grid-cols-2 gap-2 rounded-full border bg-card p-1">
+                  <div className={cn('grid gap-2 rounded-full border bg-card p-1', initialScheduleForm.mode === 'every' ? 'grid-cols-3' : 'grid-cols-2')}>
+                    {initialScheduleForm.mode === 'every' && (
+                      <Button
+                        type="button"
+                        variant={scheduleMode === 'every' ? 'secondary' : 'ghost'}
+                        size="sm"
+                        className="rounded-full shadow-none"
+                        onClick={() => setScheduleMode('every')}
+                      >
+                        {t('dialog.intervalTab')}
+                      </Button>
+                    )}
                     <Button
                       type="button"
                       variant={scheduleMode === 'periodic' ? 'secondary' : 'ghost'}
                       size="sm"
                       className="rounded-full shadow-none"
-                      onClick={() => {
-                        setScheduleMode('periodic');
-                        setScheduleTouched(true);
-                      }}
+                      onClick={() => setScheduleMode('periodic')}
                     >
                       {t('dialog.periodicTab')}
                     </Button>
@@ -964,10 +975,7 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
                       variant={scheduleMode === 'once' ? 'secondary' : 'ghost'}
                       size="sm"
                       className="rounded-full shadow-none"
-                      onClick={() => {
-                        setScheduleMode('once');
-                        setScheduleTouched(true);
-                      }}
+                      onClick={() => setScheduleMode('once')}
                     >
                       {t('dialog.onceTab')}
                     </Button>
@@ -981,10 +989,7 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
                             type="button"
                             variant={periodicType === option.type ? 'default' : 'outline'}
                             size="sm"
-                            onClick={() => {
-                              setPeriodicType(option.type);
-                              setScheduleTouched(true);
-                            }}
+                            onClick={() => setPeriodicType(option.type)}
                             className="justify-start px-3"
                           >
                             <Timer className="h-3.5 w-3.5" />
@@ -999,16 +1004,13 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
                             id="cron-expr"
                             placeholder={t('dialog.cronPlaceholder')}
                             value={cronExpr}
-                            onChange={(event) => {
-                              setCronExpr(event.target.value);
-                              setScheduleTouched(true);
-                            }}
+                            onChange={(event) => setCronExpr(event.target.value)}
                             className="font-mono"
                           />
                         </div>
                       )}
                     </div>
-                  ) : (
+                  ) : scheduleMode === 'once' && (
                     <div className="grid grid-cols-2 gap-3">
                       <div className="space-y-1.5">
                         <Label htmlFor="once-date">{t('dialog.onceDate', { defaultValue: 'Date' })}</Label>
@@ -1016,10 +1018,7 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
                           id="once-date"
                           type="date"
                           value={onceDate}
-                          onChange={(event) => {
-                            setOnceDate(event.target.value);
-                            setScheduleTouched(true);
-                          }}
+                          onChange={(event) => setOnceDate(event.target.value)}
                         />
                       </div>
                       <div className="space-y-1.5">
@@ -1029,10 +1028,7 @@ function TaskDialog({ job, agents, defaultAgentId, endpoint, isCurrentScope, onC
                           type="time"
                           step="0.001"
                           value={onceTime}
-                          onChange={(event) => {
-                            setOnceTime(event.target.value);
-                            setScheduleTouched(true);
-                          }}
+                          onChange={(event) => setOnceTime(event.target.value)}
                         />
                       </div>
                     </div>
@@ -1086,7 +1082,11 @@ function CronJobCard({ job, agentName, isMutating, isCurrentScope, onToggle, onE
   const isRunning = Boolean(job.runningAt);
   const failedLastRun = isFailedCronJob(job);
   const actionsDisabled = isMutating || triggering;
-  const deliveryText = formatCronDeliveryText(job);
+  const scheduleText = parseCronSchedule(job.schedule, t);
+  const deliveryText = job.delivery ? formatCronDeliveryText(job.delivery, t) : undefined;
+  const editRestriction = job.formReadOnly
+    ? t(job.sessionBound ? 'card.sessionBoundEditUnavailable' : 'card.runtimeEditUnavailable')
+    : undefined;
 
   const handleTrigger = async () => {
     if (!isCurrentScope()) return;
@@ -1125,7 +1125,7 @@ function CronJobCard({ job, agentName, isMutating, isCurrentScope, onToggle, onE
       <div className="min-w-0">
         <div className="flex min-w-0 items-center gap-2">
           <Timer className="h-4 w-4 shrink-0 text-muted-foreground" />
-          <span className="truncate font-medium text-foreground">{parseCronSchedule(job.schedule, t)}</span>
+          <span className="truncate font-medium text-foreground" title={scheduleText}>{scheduleText}</span>
         </div>
       </div>
 
@@ -1150,18 +1150,21 @@ function CronJobCard({ job, agentName, isMutating, isCurrentScope, onToggle, onE
           </div>
         </div>
 
-        <div className="flex min-w-0 items-start gap-2 rounded-lg bg-muted/25 px-3 py-2">
-          <MessageSquare className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-          <p className="line-clamp-2 min-w-0 text-xs leading-5 text-muted-foreground" title={job.message}>
-            {job.message}
-          </p>
-        </div>
+        {job.message?.trim() && (
+          <div className="flex min-w-0 items-start gap-2 rounded-lg bg-muted/25 px-3 py-2">
+            <MessageSquare className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+            <p className="line-clamp-2 min-w-0 text-xs leading-5 text-muted-foreground" title={job.message}>
+              {job.message}
+            </p>
+          </div>
+        )}
 
         <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground">
           <span className="flex min-w-0 items-center gap-1.5">
             <Bot className="h-3.5 w-3.5 shrink-0" />
-            <span className="truncate text-foreground">{agentName}</span>
+            <span className="truncate text-foreground" title={agentName}>{agentName}</span>
           </span>
+          {job.sessionBound && <span className="truncate">{t('card.sessionBound')}</span>}
           <span className="flex min-w-0 items-center gap-1.5">
             <Calendar className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">{job.enabled ? formatCronDateTime(job.nextRun) : '-'}</span>
@@ -1198,6 +1201,7 @@ function CronJobCard({ job, agentName, isMutating, isCurrentScope, onToggle, onE
             <Switch
               checked={job.enabled}
               disabled={isMutating}
+              aria-label={t('card.enabled')}
               onCheckedChange={onToggle}
             />
           </div>
@@ -1223,10 +1227,12 @@ function CronJobCard({ job, agentName, isMutating, isCurrentScope, onToggle, onE
               <Button
                 variant="ghost"
                 size="icon"
-                className="h-8 w-8"
-                onClick={onEdit}
+                className={cn('h-8 w-8', editRestriction && 'cursor-not-allowed opacity-45')}
+                onClick={editRestriction ? undefined : onEdit}
                 disabled={isMutating}
-                title={t('common:actions.edit', 'Edit')}
+                aria-disabled={job.formReadOnly}
+                aria-description={editRestriction}
+                title={editRestriction ?? t('common:actions.edit', 'Edit')}
                 aria-label={t('common:actions.edit', 'Edit')}
               >
                 <Edit className="h-4 w-4" />
@@ -1319,22 +1325,20 @@ export function Cron({ embedded = false }: CronProps) {
   }, [endpointKey]);
 
   useEffect(() => {
-    if (endpoint && isRuntimeReady) void fetchJobs({ silent: true });
-  }, [endpoint, fetchJobs, isRuntimeReady]);
+    if (!endpoint || !isRuntimeReady) return;
+    return initCronEvents();
+  }, [endpoint, isRuntimeReady]);
 
-  const visibleJobs = useMemo(
-    () => scopeReady ? jobs.filter((job) => !job.systemManaged || job.enabled) : [],
-    [jobs, scopeReady],
-  );
+  const scopedJobs = useMemo(() => scopeReady ? jobs : [], [jobs, scopeReady]);
 
   // Statistics
   const cronStatusCounts = useMemo(() => ({
-    total: visibleJobs.length,
-    active: visibleJobs.filter((job) => job.enabled).length,
-    running: visibleJobs.filter((job) => Boolean(job.runningAt)).length,
-    paused: visibleJobs.filter((job) => !job.enabled).length,
-    failed: visibleJobs.filter(isFailedCronJob).length,
-  }), [visibleJobs]);
+    total: scopedJobs.length,
+    active: scopedJobs.filter((job) => job.enabled).length,
+    running: scopedJobs.filter((job) => Boolean(job.runningAt)).length,
+    paused: scopedJobs.filter((job) => !job.enabled).length,
+    failed: scopedJobs.filter(isFailedCronJob).length,
+  }), [scopedJobs]);
   const statusFilterOptions = useMemo(() => ([
     {
       value: 'all' as const,
@@ -1363,8 +1367,8 @@ export function Cron({ embedded = false }: CronProps) {
     },
   ]), [cronStatusCounts, t]);
   const filteredJobs = useMemo(
-    () => visibleJobs.filter((job) => matchesCronStatusFilter(job, statusFilter)),
-    [visibleJobs, statusFilter],
+    () => scopedJobs.filter((job) => matchesCronStatusFilter(job, statusFilter)),
+    [scopedJobs, statusFilter],
   );
 
   const handleSave = useCallback(async (input: CronJobCreateInput | CronJobUpdateInput) => {
@@ -1463,7 +1467,7 @@ export function Cron({ embedded = false }: CronProps) {
 
       {showInitialLoading ? (
         <LoadingState label={t('common:status.loading', 'Loading...')} />
-      ) : !hasSnapshot ? null : visibleJobs.length === 0 ? (
+      ) : !hasSnapshot ? null : scopedJobs.length === 0 ? (
         <TaskCenterSurface>
           <TaskCenterEmptyState
             icon={Clock}
@@ -1491,26 +1495,29 @@ export function Cron({ embedded = false }: CronProps) {
           ) : (
             <div className="overflow-x-auto">
               <div className="min-w-[760px] divide-y">
-                {filteredJobs.map((job) => (
-                  <CronJobCard
-                    key={`${endpointKey}:${job.id}`}
-                    job={job}
-                    agentName={availableAgents.find((agent) => agent.id === job.agentId)?.name ?? job.agentId}
-                    isMutating={!isRuntimeReady || Boolean(mutatingByJobId[job.id])}
-                    isCurrentScope={isCurrentScope}
-                    onToggle={(enabled) => handleToggle(job.id, enabled)}
-                    onEdit={() => {
-                      if (isCurrentScope()) setDialog({ job });
-                    }}
-                    onDelete={() => { if (isCurrentScope()) setJobToDelete({ id: job.id }); }}
-                    onTrigger={async () => {
-                      if (!isCurrentScope()) throw new Error(runtimeWarning);
-                      const result = await triggerJob(job.id);
-                      if (!isCurrentScope()) throw new Error(runtimeWarning);
-                      return result;
-                    }}
-                  />
-                ))}
+                {filteredJobs.map((job) => {
+                  const agentId = job.effectiveAgentId ?? job.agentId;
+                  return (
+                    <CronJobCard
+                      key={`${endpointKey}:${job.id}`}
+                      job={job}
+                      agentName={availableAgents.find((agent) => agent.id === agentId)?.name ?? agentId ?? t('card.agentUnknown')}
+                      isMutating={!isRuntimeReady || Boolean(mutatingByJobId[job.id])}
+                      isCurrentScope={isCurrentScope}
+                      onToggle={(enabled) => handleToggle(job.id, enabled)}
+                      onEdit={() => {
+                        if (isCurrentScope()) setDialog({ job });
+                      }}
+                      onDelete={() => { if (isCurrentScope()) setJobToDelete({ id: job.id }); }}
+                      onTrigger={async () => {
+                        if (!isCurrentScope()) throw new Error(runtimeWarning);
+                        const result = await triggerJob(job.id);
+                        if (!isCurrentScope()) throw new Error(runtimeWarning);
+                        return result;
+                      }}
+                    />
+                  );
+                })}
               </div>
             </div>
           )}

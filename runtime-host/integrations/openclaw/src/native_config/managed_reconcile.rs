@@ -16,6 +16,9 @@ mod peer_link;
 pub(super) use peer_link::repair_channel_peer_link;
 #[path = "managed_removal.rs"]
 mod managed_removal;
+#[path = "shipped_plugin.rs"]
+mod shipped_plugin;
+pub(super) use shipped_plugin::matches_shipped_plugin;
 
 const MANIFEST: &str = "openclaw.plugin.json";
 const PACKAGE: &str = "package.json";
@@ -112,6 +115,61 @@ fn selected_managed_ids(plugin_ids: &[String], allowed_ids: &[&str]) -> BTreeSet
         .collect()
 }
 
+pub(super) fn reconcile_for_toggle(
+    state_dir: &CanonicalStateDir,
+    managed_plugin_root: &Path,
+    id: &str,
+    enabled: bool,
+) -> Result<Option<ManagedPluginReconcile>, PluginReconcileError> {
+    if !MANAGED_SOURCES.iter().any(|(managed_id, _)| *managed_id == id) {
+        return Ok(None);
+    }
+    match target_state(&state_dir.as_path().join("extensions").join(id), id)? {
+        TargetState::Unmanaged => return Err(PluginReconcileError::TargetConflict { id: id.to_owned() }),
+        _ if !enabled => return Ok(None),
+        TargetState::Managed { .. } if id != super::super::plugin_lifecycle::TASK_MANAGER => {
+            return Ok(None);
+        }
+        _ => {}
+    }
+    let selected = BTreeSet::from([id.to_owned()]);
+    let bundles = discover_managed_bundles(managed_plugin_root, Some(&selected))?;
+    let Some(bundle) = bundles.first() else { return Ok(None) };
+    let mut result = ManagedPluginReconcile::default();
+    reconcile_bundle(&extension_root(state_dir)?, bundle, false, &mut result)?;
+    Ok(Some(result))
+}
+
+fn extension_root(state_dir: &CanonicalStateDir) -> Result<PathBuf, PluginReconcileError> {
+    let extensions = state_dir.as_path().join("extensions");
+    ensure_directory(&extensions)?;
+    extensions.canonicalize().map_err(PluginReconcileError::io)
+}
+
+fn reconcile_bundle(
+    extensions: &Path,
+    bundle: &ManagedBundle,
+    replace_unmarked_target: bool,
+    result: &mut ManagedPluginReconcile,
+) -> Result<(), PluginReconcileError> {
+    let target = extensions.join(&bundle.id);
+    let ids = match target_state(&target, &bundle.id)? {
+        TargetState::Missing => &mut result.installed_ids,
+        TargetState::Managed { version, content_signature }
+            if version == bundle.version && content_signature == bundle.content_signature => {
+            result.unchanged_ids.push(bundle.id.clone());
+            return Ok(());
+        }
+        TargetState::Managed { .. } => &mut result.updated_ids,
+        TargetState::Unmanaged if replace_unmarked_target
+            && replaceable_unmarked_target(extensions, &target, &bundle.id)? => &mut result.updated_ids,
+        TargetState::Unmanaged => return Err(PluginReconcileError::TargetConflict { id: bundle.id.clone() }),
+    };
+    install_bundle(bundle, &target, extensions)?;
+    ids.push(bundle.id.clone());
+    Ok(())
+}
+
 fn reconcile_bundles(
     state_dir: &CanonicalStateDir,
     managed_plugin_root: &Path,
@@ -119,45 +177,11 @@ fn reconcile_bundles(
     replace_unmarked_targets: bool,
 ) -> Result<ManagedPluginReconcile, PluginReconcileError> {
     let bundles = discover_managed_bundles(managed_plugin_root, selected_ids)?;
-    let extensions = state_dir.as_path().join("extensions");
-    ensure_directory(&extensions)?;
-    let extensions = extensions
-        .canonicalize()
-        .map_err(PluginReconcileError::io)?;
-
+    let extensions = extension_root(state_dir)?;
     let mut result = ManagedPluginReconcile::default();
     for bundle in &bundles {
-        let target = extensions.join(&bundle.id);
-        match target_state(&target, &bundle.id)? {
-            TargetState::Missing => {
-                install_bundle(bundle, &target, &extensions)?;
-                result.installed_ids.push(bundle.id.clone());
-            }
-            TargetState::Managed {
-                version,
-                content_signature,
-            } if version == bundle.version && content_signature == bundle.content_signature => {
-                result.unchanged_ids.push(bundle.id.clone());
-            }
-            TargetState::Managed { .. } => {
-                install_bundle(bundle, &target, &extensions)?;
-                result.updated_ids.push(bundle.id.clone());
-            }
-            TargetState::Unmanaged
-                if replace_unmarked_targets
-                    && replaceable_unmarked_target(&extensions, &target, &bundle.id)? =>
-            {
-                install_bundle(bundle, &target, &extensions)?;
-                result.updated_ids.push(bundle.id.clone());
-            }
-            TargetState::Unmanaged => {
-                return Err(PluginReconcileError::TargetConflict {
-                    id: bundle.id.clone(),
-                });
-            }
-        }
+        reconcile_bundle(&extensions, bundle, replace_unmarked_targets, &mut result)?;
     }
-
     result.removed_ids = remove_stale_managed_builtin_targets(&extensions)?;
 
     // A missing source is not an uninstall request. Base cleanup only removes
@@ -400,6 +424,14 @@ pub struct ManagedPluginReconcile {
 }
 
 impl ManagedPluginReconcile {
+    pub(crate) fn confirms_installed(&self, id: &str) -> bool {
+        self.installed_ids
+            .iter()
+            .chain(&self.updated_ids)
+            .chain(&self.unchanged_ids)
+            .any(|installed| installed == id)
+    }
+
     fn sort_ids(&mut self) {
         self.installed_ids.sort();
         self.updated_ids.sort();
@@ -495,7 +527,7 @@ fn discover_managed_bundles(
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(PluginReconcileError::Io(error)),
             };
-            if metadata.file_type().is_symlink() {
+            if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
                 return Err(PluginReconcileError::InvalidSource {
                     path: candidate,
                     reason: "symlink",
@@ -609,7 +641,7 @@ fn read_metadata_file(
 
 fn reject_symlinks(path: &Path, root: &Path) -> Result<(), PluginReconcileError> {
     let metadata = fs::symlink_metadata(path).map_err(PluginReconcileError::io)?;
-    if metadata.file_type().is_symlink() {
+    if metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
         return Err(PluginReconcileError::InvalidSource {
             path: path.to_owned(),
             reason: "symlink",
@@ -791,15 +823,8 @@ fn install_bundle(
 fn patch_staged_bundle(bundle: &ManagedBundle, staging: &Path) -> Result<(), PluginReconcileError> {
     if bundle.source_id != bundle.id {
         let manifest_path = staging.join(MANIFEST);
-        let mut manifest = read_metadata_file(&manifest_path, MAX_METADATA_BYTES)?;
-        manifest.insert("id".to_owned(), Value::String(bundle.id.clone()));
-        let bytes = serde_json::to_vec_pretty(&manifest).map_err(|_| {
-            PluginReconcileError::InvalidSource {
-                path: manifest_path.clone(),
-                reason: "manifest cannot be serialized",
-            }
-        })?;
-        fs::write(manifest_path, bytes).map_err(PluginReconcileError::io)?;
+        fs::write(&manifest_path, canonical_manifest(&manifest_path, &bundle.id)?)
+            .map_err(PluginReconcileError::io)?;
     }
 
     let package = read_metadata_file(&staging.join(PACKAGE), MAX_METADATA_BYTES)?;
@@ -826,6 +851,15 @@ fn patch_staged_bundle(bundle: &ManagedBundle, staging: &Path) -> Result<(), Plu
         }
     }
     Ok(())
+}
+
+fn canonical_manifest(path: &Path, id: &str) -> Result<Vec<u8>, PluginReconcileError> {
+    let mut manifest = read_metadata_file(path, MAX_METADATA_BYTES)?;
+    manifest.insert("id".to_owned(), Value::String(id.to_owned()));
+    serde_json::to_vec_pretty(&manifest).map_err(|_| PluginReconcileError::InvalidSource {
+        path: path.to_owned(),
+        reason: "manifest cannot be serialized",
+    })
 }
 
 fn plugin_runtime_entries(package: &Map<String, Value>) -> Vec<String> {

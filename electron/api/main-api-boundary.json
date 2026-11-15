@@ -25,6 +25,7 @@
     "clawhub-skill.ts",
     "cron.ts",
     "diagnostics.ts",
+    "feedback.ts",
     "fleet.ts",
     "external-connectors.ts",
     "search.ts",
@@ -60,6 +61,7 @@
     "team-graph.ts",
     "team-lifecycle.ts",
     "team-public.ts",
+    "team-prompts.ts",
     "team-task-board.ts",
     "toolchain.ts",
     "team-role-sessions.ts",
@@ -93,6 +95,9 @@
     "/api/account/refresh",
     "/api/account/logout",
     "/api/account/console/open",
+    "/api/feedback/attachments",
+    "/api/feedback/attachments/release",
+    "/api/feedback/issues",
     "/api/app/browser-relay-info",
     "/api/app-plugins",
     "/api/app-plugins/inspect",
@@ -357,6 +362,7 @@
     "/api/team/lifecycle",
     "/api/team/manual-materialize-and-create",
     "/api/team/public",
+    "/api/team/prompts",
     "/api/team/skill",
     "/api/team/task-board",
     "/api/team/trigger",
@@ -450,6 +456,18 @@
     [
       "POST",
       "/api/account/console/open"
+    ],
+    [
+      "POST",
+      "/api/feedback/attachments"
+    ],
+    [
+      "POST",
+      "/api/feedback/attachments/release"
+    ],
+    [
+      "POST",
+      "/api/feedback/issues"
     ],
     [
       "GET",
@@ -1550,6 +1568,10 @@
     [
       "POST",
       "/api/team/public"
+    ],
+    [
+      "POST",
+      "/api/team/prompts"
     ],
     [
       "POST",

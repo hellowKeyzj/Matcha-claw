@@ -15,5 +15,6 @@ esac
 
 export OPENCLAW_EMBEDDED_IN="MatchaClaw"
 OPENCLAW_ENTRY="$INSTALL_DIR/resources/openclaw/openclaw.mjs"
+STORAGE_CLI="$INSTALL_DIR/resources/storage/openclaw-cli.cjs"
 
-ELECTRON_RUN_AS_NODE=1 exec "$INSTALL_DIR/MatchaClaw.exe" "$OPENCLAW_ENTRY" "$@"
+ELECTRON_RUN_AS_NODE=1 exec "$INSTALL_DIR/MatchaClaw.exe" "$STORAGE_CLI" "$OPENCLAW_ENTRY" "$@"

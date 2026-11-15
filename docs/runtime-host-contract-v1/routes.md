@@ -116,6 +116,7 @@ Evidence: [session-routes.ts](../../runtime-host/api/routes/session-routes.ts#L3
 | `PUT` | `/api/openclaw/tool-permission-mode` | Renderer allowlisted |
 | `GET` | `/api/settings`, `/api/settings/:key` | Renderer allowlisted; public snapshot excludes secrets/native raw config |
 | `POST` | `/api/settings/desired` | Renderer Settings public intent; Electron Main adapts to signed Rust desired transport |
+| `POST` | `/api/team/prompts` | Renderer allowlisted; signed Organization fixed-prompt read/save/preview, separate from Settings desired |
 | `GET` | `/api/provider-accounts`, `/api/provider-accounts/:id/has-api-key` | Renderer allowlisted |
 | `GET` | `/api/provider-models`, `/api/provider-models/selectable`, `/api/provider-models/discover` | Renderer allowlisted |
 | `GET` | `/api/capability-routing` | Renderer allowlisted |
@@ -126,6 +127,24 @@ Evidence: [session-routes.ts](../../runtime-host/api/routes/session-routes.ts#L3
 | `POST` | `/api/skills/readme` | child direct; not present in current Electron public allowlist |
 | `POST` | `/api/clawhub/search` | Renderer allowlisted; Rust external ClawHub registry search |
 | `GET` | `/api/subagents/*` | `LEGACY-REJECTED` (registered as POST routes) |
+
+### Team 固定提示词
+
+Renderer 与 signed child 均用 `POST /api/team/prompts`，不经 `team.runtime` 或 Settings desired；Electron 拒绝 query，输入严格按 operation 解码，Rust 拒绝未知字段。签名 endpoint 固定此 path、subject=`team-prompts`、capability 为本次 operation；read 用 `team:read`，save／preview 用 `team:write`。[VERIFY: electron/api/route-boundary.ts:363,694] [VERIFY: electron/api/routes/team-prompts.ts:17-33] [VERIFY: electron/main/runtime-host-delivery/transport/teams/prompts.ts:35-49] [VERIFY: runtime-host/modules/organization/src/adapters/loopback/prompts.rs:17-69]
+
+| operation | 精确请求字段（除 `operation`） | 200 响应 |
+| --- | --- | --- |
+| `team.prompts.read` | 无 | `{revision,values,defaults}` |
+| `team.prompts.save` | `{expectedRevision,values}` | `{revision,values}`；Organization SQLite 单例事务 CAS 成功后整体替换、revision 加一 |
+| `team.prompts.preview` | `{values,group,variant}` | `{prompt}`；只组装草稿，不保存或执行 |
+
+`values`／`defaults` 是精确 19 键的字符串 map，原始 UTF-8 单字段 ≤64 KiB、合计 ≤512 KiB；save／preview 还要求非空、默认 `{{插槽}}` 名称及次数完全一致，不允许新增或删除插槽，插入值不递归替换。JSON 转义后的请求封套在 Electron 与 child 均限 4 MiB，不把封套限制当成原文预算。`expectedRevision` 为非负安全整数，缺设置记录时 revision 0；冲突不覆盖。group 为 discussion/design/execution/repair/introduction；单形态组 discussion/design/introduction 使用 variant=`work`，execution 接受 work/review，repair 接受 missing/declared/unreadable。样例复用生产拼装，不是 native 运行验收。[VERIFY: src/types/team-prompts.ts:1-42,70-83,133-148] [VERIFY: runtime-host/modules/organization/src/prompts/mod.rs:7-115] [VERIFY: runtime-host/modules/organization/src/prompts/preview.rs:14-66] [VERIFY: runtime-host/modules/organization/src/store/prompts.rs:15-33] [VERIFY: runtime-host/modules/organization/src/store/records/mod.rs:165-169] [VERIFY: runtime-host/modules/organization/src/adapters/loopback/mod.rs:30,275-278]
+
+业务错误使用 `{success:false,error:string,code:string,key?:string}`：400 `TEAM_PROMPTS_INVALID`（字段错误可带 key；error 为校验原因），409 `TEAM_PROMPTS_CONFLICT`，503 `TEAM_PROMPTS_UNAVAILABLE` 或 `TEAM_PROMPTS_OUTCOME_UNKNOWN`；只有 INVALID 允许 key。signed child 授权失败为 401，由 Electron 转安全 unavailable／save unknown，不透传未识别响应。save 的送达／提交或响应结果未知不等于未保存，客户端阻止再次 save，显式 read 回读后保留本地编辑再决定，不自动重发。[VERIFY: runtime-host/modules/organization/src/adapters/loopback/prompts.rs:108-149] [VERIFY: src/types/team-prompts.ts:108-122] [VERIFY: electron/main/runtime-host-delivery/transport/teams/prompts.ts:51-68] [VERIFY: src/lib/team-prompts-api.ts:31-53] [VERIFY: src/plugins/teams/settings/useTeamPrompts.ts:32-87]
+
+设置保存不改变 graph／run snapshot、端口枚举或重试预算；Activity 首次登记在刷新后的同一事务中冻结 prompt，既有 retry／restore 不重拼。讨论／设计仍走 system provenance，Matcha native `runs.submit` 当前无该注入字段，本轮未改 server 或降为用户正文；因此 API／preview 成功不证明 Matcha 已消费。[VERIFY: runtime-host/modules/organization/src/store/durable.rs:470-505,1558-1599] [VERIFY: runtime-host/modules/organization/src/store/facts/transaction.rs:354-366] [VERIFY: runtime-host/host/src/composition/host/ports/organization.rs:290-319] [VERIFY: runtime-host/integrations/matcha-agent/src/session/adapters/runtime.rs:302-313] [VERIFY: matcha-agent/app-server/src/session/dispatch.rs:55-63]
+
+### 渠道
 
 渠道适配按已授权的 ClawX 行为对齐，native 基线为 OpenClaw `2026.9.2`；当前 Renderer 入口以 `src/lib/channel-runtime.ts` 为准：
 
@@ -172,9 +191,15 @@ Evidence: [openclaw-routes.ts](../../runtime-host/api/routes/openclaw-routes.ts#
 
 Evidence: [route-boundary.ts](../../electron/api/route-boundary.ts#L172-L173)、[toolchain.ts](../../electron/api/routes/toolchain.ts#L8-L88)、[security-routes.ts](../../runtime-host/api/routes/security-routes.ts#L16-L20)、[file-routes.ts](../../runtime-host/api/routes/file-routes.ts#L18-L38)。
 
-### Cron model 字段
+### Cron 列表与写入回执
 
-`GET /api/cron/jobs` 的 `jobs[]` 与 create/update/toggle 完成后从 `/api/cron/results` 领取的 `CronJob` 使用 `model?: string`：有覆盖时返回非空字符串，无覆盖时省略字段，不返回 `null`，也不填入解析后的默认模型。
+`GET /api/cron/jobs` 按 runtime-instance 读原生目录，隐藏停用的系统任务，不排除暂停的普通任务或当前表单不能编辑的任务。列表与 `/api/cron/results` 的写入回执共用任务投影；回执按本次 Call 和原生 job ID 领取，不套用列表的可见性规则。
+
+- `agentId` 是显式配置，可省略；`effectiveAgentId` 是 OpenClaw 读列表时解析的执行 Agent，只读，不保证出现在写入回执。`sessionBound`、`formReadOnly` 仅为展示与表单提示，不改变原生权限。
+- `message` 只投影 Agent 指令或系统事件文本。`on-exit`、`stream` 只投影计划类型；`default` 表示未显式配置投递，`webhook` 只投影模式，`announce` 只投影实际提供的路由字段。不公开会话 key、命令、执行权限或 webhook URL。
+- 编辑只提交改动字段。未改计划不写 `schedule`，保留原生错峰；替换计划时由 OpenClaw 按新计划确定错峰。OpenClaw 列表提供 `configRevision` 时，编辑以 `input.expectedConfigRevision` 原样提交；版本冲突由原生拒绝，不重放。暂停或恢复仍只写 `enabled`。
+
+列表及 create/update/toggle 的 `CronJob` 使用 `model?: string`：有覆盖时返回非空字符串，无覆盖时省略字段，不返回 `null`，也不填入解析后的默认模型。
 
 create/update 的 capability envelope `input.model` 使用 `model?: string | null`：
 
@@ -185,7 +210,7 @@ create/update 的 capability envelope `input.model` 使用 `model?: string | nul
 
 Renderer store 的 create 白名单保留 `model`，update 沿现有输入透传；JSON 序列化省略 `undefined`、保留 `null`。Electron 只校验和转发公开 DTO，不解析默认模型；OpenClaw 仍是 Cron 原生事实与模型执行策略的 owner。
 
-Evidence: [Cron types](../../src/types/cron.ts)、[Cron store](../../src/stores/cron.ts)、[Cron route](../../electron/api/routes/cron.ts)、[Cron transport](../../electron/main/runtime-host-delivery/transport/cron.ts)。
+Evidence: [Cron types](../../src/types/cron.ts)、[Cron store](../../src/plugins/tasks/stores/cron.ts)、[Cron route](../../electron/api/routes/cron.ts)、[Cron transport](../../electron/main/runtime-host-delivery/transport/cron.ts)。
 
 ## F. external connector and Remote Fleet
 

@@ -1,3 +1,4 @@
+use organization::run::event::{DesignInvalidation, RunListInvalidation, RunProjectionInvalidation};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _, ser::SerializeMap};
 use serde_json::Value;
 
@@ -65,6 +66,26 @@ where
     (value == serde_json::to_value(&endpoint).map_err(D::Error::custom)?)
         .then_some(endpoint)
         .ok_or_else(|| D::Error::custom("invalid Matcha endpoint"))
+}
+
+#[cfg(test)]
+fn deserialize_product_runtime_endpoint<'de, D>(
+    deserializer: D,
+) -> Result<platform::endpoint::runtime_address::RuntimeEndpoint, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    for identity in [
+        runtime_directory::RuntimeDriverIdentity::open_claw(),
+        runtime_directory::RuntimeDriverIdentity::matcha_agent(),
+    ] {
+        let endpoint = identity.endpoint();
+        if value == serde_json::to_value(&endpoint).map_err(D::Error::custom)? {
+            return Ok(endpoint);
+        }
+    }
+    Err(D::Error::custom("invalid product runtime endpoint"))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -430,7 +451,9 @@ pub(crate) enum SafeEvent {
     #[serde(rename = "board:resync")]
     BoardResync {},
     #[serde(rename = "organization.changed")]
-    OrganizationChanged {},
+    OrganizationChanged {
+        change: SafeOrganizationChange,
+    },
     #[serde(rename = "world.changed")]
     WorldChanged {
         world: world_protocol::ids::WorldRef,
@@ -445,7 +468,7 @@ pub(crate) enum SafeEvent {
     },
     #[serde(rename = "cron.changed")]
     CronChanged {
-        #[serde(deserialize_with = "deserialize_matcha_endpoint")]
+        #[serde(deserialize_with = "deserialize_product_runtime_endpoint")]
         endpoint: platform::endpoint::runtime_address::RuntimeEndpoint,
     },
     #[serde(rename = "sessions.catalogChanged")]
@@ -459,6 +482,69 @@ pub(crate) enum SafeEvent {
         run_id: CronExecutionId,
         status: SafeCronExecutionStatus,
     },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
+pub(crate) enum SafeOrganizationChange {
+    Run {
+        #[serde(deserialize_with = "Option::deserialize")]
+        team_id: Option<String>,
+        run_id: String,
+        #[serde(with = "RunProjectionInvalidationWire")]
+        projections: RunProjectionInvalidation,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_idempotency_key"
+        )]
+        idempotency_key: Option<String>,
+    },
+    Team {
+        team_id: String,
+        list: bool,
+        snapshot: bool,
+    },
+    Resync {},
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(remote = "RunProjectionInvalidation", deny_unknown_fields)]
+struct RunProjectionInvalidationWire {
+    #[serde(with = "RunListInvalidationWire")]
+    list: RunListInvalidation,
+    #[serde(with = "DesignInvalidationWire")]
+    design: DesignInvalidation,
+    snapshot: bool,
+    reviews: bool,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(remote = "RunListInvalidation", rename_all = "lowercase")]
+enum RunListInvalidationWire {
+    None,
+    Changed,
+    Unavailable,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
+#[serde(remote = "DesignInvalidation", rename_all = "lowercase")]
+enum DesignInvalidationWire {
+    None,
+    Workspace,
+    All,
+}
+
+#[cfg(test)]
+fn deserialize_idempotency_key<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]

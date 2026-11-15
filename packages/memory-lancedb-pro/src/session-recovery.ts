@@ -88,7 +88,7 @@ export function resolveReflectionSessionSearchDirs(params: {
   addDir(join(params.workspaceDir, "sessions"));
 
   const openclawHomes: string[] = [];
-  addHome(openclawHomes, asNonEmptyString(process.env.OPENCLAW_HOME));
+  addHome(openclawHomes, asNonEmptyString(process.env.OPENCLAW_STATE_DIR) || asNonEmptyString(process.env.OPENCLAW_HOME));
   addHome(openclawHomes, deriveOpenClawHomeFromWorkspacePath(params.workspaceDir));
   if (params.currentSessionFile) {
     addHome(openclawHomes, deriveOpenClawHomeFromSessionFilePath(params.currentSessionFile));

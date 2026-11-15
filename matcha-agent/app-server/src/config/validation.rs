@@ -79,7 +79,7 @@ pub(super) fn env_name(name: &str) -> bool {
         && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
 }
 
-pub(super) fn validate(config: &Config) -> rpc::Result<()> {
+pub(crate) fn validate(config: &Config) -> rpc::Result<()> {
     if config.agent_deletions.iter().any(|(id, receipt)| {
         id.eq_ignore_ascii_case(DEFAULT_AGENT_ID)
             || receipt.agent_id.eq_ignore_ascii_case(DEFAULT_AGENT_ID)

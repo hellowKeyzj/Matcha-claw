@@ -34,6 +34,8 @@ pub struct HostInput {
     pub open_claw_secret: GatewaySecret,
     pub organization_store: OrganizationStore,
     pub runtime_state_dir: std::path::PathBuf,
+    pub product_state_dir: std::path::PathBuf,
+    pub runtime_local_dir: std::path::PathBuf,
     pub world_postgres: Option<WorldPostgresConfig>,
     pub world_storage_targets: Vec<WorldPostgresConfig>,
     pub world_source_access: Option<WorldSourceAccessConfig>,

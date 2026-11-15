@@ -1,0 +1,79 @@
+{
+  "tabTitle": "Feedback",
+  "entry": {
+    "title": "Send feedback",
+    "ariaLabel": "Open feedback workspace"
+  },
+  "kind": {
+    "bug": "Bug",
+    "feature": "Idea",
+    "experience": "Polish"
+  },
+  "severity": {
+    "minor": "Minor",
+    "major": "Disruptive",
+    "blocker": "Blocker"
+  },
+  "composer": {
+    "titlePlaceholder": "Short summary of the issue or idea",
+    "bodyPlaceholder": "Describe what happened in your own words, paste screenshots (Ctrl+V), or drop recordings…",
+    "dropHint": "Drop screenshots or recordings here",
+    "addMedia": "Media",
+    "addMediaTitle": "Add screenshots or screen recordings (drag & drop or paste supported)",
+    "removeAttachment": "Remove attachment",
+    "previewAttachment": "Preview attachment",
+    "closePreview": "Close preview",
+    "uploading": "Preparing…"
+  },
+  "diagnostics": {
+    "toggle": "Include diagnostics",
+    "inspectAria": "Inspect automatically captured environment snapshot",
+    "snapshotTitle": "Redacted diagnostics snapshot",
+    "version": "Version",
+    "platform": "Platform",
+    "route": "Page",
+    "account": "Account",
+    "logs": "Logs",
+    "logsValue": "runtime / renderer"
+  },
+  "actions": {
+    "submit": "Submit",
+    "collectingDiagnostics": "Collecting diagnostics…",
+    "uploadingAttachments": "Uploading media…",
+    "submitting": "Submitting…",
+    "submitAnother": "Submit another",
+    "done": "Done"
+  },
+  "receipt": {
+    "title": "Feedback received",
+    "withBoth": "Included {{count}} media item(s) and redacted diagnostics",
+    "withMedia": "Included {{count}} media item(s)",
+    "withDiagnostics": "Included redacted diagnostics archive",
+    "plain": "Recorded in the issue queue"
+  },
+  "guest": {
+    "title": "Sign in to Matcha to submit feedback",
+    "subtitle": "Signing in links your report to a traceable issue number.",
+    "signIn": "Sign in",
+    "exportLocal": "Export diagnostics locally",
+    "exporting": "Exporting…",
+    "exported": "Diagnostics archive saved",
+    "exportCancelled": "Export cancelled",
+    "exportFailed": "Failed to export diagnostics archive"
+  },
+  "errors": {
+    "titleRequired": "Please enter a brief summary first",
+    "tooManyAttachments": "Up to 6 media attachments are allowed",
+    "unsupportedType": "Only PNG/JPG/WebP/GIF images and MP4/WebM/MOV videos are supported",
+    "imageTooLarge": "Each image must be 10 MB or smaller",
+    "videoTooLarge": "Each video must be 50 MB or smaller",
+    "totalTooLarge": "Attachments must total 250 MiB or less",
+    "diagnosticsTooLarge": "The diagnostics archive exceeds 50 MiB. Uncheck diagnostics to submit without it.",
+    "stageFailed": "Could not prepare attachment, please try again",
+    "diagnosticsFailed": "Diagnostics collection failed. Uncheck diagnostics to submit without it.",
+    "submitFailed": "Submission failed, please try again"
+  },
+  "toast": {
+    "pasted": "Pasted {{count}} media file(s)"
+  }
+}

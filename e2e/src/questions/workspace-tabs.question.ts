@@ -1,0 +1,21 @@
+import { notes } from '@serenity-js/core';
+import { Attribute } from '@serenity-js/web';
+import { ApplicationPluginIdentity } from './application-plugin.question.js';
+import { WorkspaceTabsPage } from '../pages/workspace-tabs.page.js';
+
+type WorkspaceNotes = { workspaceTabsBaseline: { open: boolean }; workspaceTabsMatches: boolean; workspaceTabsRestored: boolean };
+export const WorkspaceTabsWasSaved = () => notes<WorkspaceNotes>().has('workspaceTabsBaseline');
+export const WorkspaceTabsApplicationWasSaved = () => notes().has('applicationPlugin');
+export const WorkspaceTabsBaseline = () => notes<WorkspaceNotes>().get('workspaceTabsBaseline');
+export const WorkspaceTabsMatch = () => notes<WorkspaceNotes>().get('workspaceTabsMatches');
+export const WorkspaceTabsRestored = () => notes<WorkspaceNotes>().get('workspaceTabsRestored');
+export const OwnedWorkspaceTab = () => ApplicationPluginIdentity().id.as(id => `[role="tab"][data-page-id=${JSON.stringify(JSON.stringify([`application:${id}`, 'counter']))}]`);
+export const OwnedSideTabCount = () => WorkspaceTabsPage.sideTabs(OwnedWorkspaceTab()).count();
+export const OwnedMainTabCount = () => WorkspaceTabsPage.mainTabs(OwnedWorkspaceTab()).count();
+export const OwnedWorkspaceTabCount = () => WorkspaceTabsPage.tabs(OwnedWorkspaceTab()).count();
+export const OwnedWorkspaceFrameCount = () => WorkspaceTabsPage.frames(ApplicationPluginIdentity().name.as(name => `iframe[title=${JSON.stringify(name)}]`)).count();
+export const OwnedSideTabIsActive = () => Attribute.called('aria-selected').of(WorkspaceTabsPage.sideTab(OwnedWorkspaceTab()));
+export const WorkspaceChatTabIsSelected = () => Attribute.called('aria-selected').of(WorkspaceTabsPage.chatTab);
+export const WorkspaceKeyboardDraft = () => ApplicationPluginIdentity().id.as(id => `E2E keyboard draft ${id}\nKeep this text unsent.`);
+export const WorkspaceKeyboardDraftWasSaved = () => notes().has('workspaceKeyboardDraftSaved');
+export const OwnedMainTabIsActive = () => Attribute.called('aria-selected').of(WorkspaceTabsPage.mainTab(OwnedWorkspaceTab()));

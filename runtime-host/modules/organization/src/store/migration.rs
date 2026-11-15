@@ -1,161 +1,143 @@
 use std::{
     collections::BTreeMap,
-    fmt,
-    fs::{self, File, OpenOptions},
-    io::{self, Read},
-    path::{Component, Path},
+    fs::{self, OpenOptions},
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
-use serde::Serialize;
-use sha2::{Digest, Sha256};
+use rusqlite::{Connection, OpenFlags, backup::{Backup, StepResult}};
+use serde_json::Value;
 
 use super::{
-    StoreFault,
-    codec::{MAX_LOG_BYTES, recover_log},
+    SchemaUpgradeStage, StoreFault,
     content::ContentStore,
-    records::{decode_all, encode_all},
-    sqlite::Database,
+    records,
+    schema::{self, RecordKind, StoredRecord},
+    sqlite::WriteTransaction,
 };
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MigrationReport {
-    source_header_schema_version: u8,
-    source_epoch: u64,
-    source_sha256: String,
-    committed_prefix_sha256: String,
-    committed_bytes: u64,
-    ignored_tail_bytes: u64,
-    target_epoch: u64,
-    record_counts: BTreeMap<String, usize>,
-    content_hashes_verified: bool,
+static NEXT_BACKUP: AtomicU64 = AtomicU64::new(0);
+
+// The caller holds BEGIN IMMEDIATE and has rechecked user_version before entering.
+pub(super) fn upgrade_task_numbers(transaction: &mut WriteTransaction<'_>, path: &Path) -> Result<(), StoreFault> {
+    let (records, contents) = (|| {
+        if !transaction.initialized() { return Err(StoreFault::MigrationRequired); }
+        let mut records = transaction.read_all()?;
+        assign_task_numbers(&mut records)?;
+        let contents = ContentStore::new(path.parent().ok_or(StoreFault::InvalidFacts)?.to_owned());
+        records::decode_all(&records, &contents)?.validate().map_err(|_| StoreFault::InvalidFacts)?;
+        Ok((records, contents))
+    })().map_err(|cause| SchemaUpgradeStage::Preflight.failure(cause))?;
+    backup_schema_two(path, transaction.epoch())
+        .map_err(|cause| SchemaUpgradeStage::Backup.failure(cause))?;
+    for record in records.iter().filter(|record| matches!(record.key.kind, RecordKind::Team | RecordKind::RunHeader)) {
+        transaction.put(record).map_err(|cause| SchemaUpgradeStage::Write.failure(cause))?;
+    }
+    (|| {
+        records::decode_all(&transaction.read_all()?, &contents)?
+            .validate().map_err(|_| StoreFault::InvalidFacts)
+    })().map_err(|cause| SchemaUpgradeStage::Verification.failure(cause))?;
+    transaction.set_schema_version(schema::VERSION)
+        .map_err(|cause| SchemaUpgradeStage::Write.failure(cause))
 }
 
-pub enum MigrationError {
-    InvalidPaths,
-    SourceNotFile,
-    SourceRead(io::ErrorKind),
-    OutputExists,
-    OutputCreate(io::ErrorKind),
-    Store(StoreFault),
-    Verification,
+pub(super) fn assign_task_numbers(records: &mut [StoredRecord]) -> Result<(), StoreFault> {
+    let mut high_water = BTreeMap::<String, u32>::new();
+    for record in records.iter().filter(|record| record.key.kind == RecordKind::Team) {
+        let team = record.team_id.as_ref().ok_or(StoreFault::InvalidFacts)?;
+        if high_water.insert(team.clone(), 0).is_some() { return Err(StoreFault::InvalidFacts); }
+    }
+    let mut headers = records.iter().enumerate()
+        .filter(|(_, record)| record.key.kind == RecordKind::RunHeader)
+        .map(|(index, record)| Ok((
+            record.team_id.clone().ok_or(StoreFault::InvalidFacts)?,
+            record.run_id.clone().ok_or(StoreFault::InvalidFacts)?,
+            index,
+        )))
+        .collect::<Result<Vec<_>, StoreFault>>()?;
+    // Schema 2 has no immutable Run creation order. This is a one-time upgrade order.
+    headers.sort_by(|left, right| (&left.0, left.1.as_bytes()).cmp(&(&right.0, right.1.as_bytes())));
+    for (team, _, index) in headers {
+        let number = high_water.get_mut(&team).ok_or(StoreFault::InvalidFacts)?;
+        *number = number.checked_add(1).ok_or(StoreFault::InvalidFacts)?;
+        insert_number(&mut records[index], "task_number", *number)?;
+    }
+    for record in records.iter_mut().filter(|record| record.key.kind == RecordKind::Team) {
+        let number = high_water.get(record.team_id.as_ref().ok_or(StoreFault::InvalidFacts)?)
+            .ok_or(StoreFault::InvalidFacts)?;
+        insert_number(record, "task_number_high_water_mark", *number)?;
+    }
+    Ok(())
 }
 
-impl fmt::Display for MigrationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidPaths => formatter.write_str(
-                "organization migration requires an absolute source and a database in a new offline output directory",
-            ),
-            Self::SourceNotFile => formatter.write_str("organization migration source is not a regular file"),
-            Self::SourceRead(_) => formatter.write_str("organization migration source could not be read"),
-            Self::OutputExists => formatter.write_str("organization migration output already exists; nothing was overwritten"),
-            Self::OutputCreate(_) => formatter.write_str("organization migration output could not be created"),
-            Self::Store(error) => error.fmt(formatter),
-            Self::Verification => formatter.write_str("organization migration verification failed"),
+fn insert_number(record: &mut StoredRecord, field: &str, number: u32) -> Result<(), StoreFault> {
+    let mut value: Value = serde_json::from_slice(&record.payload).map_err(|_| StoreFault::CorruptRecord)?;
+    let fields = value.as_object_mut().ok_or(StoreFault::CorruptRecord)?;
+    if fields.insert(field.to_owned(), Value::from(number)).is_some() { return Err(StoreFault::InvalidFacts); }
+    record.payload = serde_json::to_vec(&value).map_err(|_| StoreFault::InvalidFacts)?;
+    Ok(())
+}
+
+fn backup_schema_two(path: &Path, epoch: u64) -> Result<(), StoreFault> {
+    let source = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(super::sqlite::read_error)?;
+    source.busy_timeout(Duration::from_millis(500)).map_err(super::sqlite::read_error)?;
+    let version: u8 = source.pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(super::sqlite::read_error)?;
+    let source_epoch: u64 = source.query_row("SELECT epoch FROM organization_meta WHERE singleton=1", [], |row| row.get(0))
+        .map_err(super::sqlite::read_error)?;
+    if version != 2 || source_epoch != epoch { return Err(StoreFault::RecoveryRequired); }
+    let (temporary, backup_path, file) = loop {
+        let sequence = NEXT_BACKUP.fetch_add(1, Ordering::Relaxed);
+        let name = path.file_name().ok_or(StoreFault::InvalidFacts)?.to_string_lossy();
+        let name = format!("{name}.schema-2.{epoch}.{}.{sequence}.backup", std::process::id());
+        let backup_path = path.with_file_name(&name);
+        if backup_path.try_exists().map_err(|error| StoreFault::Commit(error.kind()))? { continue; }
+        let temporary = path.with_file_name(format!(".{name}.tmp"));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
         }
-    }
-}
-
-impl fmt::Debug for MigrationError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, formatter)
-    }
-}
-
-impl std::error::Error for MigrationError {}
-
-impl From<StoreFault> for MigrationError {
-    fn from(error: StoreFault) -> Self {
-        Self::Store(error)
-    }
-}
-
-/// Creates a verified offline artifact; never publishes it into a running owner's directory.
-/// The original log is retained unchanged, including any incomplete trailing frame.
-pub fn migrate_legacy_log(
-    source_log: &Path,
-    target_db: &Path,
-) -> Result<MigrationReport, MigrationError> {
-    let output = target_db.parent().ok_or(MigrationError::InvalidPaths)?;
-    if !source_log.is_absolute()
-        || !target_db.is_absolute()
-        || target_db.file_name().is_none()
-        || output.parent().is_none()
-        || target_db
-            .components()
-            .any(|component| matches!(component, Component::CurDir | Component::ParentDir))
-    {
-        return Err(MigrationError::InvalidPaths);
-    }
-    let mut source = File::open(source_log)
-        .map_err(|error| MigrationError::SourceRead(error.kind()))?;
-    if !source
-        .metadata()
-        .map_err(|error| MigrationError::SourceRead(error.kind()))?
-        .is_file()
-    {
-        return Err(MigrationError::SourceNotFile);
-    }
-    let mut bytes = Vec::new();
-    source
-        .by_ref()
-        .take(MAX_LOG_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| MigrationError::SourceRead(error.kind()))?;
-    let recovered = recover_log(bytes.as_slice())?;
-    let committed_len = usize::try_from(recovered.committed_len)
-        .map_err(|_| MigrationError::Verification)?;
-    let mut report = MigrationReport {
-        source_header_schema_version: bytes[8],
-        source_epoch: recovered.epoch,
-        source_sha256: format!("{:x}", Sha256::digest(&bytes)),
-        committed_prefix_sha256: format!("{:x}", Sha256::digest(&bytes[..committed_len])),
-        committed_bytes: recovered.committed_len,
-        ignored_tail_bytes: (bytes.len() - committed_len) as u64,
-        target_epoch: 0,
-        record_counts: BTreeMap::new(),
-        content_hashes_verified: false,
+        match options.open(&temporary) {
+            Ok(file) => break (temporary, backup_path, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(StoreFault::Commit(error.kind())),
+        }
     };
-
-    // Exclusive directory creation keeps both the database and immutable bodies away
-    // from any existing owner. A failed artifact is retained, never reused or published.
-    fs::create_dir(output).map_err(output_error)?;
-    let target = OpenOptions::new().write(true).create_new(true).open(target_db)
-        .map_err(output_error)?;
-    drop(target);
-    let contents = ContentStore::new(output.to_path_buf());
-    let mut database = Database::open(target_db)?;
-    let mut transaction = database.begin()?;
-    if transaction.initialized() || transaction.epoch() != 0 || !transaction.read_all()?.is_empty() {
-        return Err(MigrationError::Verification);
+    let result = (|| {
+        let mut destination = Connection::open(&temporary).map_err(super::sqlite::write_error)?;
+        destination.execute_batch("PRAGMA synchronous=FULL;").map_err(super::sqlite::write_error)?;
+        {
+            let backup = Backup::new(&source, &mut destination).map_err(super::sqlite::write_error)?;
+            match backup.step(-1).map_err(super::sqlite::write_error)? {
+                StepResult::Done => {}
+                StepResult::Busy | StepResult::Locked => return Err(StoreFault::WriterBusy),
+                _ => return Err(StoreFault::RecoveryRequired),
+            }
+        }
+        let version: u8 = destination.pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(super::sqlite::read_error)?;
+        let backup_epoch: u64 = destination.query_row("SELECT epoch FROM organization_meta WHERE singleton=1", [], |row| row.get(0))
+            .map_err(super::sqlite::read_error)?;
+        if version != 2 || backup_epoch != epoch { return Err(StoreFault::RecoveryRequired); }
+        drop(destination);
+        file.sync_all().map_err(|error| StoreFault::Commit(error.kind()))
+    })();
+    drop(file);
+    if let Err(error) = result {
+        let _ = fs::remove_file(temporary);
+        return Err(error);
     }
-    let mut records = encode_all(&recovered.facts, &contents)?;
-    records.sort_by(|left, right| left.key.cmp(&right.key));
-    for record in &records {
-        transaction.put(record)?;
-        *report.record_counts.entry(format!("{:?}", record.key.kind)).or_default() += 1;
+    if let Err(error) = super::content::publish(&temporary, &backup_path) {
+        let _ = fs::remove_file(temporary);
+        return Err(StoreFault::Commit(error.kind()));
     }
-    let mut imported = transaction.read_all()?;
-    imported.sort_by(|left, right| left.key.cmp(&right.key));
-    if imported != records {
-        return Err(MigrationError::Verification);
-    }
-    // ContentStore::read checks every referenced body's length and SHA-256; decoding
-    // also restores domain invariants without performing startup recovery.
-    if decode_all(&imported, &contents)? != recovered.facts {
-        return Err(MigrationError::Verification);
-    }
-    transaction.mark_initialized()?;
-    report.target_epoch = transaction.commit()?;
-    report.content_hashes_verified = true;
-    Ok(report)
-}
-
-fn output_error(error: io::Error) -> MigrationError {
-    if error.kind() == io::ErrorKind::AlreadyExists {
-        MigrationError::OutputExists
-    } else {
-        MigrationError::OutputCreate(error.kind())
-    }
+    #[cfg(not(windows))]
+    fs::remove_file(&temporary).map_err(|error| StoreFault::Commit(error.kind()))?;
+    super::content::sync_directory(path.parent().ok_or(StoreFault::InvalidFacts)?)
+        .map_err(|error| StoreFault::Commit(error.kind()))
 }

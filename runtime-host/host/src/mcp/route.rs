@@ -1,5 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
+use organization::TeamMcpInvocation;
 use platform::{
     capability::CapabilityDecisionVerifier,
     loopback::{
@@ -23,6 +24,14 @@ const MAINTENANCE_PATHS: &[RoutePath] = &[RoutePath::Exact(Family::Maintenance.p
 struct ToolRequest {
     name: String,
     arguments: Map<String, Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeamRequest {
+    name: String,
+    arguments: Map<String, Value>,
+    invocation: Option<TeamMcpInvocation>,
 }
 
 pub(crate) fn descriptor(
@@ -122,7 +131,7 @@ async fn handle_maintenance(
     request: Request,
 ) -> Response {
     let tool = match authorize(&request, &verifier, Family::Maintenance).await {
-        Ok(tool) => tool,
+        Ok((tool, _)) => tool,
         Err(response) => return response,
     };
     match maintenance.execute_mcp(&tool.name, &tool.arguments).await {
@@ -140,14 +149,26 @@ async fn handle_team(
     resolver: Arc<dyn organization::RoleSessionIdentityResolver>,
     request: Request,
 ) -> Response {
-    let tool = match authorize(&request, &verifier, Family::Team).await {
+    let (tool, invocation) = match authorize(&request, &verifier, Family::Team).await {
         Ok(tool) => tool,
         Err(response) => return response,
     };
-    match org
-        .execute_team_mcp(tool.name, Value::Object(tool.arguments), resolver)
-        .await
-    {
+    let result = match invocation {
+        Some(invocation) => {
+            org.execute_bound_team_mcp(
+                tool.name,
+                Value::Object(tool.arguments),
+                invocation,
+                resolver,
+            )
+            .await
+        }
+        None => {
+            org.execute_team_mcp(tool.name, Value::Object(tool.arguments), resolver)
+                .await
+        }
+    };
+    match result {
         Ok(result) => Response::json(200, result),
         Err(_) => team_unavailable(),
     }
@@ -159,7 +180,7 @@ async fn handle_wiki(
     request: Request,
 ) -> Response {
     let tool = match authorize(&request, &verifier, Family::Wiki).await {
-        Ok(tool) => tool,
+        Ok((tool, _)) => tool,
         Err(response) => return response,
     };
     match wiki.execute_mcp(&tool.name, &tool.arguments).await {
@@ -175,15 +196,31 @@ async fn authorize(
     request: &Request,
     verifier: &Mutex<CapabilityDecisionVerifier>,
     family: Family,
-) -> Result<ToolRequest, Response> {
+) -> Result<(ToolRequest, Option<TeamMcpInvocation>), Response> {
     if request.method() != "POST" {
         return Err(Response::not_found());
     }
     let Some(authorization) = request.bearer_authorization() else {
         return Err(unauthorized(family));
     };
-    let tool = serde_json::from_slice::<ToolRequest>(&request.body)
-        .map_err(|_| Response::bad_request())?;
+    let (tool, invocation) = match family {
+        Family::Team => {
+            let tool = serde_json::from_slice::<TeamRequest>(&request.body)
+                .map_err(|_| Response::bad_request())?;
+            (
+                ToolRequest {
+                    name: tool.name,
+                    arguments: tool.arguments,
+                },
+                tool.invocation,
+            )
+        }
+        Family::Wiki | Family::Maintenance => (
+            serde_json::from_slice::<ToolRequest>(&request.body)
+                .map_err(|_| Response::bad_request())?,
+            None,
+        ),
+    };
     let allowed = match family {
         Family::Team => organization::is_team_tool(&tool.name),
         Family::Wiki => wiki::is_wiki_tool(&tool.name),
@@ -210,7 +247,7 @@ async fn authorize(
             if decision.principal() == family.principal()
                 && decision.revision() == revision(&request.body) =>
         {
-            Ok(tool)
+            Ok((tool, invocation))
         }
         _ => Err(unauthorized(family)),
     }

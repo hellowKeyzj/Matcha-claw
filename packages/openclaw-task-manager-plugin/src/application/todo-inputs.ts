@@ -7,6 +7,8 @@ type TodoWriteInput = {
   newTodos: TodoItem[]
 }
 
+type TodoListField = 'todos' | 'oldTodos' | 'newTodos'
+
 function readTodoStatus(value: unknown, field: string): TodoStatus {
   if (value === 'pending' || value === 'in_progress' || value === 'completed') {
     return value
@@ -25,7 +27,7 @@ function optionalNonEmptyString(item: Record<string, unknown>, field: string, pa
   return value.trim()
 }
 
-function parseTodoItem(value: unknown, field: 'oldTodos' | 'newTodos', index: number): TodoItem {
+function parseTodoItem(value: unknown, field: TodoListField, index: number): TodoItem {
   const path = `${field}[${index}]`
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new TaskStoreError('invalid_params', `${path} must be an object`)
@@ -52,7 +54,7 @@ function parseTodoItem(value: unknown, field: 'oldTodos' | 'newTodos', index: nu
   }
 }
 
-function parseTodoItems(value: unknown, field: 'oldTodos' | 'newTodos'): TodoItem[] {
+export function parseTodoItems(value: unknown, field: TodoListField): TodoItem[] {
   if (!Array.isArray(value)) {
     throw new TaskStoreError('invalid_params', `${field} must be an array`)
   }

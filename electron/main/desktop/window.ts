@@ -21,6 +21,7 @@ interface WindowRightDockState {
   baseWidth: number;
   dockedX: number;
   dockedWidth: number;
+  closeOnRestore?: () => void;
 }
 
 interface WindowRightDockOptions {
@@ -46,8 +47,18 @@ function getWindowRightDockState(win: BrowserWindow): WindowRightDockState | nul
 }
 
 function setTrackedWindowRightDockState(win: BrowserWindow, state: WindowRightDockState | null): void {
+  const previous = getWindowRightDockState(win);
+  const closeOnRestore = state && state.width > 0 ? state.closeOnRestore : undefined;
+  if (previous?.closeOnRestore && previous.closeOnRestore !== closeOnRestore) {
+    win.removeListener('unmaximize', previous.closeOnRestore);
+    win.removeListener('leave-full-screen', previous.closeOnRestore);
+  }
   if (state && state.width > 0) {
     rightDockStateByWindow.set(win, state);
+    if (closeOnRestore && closeOnRestore !== previous?.closeOnRestore) {
+      win.on('unmaximize', closeOnRestore);
+      win.on('leave-full-screen', closeOnRestore);
+    }
   } else {
     rightDockStateByWindow.delete(win);
   }
@@ -67,8 +78,9 @@ function reconcileWindowRightDockState(win: BrowserWindow, bounds: Rectangle = w
   }
   const nextState = {
     ...state,
-    width: Math.max(state.width, bounds.width - state.baseWidth),
+    width: Math.max(0, bounds.width - state.baseWidth),
     baseX: bounds.x,
+    baseWidth: Math.min(state.baseWidth, bounds.width),
     dockedX: bounds.x,
     dockedWidth: bounds.width,
   };
@@ -158,48 +170,28 @@ export function setWindowRightDockWidth(
   options: WindowRightDockOptions = {},
 ): { appliedWidth: number } {
   const requestedWidth = normalizeRightDockWidth(width);
-  const hasCurrentDockWidth = options.currentDockWidth !== undefined && Number.isFinite(options.currentDockWidth);
   if (win.isMaximized() || win.isFullScreen()) {
-    if (requestedWidth === 0) {
-      setTrackedWindowRightDockState(win, null);
-      return { appliedWidth: 0 };
+    const state = getWindowRightDockState(win);
+    if (requestedWidth === 0 && state && !state.closeOnRestore) {
+      const closeOnRestore = () => {
+        if (win.isMaximized() || win.isFullScreen()) return;
+        setWindowRightDockWidth(win, 0);
+      };
+      setTrackedWindowRightDockState(win, { ...state, closeOnRestore });
+    } else if (requestedWidth > 0 && state?.closeOnRestore) {
+      setTrackedWindowRightDockState(win, { ...state, closeOnRestore: undefined });
     }
-    return { appliedWidth: hasCurrentDockWidth ? normalizeRightDockWidth(options.currentDockWidth ?? 0) : getWindowRightDockState(win)?.width ?? 0 };
+    return { appliedWidth: 0 };
   }
 
   const bounds = win.getContentBounds();
-  const trackedState = getWindowRightDockState(win);
-  const previousState = trackedState && bounds.x === trackedState.dockedX && bounds.width === trackedState.dockedWidth
-    ? trackedState
-    : reconcileWindowRightDockState(win, bounds);
-  const previousWidth = hasCurrentDockWidth
-    ? normalizeRightDockWidth(options.currentDockWidth ?? 0)
-    : previousState?.width ?? 0;
-  const currentBoundsAreBase = hasCurrentDockWidth && previousWidth === 0;
-  const baseX = currentBoundsAreBase
-    ? bounds.x
-    : previousState?.baseX ?? bounds.x;
-  const baseWidth = currentBoundsAreBase
-    ? bounds.width
-    : previousState?.baseWidth ?? Math.max(1, bounds.width - previousWidth);
+  const previousState = reconcileWindowRightDockState(win, bounds);
+  const previousWidth = previousState?.width ?? 0;
+  const baseX = previousState?.baseX ?? bounds.x;
+  const baseWidth = previousState?.baseWidth ?? bounds.width;
 
   if (requestedWidth > 0 && options.resizeWindow === false) {
-    const appliedWidth = Math.min(requestedWidth, Math.max(0, bounds.width - 1));
-    setTrackedWindowRightDockState(
-      win,
-      appliedWidth > 0
-        ? createWindowRightDockState(
-          appliedWidth,
-          previousState && bounds.x === previousState.dockedX && bounds.width === previousState.dockedWidth
-            ? previousState.baseX
-            : bounds.x,
-          Math.max(1, bounds.width - appliedWidth),
-          bounds.x,
-          bounds.width,
-        )
-        : null,
-    );
-    return { appliedWidth };
+    return { appliedWidth: previousWidth };
   }
 
   const workArea = screen.getDisplayMatching(bounds).workArea;

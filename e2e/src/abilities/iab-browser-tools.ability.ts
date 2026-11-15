@@ -42,6 +42,44 @@ export class IabBrowserTools extends Ability {
     return pages[0];
   }
 
+  private async workspaceChoices() {
+    return (await this.overlay()).locator('[role="menu"].choices');
+  }
+
+  async readWorkspaceChoices() {
+    const menu = await this.workspaceChoices();
+    await menu.waitFor({ state: 'visible', timeout });
+    return menu.evaluate(element => ({
+      page: element.querySelector('.choice-page')?.textContent ?? null,
+      items: Array.from(element.querySelectorAll('[data-choice]'), item => ({
+        label: item.getAttribute('title'), selected: item.hasAttribute('data-selected'), focused: item === document.activeElement,
+      })),
+    }), undefined, { timeout });
+  }
+
+  async turnWorkspaceChoices(direction: 'previous' | 'next'): Promise<void> {
+    const label = direction === 'previous' ? /^(上一页|Previous page|前のページ|Предыдущая страница)$/i
+      : /^(下一页|Next page|次のページ|Следующая страница)$/i;
+    await (await this.workspaceChoices()).getByRole('menuitem', { name: label }).click({ timeout });
+  }
+
+  async selectWorkspaceChoice(label: string): Promise<void> {
+    await (await this.workspaceChoices()).locator(`[data-choice][title=${JSON.stringify(label)}]`).click({ timeout });
+    await this.waitForWorkspaceChoicesClosed();
+  }
+
+  async dismissWorkspaceChoices(): Promise<void> {
+    const menu = await this.workspaceChoices();
+    await menu.waitFor({ state: 'visible', timeout });
+    await menu.page().keyboard.press('Escape');
+    await this.waitForWorkspaceChoicesClosed();
+  }
+
+  private async waitForWorkspaceChoicesClosed(): Promise<void> {
+    const menu = await this.workspaceChoices();
+    await waitFor(() => menu.count(), count => count === 0, 'The owned choices menu did not close');
+  }
+
   async dismissMenu(): Promise<void> {
     if (await this.more.getAttribute('aria-expanded') !== 'true') return;
     const overlay = await this.overlay();

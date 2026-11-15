@@ -1,4 +1,14 @@
-import type { WorkspaceController, WorkspacePane } from './extensions';
+import type { WorkspaceController, WorkspacePageTarget, WorkspacePane } from './extensions';
+
+export function oppositeWorkspacePane(pane: WorkspacePane): WorkspacePane {
+  return pane === 'main' ? 'side' : 'main';
+}
+
+export function resolveWorkspacePane(target: WorkspacePageTarget | undefined, source: WorkspacePane = 'main'): WorkspacePane | undefined {
+  if (target === 'same') return source;
+  if (target === 'opposite') return oppositeWorkspacePane(source);
+  return target;
+}
 
 export function isWorkspacePageRevealed(
   state: Pick<WorkspaceController, 'activePageIds' | 'pagePlacements' | 'open' | 'layout'>,

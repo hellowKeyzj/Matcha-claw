@@ -2,12 +2,25 @@ import { createContext, useCallback, useContext, useEffect, useEffectEvent, useL
 import { toast } from 'sonner';
 import i18n from '@/i18n';
 import { sessionIdentitiesEqual, validateSessionIdentity, type SessionIdentity } from '@/types/desktop/runtime-address';
-import { WORKSPACE_CHAT_SHOW_EVENT, WORKSPACE_PAGE_OPEN_EVENT, type WorkspacePageRequest } from './actions';
+import {
+  consumePendingGlobalWorkspacePage,
+  WORKSPACE_CHAT_SHOW_EVENT,
+  WORKSPACE_GLOBAL_PAGE_OPEN_EVENT,
+  WORKSPACE_PAGE_OPEN_EVENT,
+  type GlobalWorkspacePageRequest,
+  type WorkspacePageRequest,
+} from './actions';
 import type { WorkspaceCloseHandler, WorkspaceController, WorkspaceLayout, WorkspacePage, WorkspacePane, WorkspaceSessionPromotion } from './extensions';
-import { getProviderPane } from './page-placement';
+import { getProviderPane, resolveWorkspacePane } from './page-placement';
 
 const DEFAULT_LAYOUT: WorkspaceLayout = { position: 'right', fullscreen: false };
-const WorkspaceContext = createContext<WorkspaceController | null>(null);
+
+const WorkspaceContext = createContext<Readonly<Record<WorkspacePane, WorkspaceController>> | null>(null);
+const WorkspaceSourcePaneContext = createContext<WorkspacePane>('main');
+
+export function WorkspaceSourcePane({ pane, children }: { pane: WorkspacePane; children: ReactNode }) {
+  return <WorkspaceSourcePaneContext.Provider value={pane}>{children}</WorkspaceSourcePaneContext.Provider>;
+}
 
 type PageLifecycle = {
   handlers: Map<string, WorkspaceCloseHandler>;
@@ -57,11 +70,25 @@ function withPageDraft(page: WorkspacePage, previous: WorkspacePage | undefined,
   return page.workspaceDraftId === workspaceDraftId ? page : { ...page, workspaceDraftId };
 }
 
-function activate(state: PageState, id: string, reveal = true): PageState {
-  const pane = state.pagePlacements[id];
-  return { ...state, activePageId: id, activePageIds: { ...state.activePageIds, [pane]: id },
-    ...(reveal ? pane === 'side' ? { open: true }
-      : { layout: { ...state.layout, position: state.layout.position === 'full' ? 'right' : state.layout.position, fullscreen: false, composer: undefined } } : {}) };
+function activate(state: PageState, id: string, pane = state.pagePlacements[id], reveal = true): PageState {
+  const placed = placePage(state, id, pane);
+  const next = { ...placed, activePageId: id, activePageIds: { ...placed.activePageIds, [pane]: id } };
+  if (!reveal) return next;
+  return pane === 'side' ? { ...next, open: true } : { ...next, layout: leaveSideFullscreen(next.layout) };
+}
+
+function leaveSideFullscreen(layout: WorkspaceLayout): WorkspaceLayout {
+  return { ...layout, position: layout.position === 'full' ? 'right' : layout.position, fullscreen: false };
+}
+
+function placePage(state: PageState, id: string, pane: WorkspacePane): PageState {
+  const source = state.pagePlacements[id];
+  if (source === pane) return state;
+  const pagePlacements = { ...state.pagePlacements, [id]: pane };
+  const activePageIds = source && state.activePageIds[source] === id ? { ...state.activePageIds,
+    [source]: source === 'main' ? null : state.pages.find((page) => pagePlacements[page.id] === source)?.id ?? null } : state.activePageIds;
+  const activePageId = state.activePageId === id ? activePageIds.main ?? activePageIds.side : state.activePageId;
+  return { ...state, pagePlacements, activePageIds, activePageId };
 }
 
 function clearLifecycle(lifecycle: PageLifecycle): void {
@@ -94,7 +121,8 @@ export function WorkspaceProvider({ scopeKey, draftId, promotion, sessionIdentit
   }, [workspaceLifecycle]);
   useLayoutEffect(() => () => clearLifecycle(scope), [scope]);
 
-  const openPage = useCallback((page: WorkspacePage, options?: { activate?: boolean }) => {
+  const openPage = useCallback((page: WorkspacePage, options: Parameters<WorkspaceController['openPage']>[1], sourcePane?: WorkspacePane) => {
+    const target = resolveWorkspacePane(options?.target, sourcePane);
     setState((previous) => {
       if (previous.scope !== scope) return previous;
       const index = previous.pages.findIndex((entry) => entry.id === page.id);
@@ -102,8 +130,10 @@ export function WorkspaceProvider({ scopeKey, draftId, promotion, sessionIdentit
       const nextPage = withPageDraft(page, pages[index], sessionIdentity ? undefined : scope.draftId);
       if (index < 0) pages.push(nextPage);
       else pages[index] = nextPage;
-      const next = { ...previous, pages, pagePlacements: index < 0 ? { ...previous.pagePlacements, [page.id]: 'side' as const } : previous.pagePlacements };
-      return options?.activate === false ? next : activate(next, page.id);
+      const pane = target ?? (index < 0 ? page.initialPane ?? 'side' : previous.pagePlacements[page.id]);
+      const next = { ...previous, pages,
+        open: target === undefined && index < 0 && pane === 'main' && previous.activePageIds.side === null ? false : previous.open };
+      return options?.activate === false ? placePage(next, page.id, pane) : activate(next, page.id, pane);
     });
   }, [scope, sessionIdentity]);
   const syncPages = useCallback((providerId: string, updates: readonly WorkspacePage[]) => {
@@ -126,28 +156,24 @@ export function WorkspaceProvider({ scopeKey, draftId, promotion, sessionIdentit
       const selectedProviderPane = getProviderPane(previous, providerId);
       for (const page of incoming.values()) {
         pages.push(withPageDraft(page, undefined, sessionIdentity ? undefined : scope.draftId));
-        pagePlacements[page.id] = selectedProviderPane;
+        pagePlacements[page.id] = page.initialPane ?? selectedProviderPane;
       }
       return { ...next, pages, pagePlacements };
     });
   }, [scope, sessionIdentity, workspaceLifecycle]);
-  const activatePage = useCallback((id: string, options?: { reveal?: boolean }) => {
+  const activatePage = useCallback((id: string, options: Parameters<WorkspaceController['activatePage']>[1], sourcePane?: WorkspacePane) => {
+    const target = resolveWorkspacePane(options?.target, sourcePane);
     setState((previous) => previous.scope === scope && previous.pages.some((page) => page.id === id)
-      ? activate(previous, id, options?.reveal !== false) : previous);
+      ? activate(previous, id, target, options?.reveal !== false) : previous);
   }, [scope]);
   const movePage = useCallback((id: string, pane: WorkspacePane) => {
     setState((previous) => {
       if (previous.scope !== scope || !previous.pages.some((page) => page.id === id) || previous.pagePlacements[id] === pane) return previous;
-      const source = previous.pagePlacements[id];
-      const remaining = previous.pages.filter((page) => page.id !== id && previous.pagePlacements[page.id] === source);
-      const activePageIds = { ...previous.activePageIds };
-      if (activePageIds[source] === id) activePageIds[source] = source === 'main' ? null : remaining[0]?.id ?? null;
-      return activate({ ...previous, pagePlacements: { ...previous.pagePlacements, [id]: pane }, activePageIds,
-        layout: { ...previous.layout, position: previous.layout.position === 'full' ? 'right' : previous.layout.position, fullscreen: false, composer: undefined } }, id);
+      return activate({ ...previous, layout: leaveSideFullscreen(previous.layout) }, id, pane);
     });
   }, [scope]);
   const showChat = useCallback(() => setState((previous) => previous.scope === scope ? { ...previous,
-    activePageIds: { ...previous.activePageIds, main: null }, layout: { ...previous.layout, position: previous.layout.position === 'full' ? 'right' : previous.layout.position, fullscreen: false, composer: undefined } } : previous), [scope]);
+    activePageIds: { ...previous.activePageIds, main: null }, layout: leaveSideFullscreen(previous.layout) } : previous), [scope]);
   const removePage = useCallback((id: string) => {
     if (current.current.scope !== scope) return;
     scope.closing.get(id)?.controller.abort();
@@ -192,7 +218,7 @@ export function WorkspaceProvider({ scopeKey, draftId, promotion, sessionIdentit
     return promise;
   }, [scope, workspaceLifecycle]);
   const show = useCallback(() => setState((previous) => previous.scope === scope ? { ...previous, open: true } : previous), [scope]);
-  const hide = useCallback(() => setState((previous) => previous.scope === scope ? { ...previous, open: false, layout: { ...previous.layout, fullscreen: false, composer: undefined } } : previous), [scope]);
+  const hide = useCallback(() => setState((previous) => previous.scope === scope ? { ...previous, open: false, layout: { ...previous.layout, fullscreen: false } } : previous), [scope]);
   const setLayout = useCallback((patch: Partial<WorkspaceLayout>) => setState((previous) => previous.scope === scope ? { ...previous, layout: { ...previous.layout, ...patch } } : previous), [scope]);
 
   const select = useEffectEvent(() => {
@@ -211,22 +237,46 @@ export function WorkspaceProvider({ scopeKey, draftId, promotion, sessionIdentit
     const receive = (event: Event) => {
       const request = (event as CustomEvent<WorkspacePageRequest>).detail;
       if (!sessionIdentity || !request || validateSessionIdentity(request.sessionIdentity)
-        || !sessionIdentitiesEqual(sessionIdentity, request.sessionIdentity)) return;
-      openPage(request.page);
+        || !sessionIdentitiesEqual(sessionIdentity, request.sessionIdentity)
+        || (request.target !== undefined && request.target !== 'main' && request.target !== 'side')) return;
+      openPage(request.page, { target: request.target });
     };
     window.addEventListener(WORKSPACE_PAGE_OPEN_EVENT, receive);
     return () => window.removeEventListener(WORKSPACE_PAGE_OPEN_EVENT, receive);
   }, [sessionIdentity, openPage]);
+  useEffect(() => {
+    const apply = (request: GlobalWorkspacePageRequest | null) => {
+      if (!request || (request.target !== undefined && request.target !== 'main' && request.target !== 'side')) return;
+      openPage(request.page, { target: request.target });
+    };
+    apply(consumePendingGlobalWorkspacePage());
+    const receive = (event: Event) => {
+      consumePendingGlobalWorkspacePage();
+      apply((event as CustomEvent<GlobalWorkspacePageRequest>).detail);
+    };
+    window.addEventListener(WORKSPACE_GLOBAL_PAGE_OPEN_EVENT, receive);
+    return () => window.removeEventListener(WORKSPACE_GLOBAL_PAGE_OPEN_EVENT, receive);
+  }, [openPage]);
 
-  const value = useMemo<WorkspaceController>(() => ({ scopeKey, draftId, sessionIdentity, pages: state.pages, activePageId: state.activePageId,
-    activePageIds: state.activePageIds, pagePlacements: state.pagePlacements, open: state.open, layout: state.layout,
-    openPage, syncPages, activatePage, movePage, showChat, removePage, closePage, show, hide, setLayout, registerCloseHandler }),
-    [scopeKey, draftId, sessionIdentity, state, openPage, syncPages, activatePage, movePage, showChat, removePage, closePage, show, hide, setLayout, registerCloseHandler]);
+  const navigation = useMemo(() => {
+    const forPane = (pane: WorkspacePane): Pick<WorkspaceController, 'openPage' | 'activatePage'> => ({
+      openPage: (page, options) => openPage(page, options, pane),
+      activatePage: (id, options) => activatePage(id, options, pane),
+    });
+    return { main: forPane('main'), side: forPane('side') };
+  }, [openPage, activatePage]);
+  const value = useMemo(() => {
+    const workspace = { scopeKey, draftId, sessionIdentity, pages: state.pages, activePageId: state.activePageId,
+      activePageIds: state.activePageIds, pagePlacements: state.pagePlacements, open: state.open, layout: state.layout,
+      syncPages, movePage, showChat, removePage, closePage, show, hide, setLayout, registerCloseHandler };
+    return { main: { ...workspace, ...navigation.main }, side: { ...workspace, ...navigation.side } };
+  }, [scopeKey, draftId, sessionIdentity, state, navigation, syncPages, movePage, showChat, removePage, closePage, show, hide, setLayout, registerCloseHandler]);
   return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
 }
 
 export function useWorkspace(): WorkspaceController {
   const workspace = useContext(WorkspaceContext);
+  const pane = useContext(WorkspaceSourcePaneContext);
   if (!workspace) throw new Error('WorkspaceProvider is missing');
-  return workspace;
+  return workspace[pane];
 }

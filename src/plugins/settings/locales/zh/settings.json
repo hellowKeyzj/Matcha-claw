@@ -513,6 +513,7 @@
       "apiKeyConfigured": "这个 provider 已经保存了 API key。",
       "apiKeyMissing": "这个 provider 还没有保存 API key。",
       "apiKeyStored": "您的 API 密钥存储在本地机器上。",
+      "klingApiKeyHelp": "填写新版 Kling API Key（Bearer），不支持旧版 AK/SK；编辑时留空保留已存密钥。",
       "replaceApiKey": "替换 API Key",
       "replaceApiKeyHelp": "如果想保留当前已保存的 API key，这里留空即可。",
       "baseUrl": "基础 URL",
@@ -562,7 +563,8 @@
       "openaiCompletions": "OpenAI Completions",
       "openaiResponses": "OpenAI Responses",
       "anthropic": "Anthropic 兼容",
-      "google": "Google Gemini"
+      "google": "Google Gemini",
+      "kling": "可灵（Kling）"
     },
     "card": {
       "configured": "已配置",
@@ -700,6 +702,23 @@
     "storedKeyFailed": "授权码读取失败，请刷新",
     "operationFailed": "校验未完成，请重试",
     "clearFailed": "清除失败，请重试"
+  },
+  "storage": {
+    "title": "数据位置",
+    "directories": {
+      "root": "数据目录",
+      "desktop": "桌面应用",
+      "host": "应用服务",
+      "openClaw": "OpenClaw",
+      "matchaAgent": "Matcha Agent"
+    },
+    "openFolder": "打开文件夹",
+    "openDirectory": "打开文件夹：{{name}}",
+    "opening": "正在打开…",
+    "loading": "正在读取数据位置",
+    "readFailed": "无法读取数据位置。",
+    "retry": "重试",
+    "openFailed": "无法打开文件夹，请重试或按所示路径手动打开。"
   },
   "diagnostics": {
     "title": "诊断导出",

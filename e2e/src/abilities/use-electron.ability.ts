@@ -1,16 +1,17 @@
 import { _electron, chromium, type Browser, type ElectronApplication, type Page, type TestInfo } from '@playwright/test';
 import { Ability } from '@serenity-js/core';
 import { BrowseTheWebWithPlaywright } from '@serenity-js/playwright';
-import { access, appendFile, copyFile, mkdir, mkdtemp, open, readFile, rm, writeFile, type FileHandle } from 'node:fs/promises';
+import { access, appendFile, copyFile, lstat, mkdir, mkdtemp, open, readFile, rm, writeFile, type FileHandle } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, parse, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { appProjectRoot, electronMain, electronPreload, licensedProfileRoot, profileMode, rendererIndex, UI_TIMEOUT_MS } from '../config/electron.js';
+import { appProjectRoot, electronAppRoot, electronMain, electronPreload, licensedProfileRoot, profileMode, rendererIndex, UI_TIMEOUT_MS } from '../config/electron.js';
 
 export type PublicHostApiReply =
   | { ok: false; error: { code: string; message?: string } }
@@ -49,7 +50,7 @@ export class UseElectron extends Ability {
   private borrowedBrowsing?: BrowseTheWebWithPlaywright;
   private hasFailed = false;
   private logWrites: Promise<void> = Promise.resolve();
-  private versions?: { electron: string; chromium: string; pid: number; userData: string; cwd: string };
+  private versions?: { electron: string; chromium: string; pid: number; userData: string; cwd: string; appPath: string; appName: string; appVersion: string };
   private profileLock?: FileHandle;
   private recording = false;
   private processExited = true;
@@ -122,6 +123,12 @@ export class UseElectron extends Ability {
     const runtimeHost = join(appProjectRoot, 'runtime-host', 'dist', `${process.platform}-${process.arch}`,
       process.platform === 'win32' ? 'runtime-host.exe' : 'runtime-host');
     await Promise.all([electronMain, electronPreload, rendererIndex, runtimeHost].map(path => access(path)));
+    const manifest = JSON.parse(await readFile(join(electronAppRoot, 'package.json'), 'utf8')) as { name: string; version: string; main: string };
+    if (typeof manifest.name !== 'string' || !manifest.name || typeof manifest.version !== 'string'
+      || !/^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/.test(manifest.version)
+      || manifest.main !== 'dist-electron/main/index.js') {
+      throw new Error('E2E application manifest must identify the product version and selected Main entry');
+    }
     const userData = join(this.profileRoot, 'user-data');
     const appData = join(this.profileRoot, 'AppData', 'Roaming');
     const localAppData = join(this.profileRoot, 'AppData', 'Local');
@@ -169,11 +176,12 @@ export class UseElectron extends Ability {
       for await (const chunk of createReadStream(path)) hash.update(chunk);
       artifacts[name] = { path, sha256: hash.digest('hex') };
     }
-    await writeFile(join(this.evidenceRoot, 'artifacts.json'), JSON.stringify({ appProjectRoot, artifacts }, null, 2));
-    await this.log(`launch main=${electronMain} cwd=${appProjectRoot} profile=${this.profileRoot}`);
+    await writeFile(join(this.evidenceRoot, 'artifacts.json'), JSON.stringify({ appProjectRoot, electronAppRoot, manifest, artifacts }, null, 2));
+    await this.log(`launch app=${electronAppRoot} main=${electronMain} cwd=${appProjectRoot} profile=${this.profileRoot}`);
     this.processExited = false;
     this.app = await _electron.launch({
-      args: [`--user-data-dir=${userData}`, electronMain],
+      args: [`--user-data-dir=${userData}`, electronAppRoot],
+      acceptDownloads: true,
       cwd: appProjectRoot,
       env,
       timeout: UI_TIMEOUT_MS,
@@ -193,9 +201,15 @@ export class UseElectron extends Ability {
       pid: process.pid,
       userData: app.getPath('userData'),
       cwd: process.cwd(),
+      appPath: app.getAppPath(),
+      appName: app.getName(),
+      appVersion: app.getVersion(),
     }));
     if (resolve(this.versions.userData) !== userData) throw new Error('Electron did not adopt the owned E2E userData directory');
     if (resolve(this.versions.cwd) !== appProjectRoot) throw new Error('Electron did not adopt the selected application project root');
+    if (resolve(this.versions.appPath) !== electronAppRoot || this.versions.appName !== manifest.name || this.versions.appVersion !== manifest.version) {
+      throw new Error('Electron application identity differs from the selected build manifest');
+    }
     this.primaryWindow = await this.waitForPrimaryWindow();
     await writeFile(join(this.evidenceRoot, 'session.json'), JSON.stringify({
       ...this.versions, profileRoot: this.profileRoot, userData, main: electronMain, renderer: this.primaryWindow.url(),
@@ -254,8 +268,28 @@ export class UseElectron extends Ability {
     });
   }
 
-  async completeNativeDirectoryPicker(absolutePath: string): Promise<void> {
-    await this.completeNativePicker(absolutePath, 'directory', '选择目录');
+  async observeStorageLocations(): Promise<{ desktop: string; host: string; openClaw: string; matchaAgent: string }> {
+    const desktop = resolve(this.profileRoot, 'user-data');
+    const expected = { kind: 'existing', root: null, directories: {
+      desktop, host: join(desktop, 'runtime-host'), openClaw: join(desktop, 'openclaw'), matchaAgent: join(desktop, 'matcha-agent'),
+    } };
+    const status = await this.page.evaluate(async () => {
+      const bridge = (window as unknown as { electron: { ipcRenderer: { invoke(channel: string): Promise<unknown> } } }).electron;
+      return bridge.ipcRenderer.invoke('app:storage-status');
+    });
+    if (!isDeepStrictEqual(status, expected)) throw new Error('Native storage directories differ from the exclusively owned E2E profile layout');
+    for (const path of Object.values(expected.directories)) {
+      const info = await lstat(path);
+      if (!info.isDirectory() || info.isSymbolicLink()) throw new Error('The owned storage path must be a real directory, not a link');
+    }
+    await writeFile(join(this.outputDirectory, 'storage-locations.json'), JSON.stringify({
+      status, nativePathsMatchOwnedProfile: true, realDirectories: true, externalFoldersOpened: 0, modelMessagesSubmitted: 0,
+    }, null, 2));
+    return expected.directories;
+  }
+
+  async completeNativeDirectoryPicker(absolutePath: string, picker = { title: '选择目录', button: '选择目录' }): Promise<void> {
+    await this.completeNativePicker(absolutePath, 'directory', picker.title, undefined, picker.button);
   }
 
   async completeNativeFileImport(absolutePath: string, confirmation: {
@@ -264,8 +298,8 @@ export class UseElectron extends Ability {
     await this.completeNativePicker(absolutePath, 'file', confirmation.pickerTitle, confirmation);
   }
 
-  async completeNativeFilePicker(absolutePath: string, pickerTitle: string): Promise<void> {
-    await this.completeNativePicker(absolutePath, 'file', pickerTitle);
+  async completeNativeFilePicker(absolutePath: string, pickerTitle: string, openPicker?: () => Promise<void>): Promise<void> {
+    await this.completeNativePicker(absolutePath, 'file', pickerTitle, undefined, undefined, openPicker);
   }
 
   async pressFindShortcut(pageUrl: string): Promise<void> {
@@ -321,7 +355,7 @@ export class UseElectron extends Ability {
 
   private async completeNativePicker(absolutePath: string, kind: 'directory' | 'file', pickerTitle: string, confirmation?: {
     pickerTitle: string; title: string; button: string; expectedText: readonly string[];
-  }): Promise<void> {
+  }, directoryButton?: string, openPicker?: () => Promise<void>): Promise<void> {
     if (process.platform !== 'win32' || !this.app || !this.versions || this.processExited
       || this.app.process().exitCode !== null || !isAbsolute(absolutePath)) {
       throw new Error('Native selection requires the live owned Windows Electron and an absolute path');
@@ -388,6 +422,22 @@ public static class PickerWindow {
       return true;
     }, IntPtr.Zero);
     return matches.ToArray();
+  }
+  public static string[] Candidates(IntPtr main, uint pid, string title) {
+    var observations = new List<string>();
+    EnumWindows((window, parameter) => {
+      uint actual;
+      GetWindowThreadProcessId(window, out actual);
+      if (actual != pid || !IsWindowVisible(window)) return true;
+      var text = new StringBuilder(512);
+      GetWindowText(window, text, text.Capacity);
+      if (text.ToString() != title) return true;
+      text.Clear();
+      GetClassName(window, text, text.Capacity);
+      observations.Add(window.ToInt64() + ":" + actual + ":" + GetWindow(window, 4).ToInt64() + ":" + (Owned(window, main) ? "owned" : "unowned") + ":" + (text.ToString() == "#32770" ? "dialog" : "other"));
+      return observations.Count < 16;
+    }, IntPtr.Zero);
+    return observations.ToArray();
   }
   public static IntPtr[] NamedButtons(IntPtr dialog, string expected) {
     var matches = new List<IntPtr>();
@@ -456,8 +506,14 @@ function Assert-OwnedMain {
 }
 function Find-OwnedDialog([int]$seconds) {
   $deadline = [DateTime]::UtcNow.AddSeconds($seconds)
+  $lastCandidates = ''
   do {
     Assert-OwnedMain
+    $candidates = [PickerWindow]::Candidates($mainHandle, [uint32]$request.pid, $expectedTitle) -join ','
+    if ($candidates -ne $lastCandidates) {
+      [Console]::Error.WriteLine('picker-candidates:' + $candidates)
+      $lastCandidates = $candidates
+    }
     $matches = @([PickerWindow]::Dialogs($mainHandle, $expectedTitle))
     if ($matches.Count -gt 1) { throw 'Picker is ambiguous' }
     if ($matches.Count -eq 1) { return $matches[0] }
@@ -486,6 +542,9 @@ function Normalize-DirectoryPath([string]$path) {
 }
 try {
   $started = (Get-Process -Id $request.pid).StartTime.ToUniversalTime().Ticks
+  Assert-OwnedMain
+  [Console]::Out.WriteLine('picker-ready')
+  [Console]::Out.Flush()
   $stage = 'dialog-discovery'
   $handle = Find-OwnedDialog 20
   if ($handle -eq [IntPtr]::Zero) { throw 'Owned picker did not open' }
@@ -518,7 +577,7 @@ try {
   $buttonText = [System.Text.StringBuilder]::new(128)
   if ([PickerWindow]::ReadText($buttons[0], 13, [UIntPtr]::new([uint32]$buttonText.Capacity), $buttonText, 2, 3000, [ref]$sent) -eq [IntPtr]::Zero) { throw 'Picker confirmation is unavailable' }
   if ($request.kind -eq 'directory') {
-    if ($buttonText.ToString() -cne '选择目录') { throw 'Picker confirmation is unavailable' }
+    if ($buttonText.ToString().Replace('&', '') -cne [string]$request.directoryButton) { throw 'Picker confirmation is unavailable' }
   } elseif ($buttonText.ToString().Replace('&', '') -notmatch '^(打开|Open)(\(O\))?$') { throw 'Picker confirmation is unavailable' }
   Assert-OwnedDialog
   if ([PickerWindow]::Notify($handle, 273, [UIntPtr]::new(1), $buttons[0], 2, 3000, [ref]$sent) -eq [IntPtr]::Zero) { throw 'Picker did not close' }
@@ -566,13 +625,14 @@ try {
         [void][PickerWindow]::GetWindowThreadProcessId($buttons[0], [ref]$buttonPid)
         if ($buttonPid -ne $dialogPid) { throw 'Picker ownership changed' }
         [void]$buttonText.Clear()
-        if ([PickerWindow]::ReadText($buttons[0], 13, [UIntPtr]::new([uint32]$buttonText.Capacity), $buttonText, 2, 3000, [ref]$sent) -eq [IntPtr]::Zero -or $buttonText.ToString() -cne '选择目录') { throw 'Picker confirmation is unavailable' }
+        if ([PickerWindow]::ReadText($buttons[0], 13, [UIntPtr]::new([uint32]$buttonText.Capacity), $buttonText, 2, 3000, [ref]$sent) -eq [IntPtr]::Zero -or $buttonText.ToString().Replace('&', '') -cne [string]$request.directoryButton) { throw 'Picker confirmation is unavailable' }
         Assert-OwnedDialog
         if ([PickerWindow]::Notify($handle, 273, [UIntPtr]::new(1), $buttons[0], 2, 3000, [ref]$sent) -eq [IntPtr]::Zero) { throw 'Picker did not close' }
       }
     } catch {
-      $unavailable = $_.Exception -is [System.Windows.Automation.ElementNotAvailableException] -or $_.Exception.InnerException -is [System.Windows.Automation.ElementNotAvailableException]
-      if ([PickerWindow]::IsWindow($handle) -or ($_.FullyQualifiedErrorId -cne 'Picker closed unexpectedly' -and -not $unavailable)) { throw }
+      # The exact dialog can be destroyed between any two read-only UIA queries.
+      # Only accept closure after the validated path and confirmation above.
+      if ([PickerWindow]::IsWindow($handle)) { throw }
       Assert-OwnedMain
     }
   }
@@ -643,10 +703,18 @@ try {
   exit 1
 }
 `;
+    const evidenceId = randomUUID();
+    const startedAt = Date.now();
+    let readyAt: number | undefined;
+    let opened = false;
+    let readiness = '';
+    let action = Promise.resolve();
+    const failures: unknown[] = [];
     await new Promise<void>((accept, reject) => {
       const child = execFile(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
         ['-NoProfile', '-NonInteractive', '-Command', script], { timeout: kind === 'file' ? 75_000 : 30_000, maxBuffer: 4_096 }, (error, _stdout, stderr) => {
-          if (error) {
+          void (async () => {
+            await action;
             const stage = /picker-stage:(process-identity|dialog-discovery|path-control|path-value-pattern|confirmation-control|dialog-close|import-confirmation)\b/.exec(stderr)?.[1] ?? 'script-initialization';
             const reason = /picker-reason:(Picker closed unexpectedly|Picker ownership changed|Picker is ambiguous|Owned picker did not open|Picker path input is unavailable|Picker path readback failed|Picker confirmation is unavailable|Picker did not close|Import confirmation is unavailable|Import confirmation differs|uia-method|script-error)\b/.exec(stderr)?.[1] ?? 'unreported';
             const errorType = /picker-error:([A-Za-z]{1,80});picker-line:([0-9]{1,4})\b/.exec(stderr);
@@ -655,10 +723,31 @@ try {
             const windows = observed ? `, owned:${observed[1] || 'none'}` : '';
             const nativeButtons = /picker-native-buttons:((?:-?[0-9]{1,10}:(?:expected|cancel|other):[01],?){0,16})(?:\r?\n|$)/.exec(stderr);
             const candidates = nativeButtons ? `, nativeButtons:${nativeButtons[1] || 'none'}` : '';
-            reject(new Error(`Owned native ${kind} selection failed at ${stage} (${reason}${detail}${windows}${candidates}); no global input or alternate target was used`));
-          } else accept();
+            if (error) failures.push(new Error(`Owned native ${kind} selection failed at ${stage} (${reason}${detail}${windows}${candidates}); no global input or alternate target was used`));
+            if (openPicker && !opened) failures.push(new Error('The owned picker observer never became ready; the normal UI action was not submitted'));
+            try {
+              await writeFile(join(this.outputDirectory, `native-picker-${evidenceId}.json`), JSON.stringify({
+                pid: this.versions!.pid, mainHandle, kind, pickerTitle, path: absolutePath, startedAt, readyAt, endedAt: Date.now(),
+                openActionAfterReady: openPicker ? opened : null, succeeded: !error && failures.length === 0,
+                stage: error ? stage : 'completed', reason: error ? reason : null,
+                candidateHistory: [...stderr.matchAll(/picker-candidates:((?:[0-9]{1,20}:[0-9]{1,10}:[0-9]{1,20}:(?:owned|unowned):(?:dialog|other),?){0,16})(?:\r?\n|$)/g)].map(match => match[1]),
+              }, null, 2));
+            } catch (failure) { failures.push(failure); }
+            if (failures.length === 1) throw failures[0];
+            if (failures.length > 1) throw new AggregateError(failures, 'Native picker and normal UI action failures are retained');
+          })().then(accept, reject);
         });
-      child.stdin?.end(JSON.stringify({ pid: this.versions!.pid, mainHandle, executable, path: absolutePath, kind, pickerTitle, confirmation }));
+      child.stdout?.on('data', value => {
+        readiness += String(value);
+        if (!opened && readiness.includes('picker-ready')) {
+          readyAt = Date.now();
+          if (openPicker) {
+            opened = true;
+            action = Promise.resolve().then(openPicker).catch(error => { failures.push(error); });
+          }
+        }
+      });
+      child.stdin?.end(JSON.stringify({ pid: this.versions!.pid, mainHandle, executable, path: absolutePath, kind, pickerTitle, confirmation, directoryButton }));
     });
   }
 
@@ -782,9 +871,13 @@ try {
 
   async beginScenario(info: TestInfo): Promise<void> {
     if (!this.app) throw new Error('E2E Electron app is not ready');
-    const observed = await this.app.evaluate(({ app }) => ({ pid: process.pid, userData: app.getPath('userData'), cwd: process.cwd() }));
+    const observed = await this.app.evaluate(({ app }) => ({
+      pid: process.pid, userData: app.getPath('userData'), cwd: process.cwd(),
+      appPath: app.getAppPath(), appName: app.getName(), appVersion: app.getVersion(),
+    }));
     if (observed.pid !== this.versions?.pid || resolve(observed.userData) !== resolve(this.versions.userData)
-      || resolve(observed.cwd) !== appProjectRoot) {
+      || resolve(observed.cwd) !== appProjectRoot || resolve(observed.appPath) !== electronAppRoot
+      || observed.appName !== this.versions.appName || observed.appVersion !== this.versions.appVersion) {
       this.hasFailed = true;
       throw new Error('Shared Electron identity changed between scenarios');
     }
@@ -811,9 +904,9 @@ try {
         await this.app.context().tracing.stopChunk({ path: trace });
         await info.attach('electron-trace', { path: trace, contentType: 'application/zip' });
       } catch (error) { failures.push(error); }
-      await this.logWrites;
       const logs = info.outputPath('electron.log');
-      await copyFile(this.logPath, logs);
+      this.logWrites = this.logWrites.then(() => copyFile(this.logPath, logs));
+      await this.logWrites;
       await info.attach('electron-logs', { path: logs, contentType: 'text/plain' });
       if (failures.length) await info.attach('electron-evidence-errors', { body: failures.map(String).join('\n'), contentType: 'text/plain' });
       return;

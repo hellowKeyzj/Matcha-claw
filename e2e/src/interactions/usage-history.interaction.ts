@@ -1,60 +1,69 @@
-import { Interaction, notes } from '@serenity-js/core';
+import { Duration, Interaction, Wait, notes } from '@serenity-js/core';
+import type { Answerable } from '@serenity-js/core';
 import { Attribute } from '@serenity-js/web';
-import { UseElectron } from '../abilities/use-electron.ability.js';
+import { UsageHistory } from '../abilities/usage-history.ability.js';
 import { UsageHistoryPage } from '../pages/usage-history.page.js';
 
-export const ReadPublicDashboardUsage = () => Interaction.where('#actor reads the selected runtime usage through the public Dashboard contract', async actor => {
-  const electron = actor.abilityTo(UseElectron);
-  const selectedName = await actor.answer(Attribute.called('aria-label').of(UsageHistoryPage.selectedRuntime));
-  const directory = await electron.fetchHostApi({ path: '/api/runtime-endpoints/list', method: 'GET' });
-  if (!directory.ok || directory.data.status !== 200 || !directory.data.ok) {
-    throw new Error('Public runtime endpoint directory must return HTTP 200 before reading Dashboard usage');
-  }
-  const payload = directory.data.json;
-  if (!payload || typeof payload !== 'object' || !('endpoints' in payload) || !Array.isArray(payload.endpoints)) {
-    throw new Error('Public runtime endpoint directory did not return endpoints');
-  }
-  const matches = payload.endpoints.filter((entry: unknown) => entry && typeof entry === 'object'
-    && 'displayName' in entry && entry.displayName === selectedName);
-  if (matches.length !== 1) throw new Error('Dashboard runtime selection must identify exactly one public endpoint');
-  const runtime = matches[0] as {
-    endpointRef?: { kind: string; runtimeAdapterId: string; runtimeInstanceId: string };
-    lifecycle?: { ready?: boolean };
-    controlState?: { readiness?: { ready?: boolean } };
-    capabilityFamilies?: { family: string; availability: string }[];
-  };
-  const endpoint = runtime.endpointRef;
-  if (!endpoint || endpoint.kind !== 'native-runtime' || !['openclaw', 'matcha-agent'].includes(endpoint.runtimeAdapterId)
-    || typeof endpoint.runtimeInstanceId !== 'string' || !endpoint.runtimeInstanceId
-    || runtime.lifecycle?.ready !== true || runtime.controlState?.readiness?.ready !== true
-    || !runtime.capabilityFamilies?.some(entry => entry.family === 'usage' && entry.availability === 'supported')) {
-    throw new Error('Dashboard requires a ready native runtime with supported usage capability; no model request was sent');
-  }
-  const scope = encodeURIComponent(JSON.stringify({ kind: 'runtime-instance', endpoint }));
-  const reply = await electron.fetchHostApi({ path: `/api/runtime-host/usage/recent?scope=${scope}`, method: 'GET' });
-  if (!reply.ok) throw new Error(`Public usage IPC failed: ${reply.error.code}`);
-  if (reply.data.status !== 200 || !reply.data.ok) {
-    throw new Error(`Public usage must return HTTP 200, received ${reply.data.status}; unavailability is not empty history`);
-  }
-  const entries = reply.data.json;
-  if (!Array.isArray(entries)) throw new Error('Dashboard public usage projection must be an array, including for empty history');
-  const required = ['sessionId', 'agentId', 'timestamp', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'totalTokens'];
-  const optional = ['model', 'provider', 'costUsd'];
-  for (const entry of entries) {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)
-      || !required.every(key => Object.hasOwn(entry, key))
-      || Object.keys(entry).some(key => !required.includes(key) && !optional.includes(key))
-      || typeof entry.sessionId !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/.test(entry.sessionId)
-      || /^.+\.checkpoint\.[0-9a-fA-F-]{36}$/.test(entry.sessionId)
-      || typeof entry.agentId !== 'string' || !(endpoint.runtimeAdapterId === 'matcha-agent'
-        ? /^[A-Za-z0-9_-]+$/ : /^[a-z0-9][a-z0-9_-]{0,63}$/).test(entry.agentId)
-      || typeof entry.timestamp !== 'string' || !Number.isFinite(Date.parse(entry.timestamp))
-      || !required.slice(3).every(key => Number.isSafeInteger(entry[key]) && entry[key] >= 0)
-      || (entry.model !== undefined && typeof entry.model !== 'string')
-      || (entry.provider !== undefined && typeof entry.provider !== 'string')
-      || (entry.costUsd !== undefined && (typeof entry.costUsd !== 'number' || !Number.isFinite(entry.costUsd) || entry.costUsd < 0))) {
-      throw new Error('Public usage entry violates the current safe public DTO; it cannot be treated as empty history');
+export const ObserveDashboardResponses = () => Interaction.where('#actor observes original page usage Promise responses without replacing the return value or replaying requests', async actor => {
+  await actor.abilityTo(UsageHistory).observePageResponses();
+});
+export const StopDashboardResponseObservation = () => Interaction.where('#actor preserves original usage responses and detaches its owned debugger', async actor => {
+  await actor.abilityTo(UsageHistory).stopPageResponseObservation();
+});
+
+export const PrepareDashboardSessionDetail = (index: number) => Interaction.where('#actor binds the exact existing returned session row before expanding its details', async actor => {
+  await notes().set('usageDetailIdentity', actor.abilityTo(UsageHistory).prepareDetail(index)).performAs(actor);
+});
+export const ReadDashboardSessionDetail = () => Interaction.where('#actor reads the exact selected session native timeseries without replacing the UI request', async actor => {
+  await actor.abilityTo(UsageHistory).readDetail();
+});
+export const RecordDashboardSessionDetail = (phase: 'opened' | 'reopened' | 'collapsed') => Interaction.where(`#actor independently verifies ${phase} session usage detail`, async actor => {
+  const ui = await actor.answer(notes<{ usageDetailUi: Parameters<UsageHistory['observeDetail']>[1] }>().get('usageDetailUi'));
+  await actor.abilityTo(UsageHistory).observeDetail(phase, ui);
+});
+
+export const PrepareDashboardUsage = () => Interaction.where('#actor binds both ready public usage endpoints and remembers the original selected runtime', async actor => {
+  const name = await actor.answer(Attribute.called('aria-label').of(UsageHistoryPage.selectedRuntime));
+  if (!name) throw new Error('Dashboard requires an explicit selected runtime');
+  const runtimes = await actor.abilityTo(UsageHistory).prepare(name);
+  await notes().set('usageHistoryRuntimes', runtimes).performAs(actor);
+});
+export const ReadPublicDashboardUsage = () => Interaction.where('#actor reads the complete selected runtime usage and coverage through the public contract', async actor => {
+  const name = await actor.answer(Attribute.called('aria-label').of(UsageHistoryPage.selectedRuntime));
+  if (!name) throw new Error('Dashboard requires an explicit selected runtime');
+  const projection = await actor.abilityTo(UsageHistory).readHistory(name);
+  await notes().set('usageHistoryProjection', projection).performAs(actor);
+});
+export const ReconcileDashboardUsage = (matches: Answerable<boolean>, observation: Answerable<unknown>, expected: { window: string; group: string; page: number }) => Interaction.where('#actor re-reads only native usage within the original 45-second exact UI comparison budget', async actor => {
+  const deadline = Date.now() + 45_000;
+  let firstMismatchRecorded = false;
+  let lastObservation: unknown;
+  do {
+    const name = await actor.answer(Attribute.called('aria-label').of(UsageHistoryPage.selectedRuntime));
+    if (!name) throw new Error('Dashboard requires an explicit selected runtime');
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    const projection = await actor.abilityTo(UsageHistory).readHistory(name, Math.min(30_000, remaining));
+    await notes().set('usageHistoryProjection', projection).performAs(actor);
+    const matched = await actor.answer(matches);
+    if (matched && Date.now() <= deadline) return;
+    lastObservation = await actor.answer(observation);
+    if (!firstMismatchRecorded) {
+      try { await actor.abilityTo(UsageHistory).recordMismatch('first', expected, lastObservation); }
+      catch (error) { throw new AggregateError([new Error('Dashboard did not match the exact native usage projection'), error], 'Usage mismatch and evidence failure are both retained'); }
+      firstMismatchRecorded = true;
     }
+    const pause = Math.min(200, deadline - Date.now());
+    if (pause > 0) await Wait.for(Duration.ofMilliseconds(pause)).performAs(actor);
+  } while (Date.now() < deadline);
+  const failure = new Error('Dashboard did not exactly match current native entries and coverage within the original 45000ms budget');
+  if (lastObservation !== undefined) {
+    try { await actor.abilityTo(UsageHistory).recordMismatch('deadline', expected, lastObservation); }
+    catch (error) { throw new AggregateError([failure, error], 'Usage comparison failed; terminal evidence failure retains the original mismatch'); }
   }
-  await notes().set('usageHistoryProjection', entries).performAs(actor);
+  throw failure;
+});
+export const RecordDashboardUsage = () => Interaction.where('#actor records the complete native snapshot and corresponding Dashboard UI observation', async actor => {
+  const observation = await actor.answer(notes().get('usageHistoryUi'));
+  await actor.abilityTo(UsageHistory).recordObservation(observation);
 });

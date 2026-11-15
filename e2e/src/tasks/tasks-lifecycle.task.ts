@@ -68,11 +68,11 @@ export const DeleteLifecycleTaskThroughUi = () => Task.where('#actor deletes the
   Wait.until(TasksLifecyclePage.deleteDialog, isVisible()),
   Ensure.that(TasksLifecyclePage.dialogs.count(), equals(1)),
   MarkLifecycleDelete(), Click.on(TasksLifecyclePage.confirmDelete),
-  Wait.upTo(Duration.ofSeconds(45)).until(TasksLifecyclePage.deleteDialog.isVisible(), equals(false)),
+  Wait.upTo(Duration.ofSeconds(45)).until(TasksLifecyclePage.dialogs.count(), equals(0)),
   ConfirmLifecycleDeletion(),
 );
 
-export const CleanupTaskLifecycle = () => Task.where('#actor cleans only settled exact ownership through the existing deletion UI',
+export const CleanupTaskLifecycle = (openDirectory: Task = OpenTaskCenterDirectory()) => Task.where('#actor cleans only settled exact ownership through the existing deletion UI',
   Check.whether(LifecycleOpenedOwnDialog(), equals(true)).andIfSo(
     Check.whether(TasksLifecyclePage.deleteDialog, isVisible()).andIfSo(
       Ensure.that(TasksLifecyclePage.dialogs.count(), equals(1)),
@@ -81,7 +81,7 @@ export const CleanupTaskLifecycle = () => Task.where('#actor cleans only settled
   ),
   FindLifecycleCleanupTarget(),
   Check.whether(LifecycleHasCleanupTarget(), equals(true)).andIfSo(
-    OpenTaskCenterDirectory(), OpenOwnedTaskDetail(), DeleteLifecycleTaskThroughUi(),
+    openDirectory, OpenOwnedTaskDetail(), DeleteLifecycleTaskThroughUi(),
   ),
 );
 

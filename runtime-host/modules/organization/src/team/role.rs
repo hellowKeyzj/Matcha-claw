@@ -4,7 +4,7 @@ use super::member::MemberId;
 
 pub const LEADER_ROLE_ID: &str = "leader";
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RoleId(String);
 
 impl RoleId {

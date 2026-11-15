@@ -5,15 +5,18 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::config_store::{
-    OpenClawConfigDocument, OpenClawConfigMutation, OpenClawConfigStore, OpenClawConfigStoreError,
+    OpenClawConfigDocument, OpenClawConfigMutation, OpenClawConfigStore,
 };
 use platform::state_dir::CanonicalStateDir;
 
 use super::plugin_companion::{CompanionSkillEffect, CompanionSkillIntent, companion_skill_slugs};
+use super::plugin_lifecycle::{PluginDefaults, plugin_defaults};
+
+mod effects;
 
 #[path = "managed_reconcile.rs"]
 mod managed_reconcile;
@@ -26,43 +29,6 @@ pub(super) fn link_search_plugin(state: &CanonicalStateDir, openclaw_root: &Path
 const MANIFEST: &str = "openclaw.plugin.json";
 const PACKAGE: &str = "package.json";
 const MAX_METADATA_BYTES: u64 = 64 * 1024;
-const EFFECT_RECEIPTS_FILE: &str = ".matcha-plugin-effects.json";
-const MAX_EFFECT_RECEIPTS_BYTES: usize = 1024 * 1024;
-
-#[derive(Clone, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct PendingPluginEffects {
-    enabled: bool,
-    companion_pending: bool,
-    manifest_pending: bool,
-    companion_entries: Option<super::plugin_companion::SkillEntryStates>,
-    manifest_entries: Option<super::plugin_companion::SkillEntryStates>,
-}
-
-type PluginEffectReceipts = BTreeMap<String, PendingPluginEffects>;
-
-fn read_effect_receipts(state_dir: &CanonicalStateDir) -> Result<PluginEffectReceipts, OpenClawConfigStoreError> {
-    let Some(bytes) = state_dir.read_regular_file_bounded(EFFECT_RECEIPTS_FILE, MAX_EFFECT_RECEIPTS_BYTES)
-        .map_err(|_| OpenClawConfigStoreError::ReadFailed)? else { return Ok(BTreeMap::new()) };
-    let mut receipts: PluginEffectReceipts = serde_json::from_slice(&bytes)
-        .map_err(|_| OpenClawConfigStoreError::InvalidDocument)?;
-    receipts.remove("matchaclaw-media");
-    if receipts.len() > MANAGED_PLUGIN_IDS.len()
-        || receipts.keys().any(|id| !MANAGED_PLUGIN_IDS.contains(&id.as_str()))
-    {
-        return Err(OpenClawConfigStoreError::InvalidDocument);
-    }
-    Ok(receipts)
-}
-
-fn write_effect_receipts(
-    state_dir: &CanonicalStateDir,
-    receipts: &PluginEffectReceipts,
-) -> Result<(), OpenClawConfigStoreError> {
-    let bytes = serde_json::to_vec(receipts).map_err(|_| OpenClawConfigStoreError::DocumentTooLarge)?;
-    state_dir.replace_regular_file_bounded(EFFECT_RECEIPTS_FILE, &bytes, MAX_EFFECT_RECEIPTS_BYTES)
-        .map_err(|_| OpenClawConfigStoreError::ReplaceFailed)
-}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -176,6 +142,15 @@ const MANUALLY_CONFIGURABLE_PLUGIN_IDS: &[&str] = &[
     "memory-lancedb-pro",
     "world-tools",
 ];
+
+pub(crate) struct PreparedPluginToggle {
+    pub id: String,
+    pub defaults: Option<PluginDefaults>,
+    pub artifact_changed: bool,
+    pub was_enabled: bool,
+    pub enabled: bool,
+    pending_effects: bool,
+}
 
 pub struct PluginProjection {
     state_dir: CanonicalStateDir,
@@ -367,21 +342,22 @@ impl PluginProjection {
         }
     }
 
-    pub fn apply_startup_lifecycle(&self, enabled_ids: &[String]) -> Result<(), PluginError> {
+    pub fn apply_startup_lifecycle(
+        &self,
+        enabled_ids: &[String],
+        managed: Option<&ManagedPluginReconcile>,
+    ) -> Result<(), PluginError> {
         let store = OpenClawConfigStore::new(self.state_dir.clone());
-        super::plugin_lifecycle::apply_startup_config(&store, enabled_ids)
+        super::plugin_lifecycle::apply_startup_config(&store, enabled_ids, managed)
             .map_err(|_| PluginError::Config)?;
-        for plugin_id in enabled_ids {
-            self.apply_companion(plugin_id, true)?;
-            self.apply_manifest_skills(plugin_id, true)?;
-        }
-        Ok(())
+        self.apply_startup_effects(enabled_ids)
     }
 
-    pub fn apply_transition_lifecycle(
+    fn apply_transition_lifecycle(
         &self,
         previous: &[String],
         next: &[String],
+        managed: Option<&ManagedPluginReconcile>,
     ) -> Result<(), PluginError> {
         let transition = super::plugin_lifecycle::PluginLifecycleTransitionState::new(
             previous.iter().cloned(),
@@ -391,121 +367,24 @@ impl PluginProjection {
         super::plugin_lifecycle::apply_transition_config(
             &store,
             &transition,
+            managed,
             set_plugin_enabled_config,
             |_| {
-                if transition.newly_disabled_plugin_ids.is_empty() && transition.newly_enabled_plugin_ids.is_empty() {
-                    return Ok(());
-                }
-                let mut receipts = read_effect_receipts(&self.state_dir)?;
                 for (ids, enabled) in [(&transition.newly_disabled_plugin_ids, false), (&transition.newly_enabled_plugin_ids, true)] {
-                    for plugin_id in ids {
-                        if !MANAGED_PLUGIN_IDS.contains(&plugin_id.as_str()) {
-                            return Err(OpenClawConfigStoreError::InvalidDocument);
-                        }
-                        receipts.insert(plugin_id.clone(), PendingPluginEffects {
-                            enabled,
-                            companion_pending: true,
-                            manifest_pending: true,
-                            companion_entries: None,
-                            manifest_entries: None,
-                        });
+                    for id in ids {
+                        self.record_effect_transition(id, enabled, true)?;
                     }
                 }
-                write_effect_receipts(&self.state_dir, &receipts)
+                Ok(())
             },
         )
         .map_err(|_| PluginError::Config)?;
-        for plugin_id in transition.newly_disabled_plugin_ids.iter().chain(&transition.newly_enabled_plugin_ids) {
-            self.resume_pending_effects(plugin_id)?;
+        for (ids, enabled) in [(&transition.newly_disabled_plugin_ids, false), (&transition.newly_enabled_plugin_ids, true)] {
+            for id in ids {
+                self.resume_local_effects(id, enabled)?;
+            }
         }
         Ok(())
-    }
-
-    fn resume_pending_effects(&self, plugin_id: &str) -> Result<(), PluginError> {
-        let store = OpenClawConfigStore::new(self.state_dir.clone());
-        let mut pending = None;
-        store.try_update_private_document(|document| {
-            let mut receipts = read_effect_receipts(&self.state_dir)?;
-            if let Some(receipt) = receipts.get(plugin_id) {
-                if plugin_enabled(document, plugin_id) == receipt.enabled {
-                    pending = Some(receipt.clone());
-                } else {
-                    receipts.remove(plugin_id);
-                    write_effect_receipts(&self.state_dir, &receipts)?;
-                }
-            }
-            Ok(OpenClawConfigMutation::unchanged())
-        }).map_err(|_| PluginError::Config)?;
-        let Some(mut receipt) = pending else { return Ok(()) };
-        if receipt.companion_pending {
-            if let Ok(intent) = CompanionSkillIntent::resolve(plugin_id, receipt.enabled) {
-                self.prepare_pending_entries(plugin_id, &mut receipt, intent.slugs(), true)?;
-                CompanionSkillEffect::new(self.state_dir.clone(), intent)
-                    .pending(receipt.companion_entries.clone().ok_or(PluginError::Config)?)
-                    .apply(&self.companion_skill_source_root)
-                    .map_err(|_| PluginError::Config)?;
-            }
-            self.ack_pending_effect(plugin_id, &receipt, true)?;
-            receipt.companion_pending = false;
-        }
-        if receipt.manifest_pending {
-            if let Some(intent) = self.manifest_skill_intent(plugin_id, receipt.enabled)? {
-                self.prepare_pending_entries(plugin_id, &mut receipt, intent.slugs(), false)?;
-                store.try_update_private_document(|document| {
-                    let changed = plugin_enabled(document, plugin_id) == receipt.enabled
-                        && super::plugin_companion::apply_pending_skill_entries(
-                            document, intent.slugs(), receipt.enabled,
-                            receipt.manifest_entries.as_ref().ok_or(OpenClawConfigStoreError::InvalidDocument)?,
-                        )?;
-                    Ok(if changed { OpenClawConfigMutation::changed() } else { OpenClawConfigMutation::unchanged() })
-                }).map_err(|_| PluginError::Config)?;
-            }
-            self.ack_pending_effect(plugin_id, &receipt, false)?;
-        }
-        Ok(())
-    }
-
-    fn prepare_pending_entries(
-        &self,
-        plugin_id: &str,
-        receipt: &mut PendingPluginEffects,
-        slugs: &[String],
-        companion: bool,
-    ) -> Result<(), PluginError> {
-        if if companion { receipt.companion_entries.is_some() } else { receipt.manifest_entries.is_some() } {
-            return Ok(());
-        }
-        OpenClawConfigStore::new(self.state_dir.clone()).try_update_private_document(|document| {
-            let mut receipts = read_effect_receipts(&self.state_dir)?;
-            if receipts.get(plugin_id) != Some(receipt) || plugin_enabled(document, plugin_id) != receipt.enabled {
-                return Err(OpenClawConfigStoreError::InvalidDocument);
-            }
-            let entries = super::plugin_companion::capture_skill_entries(document, slugs, receipt.enabled)?;
-            if companion { receipt.companion_entries = Some(entries) } else { receipt.manifest_entries = Some(entries) }
-            receipts.insert(plugin_id.to_owned(), receipt.clone());
-            write_effect_receipts(&self.state_dir, &receipts)?;
-            Ok(OpenClawConfigMutation::unchanged())
-        }).map(|_| ()).map_err(|_| PluginError::Config)
-    }
-
-    fn ack_pending_effect(
-        &self,
-        plugin_id: &str,
-        expected: &PendingPluginEffects,
-        companion: bool,
-    ) -> Result<(), PluginError> {
-        OpenClawConfigStore::new(self.state_dir.clone()).try_update_private_document(|_| {
-            let mut receipts = read_effect_receipts(&self.state_dir)?;
-            if receipts.get(plugin_id) == Some(expected) {
-                let receipt = receipts.get_mut(plugin_id).expect("matched pending receipt");
-                if companion { receipt.companion_pending = false } else { receipt.manifest_pending = false }
-                if !receipt.companion_pending && !receipt.manifest_pending {
-                    receipts.remove(plugin_id);
-                }
-                write_effect_receipts(&self.state_dir, &receipts)?;
-            }
-            Ok(OpenClawConfigMutation::unchanged())
-        }).map(|_| ()).map_err(|_| PluginError::Config)
     }
 
     fn apply_manifest_skills(&self, plugin_id: &str, enabled: bool) -> Result<(), PluginError> {
@@ -558,21 +437,70 @@ impl PluginProjection {
             .map_err(|_| PluginError::Config)
     }
 
-    pub fn set_enabled(&self, plugin_id: &str, enabled: bool) -> SetEnabledOutcome {
-        let Some(plugin_id) = canonical_plugin_id(plugin_id.trim()) else {
-            return SetEnabledOutcome::Rejected;
+    pub(crate) fn prepare_toggle(
+        &self,
+        requested: &str,
+        enabled: bool,
+    ) -> Result<PreparedPluginToggle, SetEnabledOutcome> {
+        let id = canonical_plugin_id(requested.trim()).ok_or(SetEnabledOutcome::Rejected)?;
+        let catalog = self.catalog().map_err(|_| SetEnabledOutcome::Unknown)?;
+        if !MANAGED_PLUGIN_IDS.contains(&id) && !catalog.plugins.iter().any(|entry| {
+            entry.id == id && entry.platform == "openclaw" && entry.kind == "builtin"
+        }) {
+            return Err(SetEnabledOutcome::Rejected);
+        }
+        let (managed, allow_effects) = match managed_reconcile::reconcile_for_toggle(
+            &self.state_dir, &self.managed_plugin_root, id, enabled,
+        ) {
+            Ok(result) => (result, true),
+            Err(PluginReconcileError::TargetConflict { .. }) => (None, false),
+            Err(_) => return Err(SetEnabledOutcome::Unknown),
         };
+        let artifact_changed = managed.as_ref().is_some_and(|result| {
+            !result.installed_ids.is_empty() || !result.updated_ids.is_empty()
+        });
+        let pending_effects = self.prepare_toggle_effects(id, enabled, allow_effects)
+            .map_err(|_| SetEnabledOutcome::Unknown)?;
+        let was_enabled = catalog.execution.enabled_plugin_ids.iter().any(|enabled_id| enabled_id == id);
+        let defaults = plugin_defaults(id, enabled, managed.as_ref());
+        Ok(PreparedPluginToggle { id: id.to_owned(), defaults, artifact_changed, was_enabled, enabled, pending_effects })
+    }
+
+    pub(crate) async fn is_shipped_install(&self, id: &str, openclaw_root: &Path) -> bool {
+        let state = self.state_dir.clone();
+        let source = self.managed_plugin_root.clone();
+        let openclaw_root = openclaw_root.to_owned();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            super::installed_records::managed_install_path(&state, &id).is_some_and(|target| {
+                managed_reconcile::matches_shipped_plugin(&source, &target, &id, &openclaw_root)
+            })
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    pub(crate) async fn finish_toggle(
+        &self,
+        toggle: &PreparedPluginToggle,
+        gateway: &crate::gateway::client::GatewayClient,
+    ) -> Result<(), PluginError> {
+        if toggle.pending_effects {
+            self.finish_gateway_effects(&toggle.id, toggle.enabled, gateway).await?;
+        }
+        Ok(())
+    }
+
+    fn configure_package(
+        &self,
+        plugin_id: &str,
+        enabled: bool,
+        managed: Option<&ManagedPluginReconcile>,
+    ) -> SetEnabledOutcome {
         let catalog = match self.catalog() {
             Ok(catalog) => catalog,
             Err(_) => return SetEnabledOutcome::Unknown,
         };
-        let known = MANAGED_PLUGIN_IDS.contains(&plugin_id)
-            || catalog.plugins.iter().any(|entry| {
-                entry.id == plugin_id && entry.platform == "openclaw" && entry.kind == "builtin"
-            });
-        if !known {
-            return SetEnabledOutcome::Rejected;
-        }
         let previous = catalog.execution.enabled_plugin_ids;
         let mut next = previous.clone();
         if enabled {
@@ -582,12 +510,12 @@ impl PluginProjection {
         } else {
             next.retain(|id| id != plugin_id);
         }
-        let result = self.apply_transition_lifecycle(&previous, &next)
-            .and_then(|()| self.resume_pending_effects(plugin_id));
-        match result {
-            Ok(()) => SetEnabledOutcome::Configured,
-            Err(PluginError::Config) => SetEnabledOutcome::Unknown,
-        }
+        let transition_changed = previous != next;
+        let result = self.apply_transition_lifecycle(&previous, &next, managed).and_then(|()| {
+            if !transition_changed { self.resume_local_effects(plugin_id, enabled)?; }
+            Ok(())
+        });
+        result.map_or(SetEnabledOutcome::Unknown, |()| SetEnabledOutcome::Configured)
     }
 
     pub fn operation(&self, operation: PluginOperation, plugin_id: &str) -> PluginOperationOutcome {
@@ -602,12 +530,8 @@ impl PluginProjection {
             PluginOperation::Install | PluginOperation::Update => {
                 let selected = [plugin_id.to_owned()];
                 match self.reconcile_enabled_managed_plugins(&selected) {
-                    Ok(result)
-                        if result.installed_ids.iter().any(|id| id == plugin_id)
-                            || result.updated_ids.iter().any(|id| id == plugin_id)
-                            || result.unchanged_ids.iter().any(|id| id == plugin_id) =>
-                    {
-                        self.set_enabled(plugin_id, true).into_operation_outcome()
+                    Ok(result) if result.confirms_installed(plugin_id) => {
+                        self.configure_package(plugin_id, true, Some(&result)).into_operation_outcome()
                     }
                     Ok(_) => PluginOperationOutcome::Rejected,
                     Err(managed_reconcile::PluginReconcileError::TargetConflict { .. }) => {
@@ -618,7 +542,7 @@ impl PluginProjection {
             }
             PluginOperation::Uninstall => {
                 match managed_reconcile::managed_target_exists(&extensions, plugin_id) {
-                    Ok(true) => self.set_enabled(plugin_id, false).into_operation_outcome(),
+                    Ok(true) => self.configure_package(plugin_id, false, None).into_operation_outcome(),
                     Ok(false) => PluginOperationOutcome::Rejected,
                     Err(_) => PluginOperationOutcome::Unknown,
                 }
@@ -1476,6 +1400,7 @@ mod tests {
         crate::native_config::plugin_lifecycle::apply_startup_config(
             &super::OpenClawConfigStore::new(state_dir.clone()),
             ["memory-lancedb-pro"],
+            None,
         )
         .unwrap();
         assert!(
@@ -1574,7 +1499,7 @@ mod tests {
     }
 
     #[test]
-    fn set_enabled_applies_transition_once_without_separate_config_owner() {
+    fn package_configuration_applies_transition_once_without_separate_config_owner() {
         let root = TestRoot::new();
         let state_dir =
             platform::state_dir::CanonicalStateDir::provision(root.0.join("state")).unwrap();
@@ -1596,7 +1521,7 @@ mod tests {
         let projection = root.projection(state_dir.clone(), companion_source, plugin_root);
 
         assert_eq!(
-            projection.set_enabled("browser-relay", true),
+            projection.configure_package("browser-relay", true, None),
             SetEnabledOutcome::Configured
         );
         let document = super::OpenClawConfigStore::new(state_dir.clone())
@@ -1607,7 +1532,7 @@ mod tests {
             true
         );
         assert_eq!(
-            projection.set_enabled("browser-relay", false),
+            projection.configure_package("browser-relay", false, None),
             SetEnabledOutcome::Configured
         );
         let document = super::OpenClawConfigStore::new(state_dir).read().unwrap();
@@ -1638,7 +1563,7 @@ mod tests {
             root.0.join("managed-plugins"),
         );
         projection
-            .apply_startup_lifecycle(&["openclaw-qqbot".into()])
+            .apply_startup_lifecycle(&["openclaw-qqbot".into()], None)
             .unwrap();
         let store = super::OpenClawConfigStore::new(state_dir.clone());
         assert_eq!(
@@ -1648,7 +1573,7 @@ mod tests {
         assert!(!state_dir.as_path().join("skills/lesson").exists());
 
         projection
-            .apply_transition_lifecycle(&["openclaw-qqbot".into()], &[])
+            .apply_transition_lifecycle(&["openclaw-qqbot".into()], &[], None)
             .unwrap();
         assert_eq!(
             store.read().unwrap().as_value()["skills"]["entries"]["lesson"]["enabled"],

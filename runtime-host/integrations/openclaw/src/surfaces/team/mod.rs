@@ -6,7 +6,9 @@ mod member_profiles;
 mod native_effects;
 mod provider;
 mod recovery;
+mod relocation;
 mod workspace;
+pub use relocation::relocate_storage;
 pub use native_effects::OpenClawTeamNativeEffects;
 pub(crate) use provider::TeamProvider;
 #[cfg(test)]

@@ -144,7 +144,8 @@ export type CustomMediaApiProtocol =
   | 'google'
   | 'openrouter'
   | 'dashscope'
-  | 'ark';
+  | 'ark'
+  | 'kling';
 
 export interface ProviderVendorInfo extends ProviderTypeInfo {
   category: ProviderVendorCategory;
@@ -226,6 +227,7 @@ export const PROVIDER_TYPE_INFO: ProviderTypeInfo[] = [
     icon: 'A',
     placeholder: 'your-ark-api-key',
     model: 'Doubao',
+    modelCapabilities: ['chat', 'imageUnderstand', 'imageGenerate', 'videoGenerate'],
     requiresApiKey: true,
     defaultBaseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
     showBaseUrl: true,

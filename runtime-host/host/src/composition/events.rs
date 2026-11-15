@@ -1,5 +1,6 @@
 use ::cron::CronExecutionTerminalEvent;
 use openclaw::session::events::SessionEvent as OpenClawEvent;
+use organization::OrganizationChange;
 use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::RuntimeState;
@@ -22,21 +23,22 @@ pub enum HostEvent {
     CallsResync,
     Board(board::BoardEvent),
     BoardResync,
-    OrganizationChanged,
+    OrganizationChanged(OrganizationChange),
     World(world_protocol::events::WorldHint),
 }
 
 pub struct HostEvents {
     open_claw: mpsc::Receiver<OpenClawEvent>,
     cron: mpsc::Receiver<CronExecutionTerminalEvent>,
-    cron_changed: Option<watch::Receiver<()>>,
+    matcha_cron_changed: Option<watch::Receiver<()>>,
+    open_claw_cron_changed: Option<watch::Receiver<()>>,
     session_catalog_changed: Option<watch::Receiver<()>>,
     open_claw_runtime: mpsc::Receiver<()>,
     matcha_lifecycle: mpsc::Receiver<RuntimeState>,
     calls: Option<broadcast::Receiver<platform::call::CallChanged>>,
     board: Option<board::BoardEventSubscription>,
     world: Option<world::WorldHintSubscription>,
-    organization: Option<tokio::sync::watch::Receiver<organization::TeamRunWake>>,
+    organization: Option<broadcast::Receiver<OrganizationChange>>,
     open_claw_open: bool,
     cron_open: bool,
     open_claw_runtime_open: bool,
@@ -61,7 +63,7 @@ impl HostEvents {
 
     pub(super) fn set_organization_changes(
         &mut self,
-        changes: tokio::sync::watch::Receiver<organization::TeamRunWake>,
+        changes: broadcast::Receiver<OrganizationChange>,
     ) {
         self.organization = Some(changes);
     }
@@ -70,7 +72,8 @@ impl HostEvents {
         loop {
             if !self.open_claw_open
                 && !self.cron_open
-                && self.cron_changed.is_none()
+                && self.matcha_cron_changed.is_none()
+                && self.open_claw_cron_changed.is_none()
                 && self.session_catalog_changed.is_none()
                 && !self.open_claw_runtime_open
                 && !self.matcha_lifecycle_open
@@ -105,18 +108,32 @@ impl HostEvents {
                     Err(board::BoardSubscriptionFailure::Closed) => self.board = None,
                 },
                 changed = async {
-                    match self.cron_changed.as_mut() {
+                    match self.matcha_cron_changed.as_mut() {
                         Some(changes) => changes.changed().await,
                         None => std::future::pending().await,
                     }
                 } => match changed {
                     Ok(()) => {
-                        self.cron_changed.as_mut().expect("Cron changes receiver exists").borrow_and_update();
+                        self.matcha_cron_changed.as_mut().expect("Matcha Cron changes receiver exists").borrow_and_update();
                         return Some(HostEvent::CronChanged {
                             endpoint: runtime_directory::RuntimeDriverIdentity::matcha_agent().endpoint(),
                         });
                     }
-                    Err(_) => self.cron_changed = None,
+                    Err(_) => self.matcha_cron_changed = None,
+                },
+                changed = async {
+                    match self.open_claw_cron_changed.as_mut() {
+                        Some(changes) => changes.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => match changed {
+                    Ok(()) => {
+                        self.open_claw_cron_changed.as_mut().expect("OpenClaw Cron changes receiver exists").borrow_and_update();
+                        return Some(HostEvent::CronChanged {
+                            endpoint: runtime_directory::RuntimeDriverIdentity::open_claw().endpoint(),
+                        });
+                    }
+                    Err(_) => self.open_claw_cron_changed = None,
                 },
                 changed = async {
                     match self.session_catalog_changed.as_mut() {
@@ -132,14 +149,15 @@ impl HostEvents {
                     }
                     Err(_) => self.session_catalog_changed = None,
                 },
-                changed = async {
+                change = async {
                     match self.organization.as_mut() {
-                        Some(organization) => organization.changed().await,
+                        Some(organization) => organization.recv().await,
                         None => std::future::pending().await,
                     }
-                } => match changed {
-                    Ok(()) => return Some(HostEvent::OrganizationChanged),
-                    Err(_) => self.organization = None,
+                } => match change {
+                    Ok(change) => return Some(HostEvent::OrganizationChanged(change)),
+                    Err(broadcast::error::RecvError::Closed) => self.organization = None,
+                    Err(broadcast::error::RecvError::Lagged(_)) => return Some(HostEvent::OrganizationChanged(OrganizationChange::Resync)),
                 },
                 change = async {
                     match self.calls.as_mut() {
@@ -175,7 +193,8 @@ impl HostEvents {
 pub(super) struct EventSinks {
     open_claw: Option<mpsc::Sender<OpenClawEvent>>,
     cron: Option<mpsc::Sender<CronExecutionTerminalEvent>>,
-    cron_changed: Option<watch::Sender<()>>,
+    matcha_cron_changed: Option<watch::Sender<()>>,
+    open_claw_cron_changed: Option<watch::Sender<()>>,
     session_catalog_changed: Option<watch::Sender<()>>,
     open_claw_runtime: Option<mpsc::Sender<()>>,
     matcha_lifecycle: Option<mpsc::Sender<RuntimeState>>,
@@ -190,8 +209,12 @@ impl EventSinks {
         self.cron.clone()
     }
 
-    pub(super) fn cron_changed(&self) -> Option<watch::Sender<()>> {
-        self.cron_changed.clone()
+    pub(super) fn matcha_cron_changed(&self) -> Option<watch::Sender<()>> {
+        self.matcha_cron_changed.clone()
+    }
+
+    pub(super) fn open_claw_cron_changed(&self) -> Option<watch::Sender<()>> {
+        self.open_claw_cron_changed.clone()
     }
 
     pub(super) fn session_catalog_changed(&self) -> Option<watch::Sender<()>> {
@@ -213,7 +236,8 @@ impl EventSinks {
 
     pub(super) fn close_cron(&mut self) {
         self.cron = None;
-        self.cron_changed = None;
+        self.matcha_cron_changed = None;
+        self.open_claw_cron_changed = None;
     }
 
     pub(super) fn close_matcha(&mut self) {
@@ -225,7 +249,8 @@ impl EventSinks {
 pub(super) fn channels() -> (EventSinks, HostEvents) {
     let (open_claw, open_claw_events) = mpsc::channel(EVENT_CAPACITY);
     let (cron, cron_events) = mpsc::channel(EVENT_CAPACITY);
-    let (cron_changed, cron_changes) = watch::channel(());
+    let (matcha_cron_changed, matcha_cron_changes) = watch::channel(());
+    let (open_claw_cron_changed, open_claw_cron_changes) = watch::channel(());
     let (session_catalog_changed, session_catalog_changes) = watch::channel(());
     let (open_claw_runtime, open_claw_runtime_events) = mpsc::channel(1);
     let (matcha_lifecycle, matcha_lifecycle_events) = mpsc::channel(1);
@@ -233,7 +258,8 @@ pub(super) fn channels() -> (EventSinks, HostEvents) {
         EventSinks {
             open_claw: Some(open_claw),
             cron: Some(cron),
-            cron_changed: Some(cron_changed),
+            matcha_cron_changed: Some(matcha_cron_changed),
+            open_claw_cron_changed: Some(open_claw_cron_changed),
             session_catalog_changed: Some(session_catalog_changed),
             open_claw_runtime: Some(open_claw_runtime),
             matcha_lifecycle: Some(matcha_lifecycle),
@@ -241,7 +267,8 @@ pub(super) fn channels() -> (EventSinks, HostEvents) {
         HostEvents {
             open_claw: open_claw_events,
             cron: cron_events,
-            cron_changed: Some(cron_changes),
+            matcha_cron_changed: Some(matcha_cron_changes),
+            open_claw_cron_changed: Some(open_claw_cron_changes),
             session_catalog_changed: Some(session_catalog_changes),
             open_claw_runtime: open_claw_runtime_events,
             matcha_lifecycle: matcha_lifecycle_events,

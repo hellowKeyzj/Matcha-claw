@@ -1,6 +1,8 @@
 use std::{fs, io, path::Path, time::Duration};
 
-use rusqlite::{Connection, Error, ErrorCode, OpenFlags, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, Error, ErrorCode, OpenFlags, Row, Transaction, TransactionBehavior, params,
+};
 
 use super::{
     StoreFault,
@@ -47,7 +49,10 @@ impl Database {
         let version: u8 = transaction
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(read_error)?;
-        if version != 0 && version != schema::VERSION {
+        if version == 1 {
+            return Err(StoreFault::MigrationRequired);
+        }
+        if version != 0 && version != 2 && version != schema::VERSION {
             return Err(StoreFault::UnsupportedSchemaVersion(version));
         }
         if version == 0 {
@@ -58,23 +63,25 @@ impl Database {
                 .pragma_update(None, "user_version", schema::VERSION)
                 .map_err(write_error)?;
         }
-        if initialize {
-            let (epoch, initialized) = metadata(&transaction)?;
-            let mut transaction = WriteTransaction {
-                transaction,
-                epoch,
-                initialized,
-                changed: false,
-            };
-            transaction.mark_initialized()?;
-            transaction.commit()?;
-        } else {
-            transaction.commit().map_err(commit_error)?;
+        let (epoch, initialized) = metadata(&transaction)?;
+        let mut transaction = WriteTransaction {
+            transaction,
+            epoch,
+            initialized,
+            changed: false,
+        };
+        if version == 2 {
+            super::migration::upgrade_task_numbers(&mut transaction, path)?;
         }
+        if initialize { transaction.mark_initialized()?; }
+        transaction.commit()?;
         Ok(Self { connection })
     }
 
-    pub(crate) fn read_record(path: &Path, key: &RecordKey) -> Result<Option<StoredRecord>, StoreFault> {
+    pub(crate) fn read_record(
+        path: &Path,
+        key: &RecordKey,
+    ) -> Result<Option<StoredRecord>, StoreFault> {
         let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(read_error)?;
         connection.busy_timeout(Duration::from_millis(500)).map_err(read_error)?;
@@ -82,27 +89,18 @@ impl Database {
         let version: u8 = transaction
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(read_error)?;
+        if version == 1 {
+            return Err(StoreFault::MigrationRequired);
+        }
         if version != schema::VERSION {
             return Err(StoreFault::UnsupportedSchemaVersion(version));
         }
         if !metadata(&transaction)?.1 {
             return Err(StoreFault::MigrationRequired);
         }
-        let record = {
-            let mut statement = transaction.prepare_cached(
-                "SELECT kind,scope,id,team_id,run_id,payload FROM records
-                 WHERE kind=?1 AND scope=?2 AND id=?3 AND payload IS NOT NULL",
-            ).map_err(read_error)?;
-            let mut rows = statement.query(params![key.kind.as_str(), key.scope, key.id])
-                .map_err(read_error)?;
-            rows.next().map_err(read_error)?.map(read_change).transpose()?
-        };
+        let record = read_record(&transaction, key)?;
         transaction.commit().map_err(read_error)?;
-        match record {
-            Some(RecordChange::Put(record)) => Ok(Some(record)),
-            None => Ok(None),
-            Some(RecordChange::Delete(_)) => Err(StoreFault::CorruptRecord),
-        }
+        Ok(record)
     }
 
     pub(crate) fn initialized(&self) -> Result<bool, StoreFault> {
@@ -156,6 +154,10 @@ impl WriteTransaction<'_> {
         read_all(&self.transaction)
     }
 
+    pub(crate) fn read_record(&self, key: &RecordKey) -> Result<Option<StoredRecord>, StoreFault> {
+        read_record(&self.transaction, key)
+    }
+
     pub(crate) fn read_since(&self, epoch: u64) -> Result<(u64, Vec<RecordChange>), StoreFault> {
         let current = if self.changed {
             self.next_epoch()?
@@ -165,7 +167,7 @@ impl WriteTransaction<'_> {
         Ok((current, read_since(&self.transaction, epoch, current)?))
     }
 
-    pub(crate) fn put(&mut self, record: &StoredRecord) -> Result<(), StoreFault> {
+    pub(crate) fn put(&mut self, record: &StoredRecord) -> Result<bool, StoreFault> {
         let next_epoch = self.next_epoch()?;
         let changed = self
             .transaction
@@ -190,10 +192,10 @@ impl WriteTransaction<'_> {
             )
             .map_err(write_error)?;
         self.changed |= changed != 0;
-        Ok(())
+        Ok(changed != 0)
     }
 
-    pub(crate) fn delete(&mut self, key: &RecordKey) -> Result<(), StoreFault> {
+    pub(crate) fn delete(&mut self, key: &RecordKey) -> Result<bool, StoreFault> {
         let next_epoch = self.next_epoch()?;
         // Keep only the latest deletion so older handles can invalidate their record.
         let changed = self
@@ -205,7 +207,11 @@ impl WriteTransaction<'_> {
             )
             .map_err(write_error)?;
         self.changed |= changed != 0;
-        Ok(())
+        Ok(changed != 0)
+    }
+
+    pub(super) fn set_schema_version(&mut self, version: u8) -> Result<(), StoreFault> {
+        self.transaction.pragma_update(None, "user_version", version).map_err(write_error)
     }
 
     pub(crate) fn mark_initialized(&mut self) -> Result<(), StoreFault> {
@@ -256,6 +262,20 @@ fn metadata(connection: &Connection) -> Result<(u64, bool), StoreFault> {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .map_err(read_error)
+}
+
+fn read_record(connection: &Connection, key: &RecordKey) -> Result<Option<StoredRecord>, StoreFault> {
+    let mut statement = connection.prepare_cached(
+        "SELECT kind,scope,id,team_id,run_id,payload FROM records
+         WHERE kind=?1 AND scope=?2 AND id=?3 AND payload IS NOT NULL",
+    ).map_err(read_error)?;
+    let mut rows = statement.query(params![key.kind.as_str(), key.scope, key.id])
+        .map_err(read_error)?;
+    match rows.next().map_err(read_error)?.map(read_change).transpose()? {
+        Some(RecordChange::Put(record)) => Ok(Some(record)),
+        None => Ok(None),
+        Some(RecordChange::Delete(_)) => Err(StoreFault::CorruptRecord),
+    }
 }
 
 fn read_all(connection: &Connection) -> Result<Vec<StoredRecord>, StoreFault> {
@@ -339,23 +359,23 @@ fn corrupt(error: &Error) -> bool {
     )
 }
 
-fn read_error(error: Error) -> StoreFault {
+pub(super) fn read_error(error: Error) -> StoreFault {
     if busy(&error) {
         StoreFault::WriterBusy
     } else if corrupt(&error) {
         StoreFault::CorruptRecord
     } else {
-        StoreFault::Read(io::ErrorKind::Other)
+        StoreFault::Read(io_kind(&error))
     }
 }
 
-fn write_error(error: Error) -> StoreFault {
+pub(super) fn write_error(error: Error) -> StoreFault {
     if busy(&error) {
         StoreFault::WriterBusy
     } else if corrupt(&error) {
         StoreFault::CorruptRecord
     } else {
-        StoreFault::Commit(io::ErrorKind::Other)
+        StoreFault::Commit(io_kind(&error))
     }
 }
 
@@ -363,6 +383,17 @@ fn commit_error(error: Error) -> StoreFault {
     if busy(&error) {
         StoreFault::WriterBusy
     } else {
-        StoreFault::CommitOutcomeUnknown(io::ErrorKind::Other)
+        StoreFault::CommitOutcomeUnknown(io_kind(&error))
+    }
+}
+
+fn io_kind(error: &Error) -> io::ErrorKind {
+    match error.sqlite_error_code() {
+        Some(ErrorCode::PermissionDenied | ErrorCode::ReadOnly
+            | ErrorCode::AuthorizationForStatementDenied) => io::ErrorKind::PermissionDenied,
+        Some(ErrorCode::DiskFull) => io::ErrorKind::StorageFull,
+        Some(ErrorCode::OutOfMemory) => io::ErrorKind::OutOfMemory,
+        Some(ErrorCode::OperationInterrupted) => io::ErrorKind::Interrupted,
+        _ => io::ErrorKind::Other,
     }
 }

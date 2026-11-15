@@ -395,6 +395,8 @@ fn host_input(root: &TestRoot) -> HostInput {
         open_claw_secret: GatewaySecret::new(entropy()).unwrap(),
         organization_store: organization::open_organization_store(&root.state_parent).unwrap(),
         runtime_state_dir: root.state_parent.join("runtime-host"),
+        product_state_dir: root.state_parent.join("openclaw"),
+        runtime_local_dir: root.state_parent.join("runtime-local"),
         world_postgres: None,
         world_storage_targets: Vec::new(),
         world_source_access: None,

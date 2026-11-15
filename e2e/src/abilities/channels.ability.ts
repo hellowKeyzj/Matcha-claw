@@ -1,11 +1,24 @@
 import { Ability } from '@serenity-js/core';
+import { randomUUID } from 'node:crypto';
+import { writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
+import type { CallLog } from './call-log.ability.js';
 import { UseElectron, type PublicHostApiReply } from './use-electron.ability.js';
 
 const canary = 'e2e-channels-public-canary-v1';
 const publicError = 'Channel status reported an error';
 const forbidden = /configPath|openclaw\.json|native connection details|e2e-channels-public-canary-v1/i;
 type Runtime = 'openclaw' | 'matcha-agent';
+
+type ChannelInventory = {
+  id: string;
+  configured: boolean | null;
+  defaultAccountId: string | null;
+  accounts: { accountId: string; name: string | null; configured: boolean | null }[];
+};
+type AddDraftObservation = { runtime: Runtime; displayedCount: number; configuredCount: number; inventory: ChannelInventory[] };
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -93,6 +106,8 @@ function rejection(reply: PublicHostApiReply, message: string) {
 }
 
 export class Channels extends Ability {
+  private readonly addDraftObservations: { phase: 'before' | 'after'; runtime: Runtime; observation: AddDraftObservation }[] = [];
+
   constructor(private readonly electron: UseElectron) { super(); }
 
   async readPublicState(runtime: Runtime) {
@@ -117,13 +132,68 @@ export class Channels extends Ability {
         if (summaries[id]?.configured === true) configuredCount += runtime === 'matcha-agent' ? accounts[id]!.length : 1;
       }
     }
+    const inventory = valid ? (body.snapshot as {
+      channelOrder: string[];
+      channels: Record<string, { configured?: boolean }>;
+      channelAccounts: Record<string, { accountId: string; name?: string; configured?: boolean }[]>;
+      channelDefaultAccountId: Record<string, string>;
+    }) : null;
+    const canonicalInventory = inventory && inventory.channelOrder.slice().sort().map(id => ({
+      id,
+      configured: inventory.channels[id].configured ?? null,
+      defaultAccountId: inventory.channelDefaultAccountId[id] ?? null,
+      accounts: inventory.channelAccounts[id].map(({ accountId, name, configured }) => ({ accountId, name: name ?? null, configured: configured ?? null }))
+        .sort((left, right) => String(left.accountId).localeCompare(String(right.accountId))),
+    }));
     return {
       status: receipt(status, status.ok && statusIsPublic(status.data.json)),
       snapshot: { ...receipt(snapshot, valid), ready: valid && record(body) && body.ready === true },
       configuredCount,
+      inventory: canonicalInventory,
       redacted: [status, snapshot].every(reply => reply.ok
         && !forbidden.test(JSON.stringify({ json: reply.data.json, text: reply.data.text }))),
     };
+  }
+
+  async prepareAddDraft(calls: CallLog) {
+    const anchor = await calls.auditHead('channels');
+    const reply = await this.electron.fetchHostApi({ path: '/api/runtime-endpoints/list', method: 'GET', timeoutMs: 5_000 });
+    if (!reply.ok || !reply.data.ok || reply.data.status !== 200) throw new Error('Public runtime Agent directory is unavailable');
+    const directory = reply.data.json as { endpoints: { endpointRef: { kind: string; runtimeAdapterId: string; runtimeInstanceId: string }; defaultAgentId: string; agents: { agentId: string; displayName: string }[] }[] };
+    const matches = directory.endpoints.filter(({ endpointRef }) => endpointRef.kind === 'native-runtime'
+      && endpointRef.runtimeAdapterId === 'matcha-agent' && endpointRef.runtimeInstanceId === 'local');
+    const matcha = matches[0];
+    if (matches.length !== 1 || !matcha.agents.some(agent => agent.agentId === matcha.defaultAgentId)) {
+      throw new Error('Channel binding draft requires the real Matcha Agent roster and default');
+    }
+    const agents = matcha.agents.map(({ agentId, displayName }) => ({ agentId, displayName: displayName || agentId }));
+    return { anchor, agents, defaultAgentId: matcha.defaultAgentId, marker: `e2e-channel-draft-${randomUUID()}` };
+  }
+
+  async observeAddDraft(runtime: Runtime, phase: 'before' | 'after', displayedCount: number) {
+    const facts = await this.readPublicState(runtime);
+    if (!facts.status.contractValid || !facts.snapshot.contractValid || !facts.snapshot.ready || !facts.redacted || !facts.inventory) {
+      throw new Error(`Cannot verify the real public ${runtime} Channels inventory`);
+    }
+    const observation = { runtime, displayedCount, configuredCount: facts.configuredCount, inventory: facts.inventory };
+    const before = this.addDraftObservations.find(value => value.runtime === runtime)?.observation;
+    this.addDraftObservations.push({ phase, runtime, observation });
+    if (displayedCount !== facts.configuredCount || (phase === 'after' && !isDeepStrictEqual(before, observation))) {
+      throw new Error(`${runtime} channel count or native account inventory changed across a cancelled draft`);
+    }
+  }
+
+  async confirmAddDraftUnchanged(calls: CallLog, anchor: string | null) {
+    const audit = (await calls.auditSince('channels', anchor)).map(({ before, next, items }) => ({
+      before, next, items: items.map(({ callId, command, status, start, end }) => ({ callId, command, status, start, end })),
+    }));
+    const rows = audit.flatMap(page => page.items);
+    const added = anchor === null ? rows : rows.slice(0, rows.findIndex(row => row.callId === anchor));
+    const mutations = added.filter(row => !['catalog', 'configRead', 'configureForm', 'status', 'snapshot', 'pairingList'].includes(row.command));
+    await writeFile(join(this.electron.outputDirectory, 'channels-add-drafts.json'), JSON.stringify({
+      anchor, audit, mutations, observations: this.addDraftObservations,
+    }, null, 2));
+    if (mutations.length !== 0) throw new Error('Opening or cancelling the channel setup unexpectedly admitted a native command');
   }
 
   async readRejections() {

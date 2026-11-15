@@ -428,6 +428,7 @@ enum ProviderMediaApiProtocolDocument {
     OpenRouter,
     DashScope,
     Ark,
+    Kling,
 }
 
 impl From<ProviderMediaApiProtocol> for ProviderMediaApiProtocolDocument {
@@ -438,6 +439,7 @@ impl From<ProviderMediaApiProtocol> for ProviderMediaApiProtocolDocument {
             ProviderMediaApiProtocol::OpenRouter => Self::OpenRouter,
             ProviderMediaApiProtocol::DashScope => Self::DashScope,
             ProviderMediaApiProtocol::Ark => Self::Ark,
+            ProviderMediaApiProtocol::Kling => Self::Kling,
         }
     }
 }
@@ -450,6 +452,7 @@ impl From<ProviderMediaApiProtocolDocument> for ProviderMediaApiProtocol {
             ProviderMediaApiProtocolDocument::OpenRouter => Self::OpenRouter,
             ProviderMediaApiProtocolDocument::DashScope => Self::DashScope,
             ProviderMediaApiProtocolDocument::Ark => Self::Ark,
+            ProviderMediaApiProtocolDocument::Kling => Self::Kling,
         }
     }
 }

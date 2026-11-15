@@ -42,18 +42,18 @@ export type CronSchedule =
   | { kind: 'every'; everyMs: number; anchorMs?: number }
   | { kind: 'cron'; expr: string; tz?: string };
 
-/**
- * Cron job data structure
- * schedule can be a plain cron string or a Gateway CronSchedule object
- */
 export interface CronJob {
   id: string;
   name: string;
-  agentId: string;
-  message: string;
+  agentId?: string;
+  effectiveAgentId?: string;
+  configRevision?: string;
+  sessionBound?: true;
+  formReadOnly?: true;
+  message?: string;
   model?: string;
-  schedule: string | CronSchedule;
-  delivery?: CronJobDelivery;
+  schedule: string | CronSchedule | { kind: 'on-exit' | 'stream' };
+  delivery?: CronJobDelivery | { mode: 'default' | 'webhook' };
   target?: CronJobTarget;
   enabled: boolean;
   systemManaged: boolean;
@@ -81,6 +81,8 @@ export interface CronJobCreateInput {
  * Input for updating a cron job
  */
 export interface CronJobUpdateInput {
+  /** The configuration version opened by the editor, if provided by the runtime. */
+  expectedConfigRevision?: string;
   name?: string;
   agentId?: string;
   message?: string;

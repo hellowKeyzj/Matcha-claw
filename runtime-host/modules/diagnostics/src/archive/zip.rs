@@ -1,194 +1,172 @@
-//! Store-only ZIP container encoding for the diagnostics archive.
+//! Streaming Deflate-compressed ZIP container encoding for the diagnostics archive.
 
-use super::{DiagnosticsArchiveError, bundle::ArchiveEntry};
+use std::io::{self, Cursor, Seek, SeekFrom, Write};
 
-const LOCAL_HEADER_SIGNATURE: u32 = 0x0403_4b50;
-const CENTRAL_HEADER_SIGNATURE: u32 = 0x0201_4b50;
-const END_OF_CENTRAL_DIRECTORY_SIGNATURE: u32 = 0x0605_4b50;
-const VERSION_DEFLATE: u16 = 20;
-const METHOD_DEFLATE: u16 = 8;
-const LOCAL_HEADER_LEN: usize = 30;
-const CENTRAL_HEADER_LEN: usize = 46;
-const END_OF_CENTRAL_DIRECTORY_LEN: usize = 22;
-const STORED_BLOCK_HEADER_LEN: usize = 5;
-const MAX_STORED_BLOCK: usize = u16::MAX as usize;
+use zip::{CompressionMethod, DateTime, ZipWriter, write::SimpleFileOptions};
 
-/// Encodes the collected entries into a single ZIP image held in memory.
-///
-/// Deflate is declared but only stored blocks are emitted: the archive is bounded by
-/// [`super::ARCHIVE_BYTE_LIMIT`], so compression would trade CPU for no useful headroom while
-/// forcing a third-party dependency into the Host.
-pub(super) fn encode(entries: &[ArchiveEntry]) -> Result<Vec<u8>, DiagnosticsArchiveError> {
-    let entry_count =
-        u16::try_from(entries.len()).map_err(|_| DiagnosticsArchiveError::OutputUnavailable)?;
-    let mut image = Vec::with_capacity(encoded_len(entries));
-    let mut central = Vec::with_capacity(central_directory_len(entries));
+use super::{ARCHIVE_BYTE_LIMIT, DiagnosticsArchiveError};
 
-    for entry in entries {
-        let name = entry.name.as_bytes();
-        let name_len =
-            u16::try_from(name.len()).map_err(|_| DiagnosticsArchiveError::OutputUnavailable)?;
-        let uncompressed_len = u32::try_from(entry.content.len())
-            .map_err(|_| DiagnosticsArchiveError::OutputUnavailable)?;
-        let compressed_len = u32::try_from(deflated_len(entry.content.len()))
-            .map_err(|_| DiagnosticsArchiveError::OutputUnavailable)?;
-        let local_offset =
-            u32::try_from(image.len()).map_err(|_| DiagnosticsArchiveError::OutputUnavailable)?;
-        let checksum = crc32(&entry.content);
+const INITIAL_ARCHIVE_CAPACITY: usize = 256 * 1024;
 
-        push_local_header(
-            &mut image,
-            name_len,
-            checksum,
-            compressed_len,
-            uncompressed_len,
-        );
-        image.extend_from_slice(name);
-        push_stored_blocks(&mut image, &entry.content);
-
-        push_central_header(
-            &mut central,
-            name,
-            checksum,
-            compressed_len,
-            uncompressed_len,
-            local_offset,
-        );
-    }
-
-    let central_offset =
-        u32::try_from(image.len()).map_err(|_| DiagnosticsArchiveError::OutputUnavailable)?;
-    let central_len =
-        u32::try_from(central.len()).map_err(|_| DiagnosticsArchiveError::OutputUnavailable)?;
-    image.extend_from_slice(&central);
-    push_end_of_central_directory(&mut image, entry_count, central_len, central_offset);
-    Ok(image)
+/// In-memory ZIP sink that enforces `ARCHIVE_BYTE_LIMIT` at every write so the compressed buffer
+/// can never grow past the archive budget even transiently.
+struct BoundedArchiveBuffer {
+    inner: Cursor<Vec<u8>>,
+    limit: u64,
 }
 
-/// Stored-block output size is fully determined by the payload size, so the local header can carry
-/// the true compressed length on the first write instead of being patched afterwards.
-fn deflated_len(content_len: usize) -> usize {
-    content_len + content_len.div_ceil(MAX_STORED_BLOCK).max(1) * STORED_BLOCK_HEADER_LEN
-}
-
-fn encoded_len(entries: &[ArchiveEntry]) -> usize {
-    entries
-        .iter()
-        .map(|entry| LOCAL_HEADER_LEN + entry.name.len() + deflated_len(entry.content.len()))
-        .sum::<usize>()
-        + central_directory_len(entries)
-        + END_OF_CENTRAL_DIRECTORY_LEN
-}
-
-fn central_directory_len(entries: &[ArchiveEntry]) -> usize {
-    entries
-        .iter()
-        .map(|entry| CENTRAL_HEADER_LEN + entry.name.len())
-        .sum()
-}
-
-fn push_local_header(
-    image: &mut Vec<u8>,
-    name_len: u16,
-    checksum: u32,
-    compressed_len: u32,
-    uncompressed_len: u32,
-) {
-    push_u32(image, LOCAL_HEADER_SIGNATURE);
-    push_u16(image, VERSION_DEFLATE);
-    push_u16(image, 0);
-    push_u16(image, METHOD_DEFLATE);
-    push_u16(image, 0);
-    push_u16(image, 0);
-    push_u32(image, checksum);
-    push_u32(image, compressed_len);
-    push_u32(image, uncompressed_len);
-    push_u16(image, name_len);
-    push_u16(image, 0);
-}
-
-fn push_central_header(
-    central: &mut Vec<u8>,
-    name: &[u8],
-    checksum: u32,
-    compressed_len: u32,
-    uncompressed_len: u32,
-    local_offset: u32,
-) {
-    push_u32(central, CENTRAL_HEADER_SIGNATURE);
-    push_u16(central, VERSION_DEFLATE);
-    push_u16(central, VERSION_DEFLATE);
-    push_u16(central, 0);
-    push_u16(central, METHOD_DEFLATE);
-    push_u16(central, 0);
-    push_u16(central, 0);
-    push_u32(central, checksum);
-    push_u32(central, compressed_len);
-    push_u32(central, uncompressed_len);
-    push_u16(central, name.len() as u16);
-    push_u16(central, 0);
-    push_u16(central, 0);
-    push_u16(central, 0);
-    push_u16(central, 0);
-    push_u32(central, 0);
-    push_u32(central, local_offset);
-    central.extend_from_slice(name);
-}
-
-fn push_end_of_central_directory(
-    image: &mut Vec<u8>,
-    entry_count: u16,
-    central_len: u32,
-    central_offset: u32,
-) {
-    push_u32(image, END_OF_CENTRAL_DIRECTORY_SIGNATURE);
-    push_u16(image, 0);
-    push_u16(image, 0);
-    push_u16(image, entry_count);
-    push_u16(image, entry_count);
-    push_u32(image, central_len);
-    push_u32(image, central_offset);
-    push_u16(image, 0);
-}
-
-fn push_stored_blocks(image: &mut Vec<u8>, content: &[u8]) {
-    let mut blocks = content.chunks(MAX_STORED_BLOCK).peekable();
-    if blocks.peek().is_none() {
-        push_stored_block(image, &[], true);
-        return;
-    }
-    while let Some(block) = blocks.next() {
-        push_stored_block(image, block, blocks.peek().is_none());
-    }
-}
-
-fn push_stored_block(image: &mut Vec<u8>, block: &[u8], final_block: bool) {
-    image.push(u8::from(final_block));
-    let length = block.len() as u16;
-    push_u16(image, length);
-    push_u16(image, !length);
-    image.extend_from_slice(block);
-}
-
-fn push_u16(image: &mut Vec<u8>, value: u16) {
-    image.extend_from_slice(&value.to_le_bytes());
-}
-
-fn push_u32(image: &mut Vec<u8>, value: u32) {
-    image.extend_from_slice(&value.to_le_bytes());
-}
-
-fn crc32(content: &[u8]) -> u32 {
-    let mut checksum = !0_u32;
-    for byte in content {
-        checksum ^= u32::from(*byte);
-        for _ in 0..8 {
-            checksum = if checksum & 1 == 0 {
-                checksum >> 1
-            } else {
-                (checksum >> 1) ^ 0xedb8_8320
-            };
+impl BoundedArchiveBuffer {
+    fn new(limit: u64) -> Self {
+        Self {
+            inner: Cursor::new(Vec::with_capacity(INITIAL_ARCHIVE_CAPACITY)),
+            limit,
         }
     }
-    !checksum
+
+    fn into_inner(self) -> Vec<u8> {
+        self.inner.into_inner()
+    }
 }
+
+impl Write for BoundedArchiveBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let end = self
+            .inner
+            .position()
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| io::Error::other("diagnostics archive bound exceeded"))?;
+        if end > self.limit {
+            return Err(io::Error::other("diagnostics archive bound exceeded"));
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl Seek for BoundedArchiveBuffer {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// Streams collected entries directly into an in-memory Deflate-compressed ZIP image while
+/// enforcing the compressed archive byte bound at the writer boundary.
+pub(super) struct ArchiveEncoder {
+    writer: ZipWriter<BoundedArchiveBuffer>,
+    options: SimpleFileOptions,
+    entries: usize,
+}
+
+impl ArchiveEncoder {
+    pub(super) fn new() -> Self {
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(4))
+            .last_modified_time(DateTime::default());
+        Self {
+            writer: ZipWriter::new(BoundedArchiveBuffer::new(ARCHIVE_BYTE_LIMIT)),
+            options,
+            entries: 0,
+        }
+    }
+
+    pub(super) fn write_entry(
+        &mut self,
+        name: &str,
+        parts: &[&[u8]],
+    ) -> Result<(), DiagnosticsArchiveError> {
+        if u16::try_from(self.entries.saturating_add(1)).is_err() {
+            return Err(DiagnosticsArchiveError::OutputUnavailable);
+        }
+        self.writer
+            .start_file(name, self.options)
+            .map_err(|_| DiagnosticsArchiveError::OutputUnavailable)?;
+        for part in parts {
+            if !part.is_empty() {
+                self.writer
+                    .write_all(part)
+                    .map_err(|_| DiagnosticsArchiveError::OutputUnavailable)?;
+            }
+        }
+        self.entries += 1;
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> Result<(usize, Vec<u8>), DiagnosticsArchiveError> {
+        let image = self
+            .writer
+            .finish()
+            .map(BoundedArchiveBuffer::into_inner)
+            .map_err(|_| DiagnosticsArchiveError::OutputUnavailable)?;
+        if image.len() as u64 > ARCHIVE_BYTE_LIMIT {
+            return Err(DiagnosticsArchiveError::OutputUnavailable);
+        }
+        Ok((self.entries, image))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Read};
+
+    use super::*;
+
+    #[test]
+    fn bounded_archive_buffer_rejects_writes_above_limit_without_overshooting() {
+        let mut buffer = BoundedArchiveBuffer::new(16);
+        assert_eq!(buffer.write(b"0123456789").unwrap(), 10);
+        assert_eq!(buffer.write(b"abcdef").unwrap(), 6);
+
+        let err = buffer.write(b"x").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(buffer.into_inner().len(), 16);
+    }
+
+    #[test]
+    fn archive_encoder_streams_multipart_slices_into_valid_deflate_zip() {
+        let mut encoder = ArchiveEncoder::new();
+        encoder
+            .write_entry("diagnostics.json", &[b"{\"ok\":true}"])
+            .unwrap();
+        encoder
+            .write_entry("runtime/logs/log-000.txt", &[b"header\n\n", b"", b"body line\n"])
+            .unwrap();
+
+        let (count, image) = encoder.finish().unwrap();
+        assert_eq!(count, 2);
+
+        let mut reader = ::zip::ZipArchive::new(Cursor::new(image)).unwrap();
+        assert_eq!(reader.len(), 2);
+
+        let mut log = reader.by_name("runtime/logs/log-000.txt").unwrap();
+        assert_eq!(log.compression(), CompressionMethod::Deflated);
+        let mut content = String::new();
+        log.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "header\n\nbody line\n");
+    }
+
+    #[test]
+    fn archive_encoder_rejects_compressed_output_above_limit() {
+        let mut writer = ZipWriter::new(BoundedArchiveBuffer::new(128));
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(4))
+            .last_modified_time(DateTime::default());
+        let mut noise = Vec::with_capacity(4096);
+        let mut state: u32 = 0x1234_5678;
+        for _ in 0..4096 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            noise.push((state >> 24) as u8);
+        }
+
+        let write_result = writer
+            .start_file("noise.bin", options)
+            .and_then(|()| writer.write_all(&noise).map_err(::zip::result::ZipError::Io))
+            .and_then(|()| writer.finish());
+        assert!(write_result.is_err());
+    }
+}
+

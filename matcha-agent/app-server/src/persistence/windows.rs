@@ -29,6 +29,13 @@ use windows_sys::Win32::{
 use super::Failure;
 
 pub(super) fn write_path(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    write_path_with(path, |output| output.write_all(bytes))
+}
+
+pub(super) fn write_path_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), Failure> {
     if path.file_name().is_none() {
         return Err(Failure::io("path", io::ErrorKind::InvalidInput.into()));
     }
@@ -67,9 +74,7 @@ pub(super) fn write_path(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     let mut output = output;
     let prepared = (|| {
         target_closed.map_err(|error| Failure::io("target_close", error))?;
-        output
-            .write_all(bytes)
-            .map_err(|error| Failure::io("write", error))?;
+        write(&mut output).map_err(|error| Failure::io("write", error))?;
         output
             .flush()
             .map_err(|error| Failure::io("flush", error))?;

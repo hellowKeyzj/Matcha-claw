@@ -2,10 +2,12 @@ pub(crate) mod adapters;
 
 use std::{
     collections::HashMap,
+    future::Future,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use serde_json::{Map, Value, json};
@@ -19,6 +21,12 @@ const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1_000;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const SESSIONS_USAGE_METHOD: &str = "sessions.usage";
+const CACHE_REFRESH_RETRY_DELAYS: [Duration; 4] = [
+    Duration::from_millis(500),
+    Duration::from_millis(1_000),
+    Duration::from_millis(1_500),
+    Duration::from_millis(2_000),
+];
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -179,21 +187,30 @@ impl UsageProjection {
 
     pub async fn recent(&self, limit: usize) -> Result<Vec<UsageEntry>, UsageReadError> {
         let limit = limit.clamp(1, MAX_LIMIT);
-        let request = sessions_usage_request(limit).map_err(|_| UsageReadError::Unavailable)?;
-        let response = self
-            .gateway
-            .rpc_query(request)
-            .await
-            .map_err(|_| UsageReadError::Unavailable)?;
-        match response {
-            GatewayResponse::Success {
-                payload: Some(payload),
-                ..
-            } => project_sessions_usage_payload(payload, limit, &self.session_keys),
-            GatewayResponse::Success { payload: None, .. } | GatewayResponse::Failure { .. } => {
-                Err(UsageReadError::Unavailable)
-            }
-        }
+        recent_with(
+            limit,
+            &self.session_keys,
+            &CACHE_REFRESH_RETRY_DELAYS,
+            || async {
+                let request =
+                    sessions_usage_request(limit).map_err(|_| UsageReadError::Unavailable)?;
+                let response = self
+                    .gateway
+                    .rpc_query(request)
+                    .await
+                    .map_err(|_| UsageReadError::Unavailable)?;
+                match response {
+                    GatewayResponse::Success {
+                        payload: Some(payload),
+                        ..
+                    } => Ok(payload),
+                    GatewayResponse::Success { payload: None, .. }
+                    | GatewayResponse::Failure { .. } => Err(UsageReadError::Unavailable),
+                }
+            },
+            tokio::time::sleep,
+        )
+        .await
     }
 
     pub async fn session_timeseries(
@@ -269,11 +286,64 @@ fn next_request_id(operation: &str) -> String {
     format!("usage-{operation}-{sequence}")
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UsageCacheState {
+    Complete,
+    Refreshing,
+}
+
+struct ProjectedSessionsUsage {
+    entries: Vec<UsageEntry>,
+    session_keys: HashMap<UsageSessionIdentity, String>,
+    cache_state: UsageCacheState,
+}
+
+async fn recent_with<Fetch, FetchFut, Sleep, SleepFut>(
+    limit: usize,
+    session_keys: &Mutex<HashMap<UsageSessionIdentity, String>>,
+    retry_delays: &[Duration],
+    mut fetch: Fetch,
+    mut sleep: Sleep,
+) -> Result<Vec<UsageEntry>, UsageReadError>
+where
+    Fetch: FnMut() -> FetchFut,
+    FetchFut: Future<Output = Result<Value, UsageReadError>>,
+    Sleep: FnMut(Duration) -> SleepFut,
+    SleepFut: Future<Output = ()>,
+{
+    let mut attempt = 0;
+    loop {
+        let payload = fetch().await?;
+        let projected = project_sessions_usage_snapshot(payload, limit)?;
+        if projected.cache_state == UsageCacheState::Complete || attempt >= retry_delays.len() {
+            *session_keys
+                .lock()
+                .map_err(|_| UsageReadError::Unavailable)? = projected.session_keys;
+            return Ok(projected.entries);
+        }
+        sleep(retry_delays[attempt]).await;
+        attempt += 1;
+    }
+}
+
+#[cfg(test)]
 fn project_sessions_usage_payload(
     payload: Value,
     limit: usize,
     session_keys: &Mutex<HashMap<UsageSessionIdentity, String>>,
 ) -> Result<Vec<UsageEntry>, UsageReadError> {
+    let projected = project_sessions_usage_snapshot(payload, limit)?;
+    *session_keys
+        .lock()
+        .map_err(|_| UsageReadError::Unavailable)? = projected.session_keys;
+    Ok(projected.entries)
+}
+
+fn project_sessions_usage_snapshot(
+    payload: Value,
+    limit: usize,
+) -> Result<ProjectedSessionsUsage, UsageReadError> {
+    let cache_state = usage_cache_state(&payload)?;
     let sessions = payload
         .as_object()
         .and_then(|payload| payload.get("sessions"))
@@ -295,12 +365,32 @@ fn project_sessions_usage_payload(
             entries.push(projected.entry);
         }
     }
-    *session_keys
-        .lock()
-        .map_err(|_| UsageReadError::Unavailable)? = next_keys;
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.timestamp_millis));
     entries.truncate(limit);
-    Ok(entries)
+    Ok(ProjectedSessionsUsage {
+        entries,
+        session_keys: next_keys,
+        cache_state,
+    })
+}
+
+fn usage_cache_state(payload: &Value) -> Result<UsageCacheState, UsageReadError> {
+    let Some(cache_status) = payload.as_object().and_then(|map| map.get("cacheStatus")) else {
+        return Ok(UsageCacheState::Complete);
+    };
+    if cache_status.is_null() {
+        return Ok(UsageCacheState::Complete);
+    }
+    let status = cache_status
+        .as_object()
+        .and_then(|map| map.get("status"))
+        .and_then(Value::as_str)
+        .ok_or(UsageReadError::Unavailable)?;
+    match status {
+        "fresh" => Ok(UsageCacheState::Complete),
+        "partial" | "stale" | "refreshing" => Ok(UsageCacheState::Refreshing),
+        _ => Err(UsageReadError::Unavailable),
+    }
 }
 
 fn project_timeseries_payload(
@@ -731,5 +821,189 @@ mod tests {
             request.params().and_then(|value| value.get("limit")),
             Some(&json!(12))
         );
+    }
+
+    fn sample_session(id: &str, key: &str, timestamp: u64, total_tokens: u64) -> Value {
+        json!({
+            "key": key,
+            "sessionId": id,
+            "updatedAt": timestamp,
+            "agentId": "main",
+            "usage": {
+                "input": total_tokens,
+                "output": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "totalTokens": total_tokens,
+                "lastActivity": timestamp
+            }
+        })
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn retries_recent_usage_until_openclaw_cache_becomes_fresh() {
+        let session_keys = Mutex::new(HashMap::new());
+        let mut responses = std::collections::VecDeque::from([
+            Ok(json!({
+                "sessions": [
+                    sample_session("session-1", "agent:main:one", 1770000000000_u64, 10),
+                    { "key": "agent:main:two", "sessionId": "session-2", "agentId": "main", "usage": null }
+                ],
+                "cacheStatus": {
+                    "status": "refreshing",
+                    "cachedFiles": 1,
+                    "pendingFiles": 1,
+                    "staleFiles": 1
+                }
+            })),
+            Ok(json!({
+                "sessions": [
+                    sample_session("session-1", "agent:main:one", 1770000000000_u64, 10),
+                    sample_session("session-2", "agent:main:two", 1780000000000_u64, 450098)
+                ],
+                "cacheStatus": {
+                    "status": "fresh",
+                    "cachedFiles": 2,
+                    "pendingFiles": 0,
+                    "staleFiles": 0
+                }
+            })),
+        ]);
+        let mut delays = Vec::new();
+        let entries = recent_with(
+            100,
+            &session_keys,
+            &CACHE_REFRESH_RETRY_DELAYS,
+            || {
+                let next = responses.pop_front().expect("expected queued response");
+                async move { next }
+            },
+            |delay| {
+                delays.push(delay);
+                async {}
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(delays, vec![Duration::from_millis(500)]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].session_id(), "session-2");
+        assert_eq!(entries[0].total_tokens(), 450098);
+        assert_eq!(
+            session_keys
+                .lock()
+                .unwrap()
+                .get(&UsageSessionIdentity {
+                    agent_id: "main".to_owned(),
+                    session_id: "session-2".to_owned(),
+                })
+                .map(String::as_str),
+            Some("agent:main:two")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn does_not_retry_when_cache_status_is_fresh_or_absent() {
+        for payload in [
+            json!({
+                "sessions": [sample_session("session-1", "agent:main:one", 1770000000000_u64, 10)],
+                "cacheStatus": { "status": "fresh", "cachedFiles": 1, "pendingFiles": 0, "staleFiles": 0 }
+            }),
+            json!({ "sessions": [] }),
+        ] {
+            let session_keys = Mutex::new(HashMap::new());
+            let mut calls = 0usize;
+            let mut delays = Vec::new();
+            let result = recent_with(
+                100,
+                &session_keys,
+                &CACHE_REFRESH_RETRY_DELAYS,
+                || {
+                    calls += 1;
+                    let value = payload.clone();
+                    async move { Ok(value) }
+                },
+                |delay| {
+                    delays.push(delay);
+                    async {}
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(calls, 1);
+            assert!(delays.is_empty());
+            assert_eq!(
+                result.len(),
+                payload["sessions"].as_array().unwrap().len()
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stops_at_retry_budget_and_fails_closed_on_retry_error_or_bad_cache_status() {
+        let session_keys = Mutex::new(HashMap::new());
+        let mut calls = 0usize;
+        let mut delays = Vec::new();
+        let entries = recent_with(
+            100,
+            &session_keys,
+            &[Duration::from_millis(10), Duration::from_millis(20)],
+            || {
+                calls += 1;
+                let count = calls as u64;
+                async move {
+                    Ok(json!({
+                        "sessions": [sample_session("session-1", "agent:main:one", 1770000000000_u64, count)],
+                        "cacheStatus": { "status": "partial", "cachedFiles": 1, "pendingFiles": 1, "staleFiles": 1 }
+                    }))
+                }
+            },
+            |delay| {
+                delays.push(delay);
+                async {}
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls, 3);
+        assert_eq!(
+            delays,
+            vec![Duration::from_millis(10), Duration::from_millis(20)]
+        );
+        assert_eq!(entries[0].total_tokens(), 3);
+
+        let untouched_keys = Mutex::new(HashMap::new());
+        let mut error_responses = std::collections::VecDeque::from([
+            Ok(json!({
+                "sessions": [sample_session("session-1", "agent:main:one", 1770000000000_u64, 10)],
+                "cacheStatus": { "status": "stale", "cachedFiles": 0, "pendingFiles": 1, "staleFiles": 1 }
+            })),
+            Err(UsageReadError::Unavailable),
+        ]);
+        let failed = recent_with(
+            100,
+            &untouched_keys,
+            &[Duration::from_millis(10)],
+            || {
+                let next = error_responses.pop_front().unwrap();
+                async move { next }
+            },
+            |_| async {},
+        )
+        .await;
+        assert_eq!(failed, Err(UsageReadError::Unavailable));
+        assert!(untouched_keys.lock().unwrap().is_empty());
+
+        for malformed in [
+            json!({ "sessions": [], "cacheStatus": "fresh" }),
+            json!({ "sessions": [], "cacheStatus": {} }),
+            json!({ "sessions": [], "cacheStatus": { "status": "unexpected" } }),
+        ] {
+            assert_eq!(
+                project_sessions_usage_payload(malformed, 100, &Mutex::new(HashMap::new())),
+                Err(UsageReadError::Unavailable)
+            );
+        }
     }
 }

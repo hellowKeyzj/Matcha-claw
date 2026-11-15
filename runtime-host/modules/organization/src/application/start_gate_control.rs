@@ -4,32 +4,28 @@ use sha2::{Digest, Sha256};
 
 const LEADER_ROLE_ID: &str = "leader";
 
-const TEAM_DISCUSSION_PROMPT: &str = "你负责与用户讨论当前团队的任务，明确目标、交付物、范围和约束。\n\n信息足够时直接给出推荐方案及关键取舍；仅当缺失信息会改变任务范围、交付物或关键依赖时提问，不反复确认已明确的要求。\n\n区分用户已确认的要求、你的建议和待确认的假设；不把讨论结论表述为已保存的工作流或已执行的结果。\n\n本阶段只讨论和分析，不修改运行图、不启动 Run、不派发或执行节点任务。";
-
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum StartGateRuntimeBindingLookup {
-    AgentScoped {
-        endpoint: organization::RuntimeEndpointReference,
-        agent: organization::ManagedAgentReference,
-        session_key: String,
-    },
-    NativeSession {
-        endpoint: organization::RuntimeEndpointReference,
-        endpoint_session_id: organization::EndpointSessionId,
-    },
+pub struct StartGateRuntimeBindingLookup {
+    pub endpoint: organization::RuntimeEndpointReference,
+    pub agent: organization::ManagedAgentReference,
+    pub session_key: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct StartGateBinding {
     pub(crate) run_id: organization::GraphRunId,
     pub(crate) role_id: organization::RoleId,
+    pub(crate) session: crate::RoleSessionReceipt,
     pub(crate) start_gate: organization::RunStartGate,
+    pub(crate) workspace: Option<crate::RunWorkspace>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StartGatePromptPlan {
     run_id: organization::GraphRunId,
-    protocol: String,
+    protocol: Option<String>,
+    workspace: Option<crate::RunWorkspace>,
+    tool_binding: crate::TeamToolBinding,
     pub(crate) design: bool,
 }
 
@@ -38,8 +34,16 @@ impl StartGatePromptPlan {
         &self.run_id
     }
 
-    pub fn system_provenance_receipt(&self) -> &str {
-        &self.protocol
+    pub fn system_provenance_receipt(&self) -> Option<&str> {
+        self.protocol.as_deref()
+    }
+
+    pub fn workspace(&self) -> Option<&crate::RunWorkspace> {
+        self.workspace.as_ref()
+    }
+
+    pub fn tool_binding(&self) -> &crate::TeamToolBinding {
+        &self.tool_binding
     }
 }
 
@@ -47,21 +51,27 @@ pub(crate) fn prepare_prompt(
     store: &mut crate::OrganizationStore,
     lookup: &StartGateRuntimeBindingLookup,
     resolver: &dyn crate::RoleSessionIdentityResolver,
+    inject_prompt: bool,
+    request_id: &str,
 ) -> Result<Option<StartGatePromptPlan>, crate::StoreFault> {
     let Some(binding) = resolve_runtime_binding(store.facts(), lookup, resolver) else {
         return Ok(None);
     };
-    if binding.role_id.as_str() != LEADER_ROLE_ID
-        || matches!(binding.start_gate, crate::RunStartGate::Started)
-    {
-        session_trace("runtime.start-gate.prompt", || json!({
-            "outcome": "skipped",
-            "reason": if binding.role_id.as_str() != LEADER_ROLE_ID { "non_leader" } else { "started" },
-        }));
-        return Ok(None);
+    let run = store.facts().run(&binding.run_id).ok_or(crate::StoreFault::InvalidFacts)?;
+    if binding.workspace.is_some() && !run.workspace_ready() {
+        return Err(crate::StoreFault::InvalidFacts);
     }
-    let design = matches!(binding.start_gate, crate::RunStartGate::Designing { .. });
-    let protocol = if design {
+    let inject_prompt = inject_prompt
+        && binding.role_id.as_str() == LEADER_ROLE_ID
+        && !matches!(binding.start_gate, crate::RunStartGate::Started);
+    let design = inject_prompt && matches!(binding.start_gate, crate::RunStartGate::Designing { .. });
+    if inject_prompt && binding.workspace.is_some() {
+        store.write_run_team_document(&binding.run_id)?;
+    }
+    let mut tool_scope = crate::TeamToolScope::Observation;
+    let mut protocol = if !inject_prompt {
+        None
+    } else if design {
         let mut entropy = [0u8; 32];
         getrandom::fill(&mut entropy).map_err(|_| crate::StoreFault::InvalidFacts)?;
         let generation = format!("sgg-{:x}", Sha256::digest(entropy));
@@ -70,13 +80,29 @@ pub(crate) fn prepare_prompt(
             .facts()
             .run(&binding.run_id)
             .ok_or(crate::StoreFault::InvalidFacts)?;
-        super::design_prompt::compose(store.facts(), run, &generation)
+        let crate::RunStartGate::Designing { design_epoch, .. } = run.start_gate() else {
+            return Err(crate::StoreFault::InvalidFacts);
+        };
+        tool_scope = crate::TeamToolScope::Design {
+            design_epoch: design_epoch.clone(),
+            prompt_generation: generation.clone(),
+        };
+        Some(super::design_prompt::compose(store.facts(), run, &generation))
     } else {
-        TEAM_DISCUSSION_PROMPT.to_owned()
+        Some(store.facts().team_prompts().text("discussion.body.body").to_owned())
     };
+    if binding.workspace.is_some() && let Some(protocol) = &mut protocol {
+        protocol.insert_str(0, "请先读取共享工作区中的 TEAM.md，了解团队成员及其职责。\n\n");
+    }
     Ok(Some(StartGatePromptPlan {
         run_id: binding.run_id,
         protocol,
+        workspace: binding.workspace,
+        tool_binding: crate::TeamToolBinding::from_session(
+            &binding.session,
+            request_id.to_owned(),
+            tool_scope,
+        ),
         design,
     }))
 }
@@ -91,25 +117,9 @@ pub(crate) fn resolve_runtime_binding(
             receipt.bindings().iter().filter_map(move |binding| {
                 let matched = binding.team() == run.team()
                     && binding.team_run() == run.run_id()
-                    && match lookup {
-                        StartGateRuntimeBindingLookup::AgentScoped {
-                            endpoint,
-                            agent,
-                            session_key,
-                        } => {
-                            binding.endpoint() == endpoint
-                                && binding.agent() == agent
-                                && resolver.session_key(binding).as_deref()
-                                    == Some(session_key.as_str())
-                        }
-                        StartGateRuntimeBindingLookup::NativeSession {
-                            endpoint,
-                            endpoint_session_id,
-                        } => {
-                            binding.endpoint() == endpoint
-                                && binding.endpoint_session_id() == endpoint_session_id
-                        }
-                    };
+                    && binding.endpoint() == &lookup.endpoint
+                    && binding.agent() == &lookup.agent
+                    && resolver.session_key(binding).as_deref() == Some(lookup.session_key.as_str());
                 matched.then_some((run, binding))
             })
         })
@@ -134,6 +144,8 @@ pub(crate) fn resolve_runtime_binding(
     Some(StartGateBinding {
         run_id: binding.team_run().clone(),
         role_id: binding.role().clone(),
+        session: binding.clone(),
         start_gate: run.start_gate().clone(),
+        workspace: run.workspace().cloned(),
     })
 }

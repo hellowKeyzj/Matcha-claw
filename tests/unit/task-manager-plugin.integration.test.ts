@@ -271,16 +271,11 @@ describe('task-manager semantics', () => {
       name: 'TodoWrite',
       parameters: {
         description: expect.stringContaining('When to Use This Tool'),
-        required: ['oldTodos', 'newTodos'],
+        additionalProperties: false,
+        required: ['todos'],
         properties: {
-          oldTodos: {
-            description: expect.stringContaining('Previous todo list'),
-            items: {
-              required: ['content', 'status'],
-            },
-          },
-          newTodos: {
-            description: expect.stringContaining('newTodos: []'),
+          todos: {
+            description: expect.stringContaining('todos: []'),
             items: {
               required: ['content', 'status'],
               properties: {
@@ -292,8 +287,8 @@ describe('task-manager semantics', () => {
         },
       },
     })
-    expect((todoWrite.parameters as { description: string }).description).toContain('empty newTodos array')
-    expect((todoWrite.parameters as { description: string }).description).toContain('oldTodos')
+    expect(Object.keys((todoWrite.parameters as { properties: object }).properties)).toEqual(['todos'])
+    expect((todoWrite.parameters as { description: string }).description).not.toMatch(/oldTodos|newTodos/)
   })
 
   it('task tool schemas describe exact final tool contracts', () => {
@@ -620,8 +615,7 @@ describe('task-manager semantics', () => {
     const todoWrite = harness.getTool('TodoWrite', { workspaceDir, sessionKey: 'session-todo' })
 
     const result = await todoWrite.execute('call-1', {
-      oldTodos: [],
-      newTodos: [
+      todos: [
         { id: 'a', content: '读代码', activeForm: 'Reading code', status: 'in_progress', owner: 'main' },
         { id: 'b', content: '写实现', status: 'pending' },
       ],
@@ -668,7 +662,7 @@ describe('task-manager semantics', () => {
     })
   })
 
-  it('TodoWrite rejects missing oldTodos before writing', async () => {
+  it('rejects a newTodos-only payload at both the tool and gateway boundaries', async () => {
     const workspaceDir = mkdtempSync(join(tmpdir(), 'task-manager-plugin-todos-missing-old-'))
     tempDirs.push(workspaceDir)
     const harness = createPluginHarness()
@@ -676,7 +670,7 @@ describe('task-manager semantics', () => {
 
     await expect(todoWrite.execute('call-missing-old', {
       newTodos: [],
-    })).rejects.toThrow('oldTodos is required')
+    })).rejects.toThrow('todos must be an array')
 
     const gatewayResult = await harness.callGateway('TodoWrite', {
       workspaceDir,
@@ -693,13 +687,13 @@ describe('task-manager semantics', () => {
     })
   })
 
-  it('TodoWrite rejects missing newTodos before writing', async () => {
+  it('rejects an oldTodos-only payload at both the tool and gateway boundaries', async () => {
     const workspaceDir = mkdtempSync(join(tmpdir(), 'task-manager-plugin-todos-missing-'))
     tempDirs.push(workspaceDir)
     const harness = createPluginHarness()
     const todoWrite = harness.getTool('TodoWrite', { workspaceDir, sessionKey: 'session-todo-missing' })
 
-    await expect(todoWrite.execute('call-missing', { oldTodos: [] })).rejects.toThrow('newTodos is required')
+    await expect(todoWrite.execute('call-missing', { oldTodos: [] })).rejects.toThrow('todos must be an array')
 
     const gatewayResult = await harness.callGateway('TodoWrite', {
       workspaceDir,
@@ -723,14 +717,12 @@ describe('task-manager semantics', () => {
     const todoWrite = harness.getTool('TodoWrite', { workspaceDir, sessionKey: 'session-todo-invalid' })
 
     await expect(todoWrite.execute('call-invalid-item', {
-      oldTodos: [],
-      newTodos: [{}],
-    })).rejects.toThrow('newTodos[0].content is required')
+      todos: [{}],
+    })).rejects.toThrow('todos[0].content is required')
 
     await expect(todoWrite.execute('call-invalid-status', {
-      oldTodos: [],
-      newTodos: [{ content: '状态错误', status: 'running' }],
-    })).rejects.toThrow('newTodos[0].status must be one of: pending, in_progress, completed')
+      todos: [{ content: '状态错误', status: 'running' }],
+    })).rejects.toThrow('todos[0].status must be one of: pending, in_progress, completed')
 
     await expect(harness.callGateway('TodoWrite', {
       workspaceDir,
@@ -747,7 +739,7 @@ describe('task-manager semantics', () => {
     })
   })
 
-  it('TodoWrite replaces todos with newTodos regardless of oldTodos contents', async () => {
+  it('replaces the session list from model todos or gateway newTodos', async () => {
     const workspaceDir = mkdtempSync(join(tmpdir(), 'task-manager-plugin-todos-replace-'))
     tempDirs.push(workspaceDir)
     const harness = createPluginHarness()
@@ -755,13 +747,11 @@ describe('task-manager semantics', () => {
     const todoWrite = harness.getTool('TodoWrite', { workspaceDir, sessionKey })
 
     await todoWrite.execute('call-write', {
-      oldTodos: [],
-      newTodos: [{ content: '当前 todo', status: 'pending' }],
+      todos: [{ content: '当前 todo', status: 'pending' }],
     })
 
     const replaced = await todoWrite.execute('call-replace', {
-      oldTodos: [],
-      newTodos: [{ content: '覆盖 todo', status: 'in_progress' }],
+      todos: [{ content: '覆盖 todo', status: 'in_progress' }],
     })
     expect(replaced.details).toMatchObject({
       todos: [{ content: '覆盖 todo', status: 'in_progress' }],
@@ -781,7 +771,7 @@ describe('task-manager semantics', () => {
     })
   })
 
-  it('TodoWrite treats an explicit empty newTodos array as clearing the todo list', async () => {
+  it('TodoWrite treats an explicit empty todos array as clearing the todo list', async () => {
     const workspaceDir = mkdtempSync(join(tmpdir(), 'task-manager-plugin-todos-clear-'))
     tempDirs.push(workspaceDir)
     const harness = createPluginHarness()
@@ -789,12 +779,9 @@ describe('task-manager semantics', () => {
     const todoWrite = harness.getTool('TodoWrite', { workspaceDir, sessionKey })
     const currentTodos = [{ content: '保留到清空前', status: 'pending' }]
 
-    await todoWrite.execute('call-write', {
-      oldTodos: [],
-      newTodos: currentTodos,
-    })
+    await todoWrite.execute('call-write', { todos: currentTodos })
 
-    const cleared = await todoWrite.execute('call-clear', { oldTodos: currentTodos, newTodos: [] })
+    const cleared = await todoWrite.execute('call-clear', { todos: [] })
     expect(cleared.details).toMatchObject({ todos: [] })
 
     const listed = await harness.callGateway('TaskList', { workspaceDir, sessionKey })

@@ -76,7 +76,7 @@ export const DeleteWorkspaceAgent = () => Task.where('#actor deletes only this c
     Ensure.that(AgentPage.deleteDialogs.count(), equals(1)),
     SubmitWorkspaceAgentDeletion(),
     Wait.upTo(Duration.ofSeconds(45)).until(AgentPage.deleteDialogs.count(), equals(0)),
-    Wait.until(AgentPage.card(WorkspaceAgentCardSelector()).isVisible(), equals(false)),
+    Wait.until(AgentPage.cards(WorkspaceAgentCardSelector()).count(), equals(0)),
     Ensure.that(OpenClawManagementIsSelected(), equals(true)),
   ),
 );

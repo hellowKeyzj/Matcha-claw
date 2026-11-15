@@ -33,6 +33,44 @@ impl ProviderRecoveryStore {
         Self { root: root.into() }
     }
 
+    /// Runs only on a copied, offline target. Prepared commits must recover at their original root.
+    pub fn relocate_storage(&self, source_root: &Path) -> Result<bool, ProviderMigrationFault> {
+        if !self.path().try_exists().map_err(read_fault)? {
+            return Ok(false);
+        }
+        let directory = platform::state_dir::CanonicalStateDir::open_existing(&self.root)
+            .map_err(|_| ProviderMigrationFault::Recovery)?;
+        let _lock = self.writer_lock()?;
+        let bytes = directory.read_regular_file_bounded(RECORD_FILE, super::MAX_STORE_BYTES as usize)
+            .map_err(|_| ProviderMigrationFault::Recovery)?
+            .ok_or(ProviderMigrationFault::Recovery)?;
+        let mut record: RecoveryRecord = serde_json::from_slice(&bytes)
+            .map_err(|_| ProviderMigrationFault::Recovery)?;
+        if record.phase == Phase::Prepared {
+            return Err(ProviderMigrationFault::Recovery);
+        }
+        self.backup_directory(&record)?;
+        let files = [super::PROVIDER_ACCOUNTS_FILE, super::PROVIDER_MODELS_FILE, super::PROVIDER_ROUTING_FILE];
+        let mut changed = false;
+        for (target, file) in record.targets.iter_mut().zip(files) {
+            let replacement = self.root.join(file);
+            if *target == replacement { continue; }
+            if *target != source_root.join(file) {
+                return Err(ProviderMigrationFault::Recovery);
+            }
+            *target = replacement;
+            changed = true;
+        }
+        if changed {
+            // sources and backup.json describe historical inputs, not active write destinations.
+            self.persist(&record).map_err(|error| match error {
+                ProviderMigrationFault::Encode => error,
+                _ => unknown_fault(io::Error::other("relocated recovery marker outcome is unknown")),
+            })?;
+        }
+        Ok(changed)
+    }
+
     pub fn pending(&self) -> Result<Option<ProviderRecoveryNotice>, ProviderMigrationFault> {
         let _lock = self.writer_lock()?;
         match self.record()? {

@@ -12,6 +12,14 @@ pub trait ToolProvider: Send + Sync {
         name: &'a str,
         arguments: &'a Map<String, Value>,
     ) -> Option<ToolCallFuture<'a>>;
+    fn call_with_meta<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: &'a Map<String, Value>,
+        _meta: Option<&'a Map<String, Value>>,
+    ) -> Option<ToolCallFuture<'a>> {
+        self.call(name, arguments)
+    }
 }
 
 pub type ToolCallOutcome = Result<Value, ToolCallError>;
@@ -49,9 +57,18 @@ impl CapabilityProvider for ToolCatalog {
         name: &'a str,
         arguments: &'a Map<String, Value>,
     ) -> ToolResultFuture<'a> {
+        self.call_tool_with_meta(name, arguments, None)
+    }
+
+    fn call_tool_with_meta<'a>(
+        &'a self,
+        name: &'a str,
+        arguments: &'a Map<String, Value>,
+        meta: Option<&'a Map<String, Value>>,
+    ) -> ToolResultFuture<'a> {
         Box::pin(async move {
             for provider in &self.providers {
-                if let Some(call) = provider.call(name, arguments) {
+                if let Some(call) = provider.call_with_meta(name, arguments, meta) {
                     return match call.await {
                         Ok(result) => Ok(CallToolResult::json(result, false)),
                         Err(ToolCallError::Execution(result)) => {

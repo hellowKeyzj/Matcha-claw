@@ -1,6 +1,7 @@
-import type { CallDetailByModule } from '../call-log';
+import type { CallDetailByModule, CallStatus } from '../call-log';
 
 export type PluginCallOutcome = 'configured' | 'rejected' | 'unknown';
+export type PluginConfigurationOutcome = PluginCallOutcome | 'defaultsUnconfirmed';
 
 export type PluginCallDetail =
   | {
@@ -19,7 +20,7 @@ export type PluginCallDetail =
       kind: 'configuration';
       pluginId: string | null;
       enabled: boolean;
-      outcome: PluginCallOutcome | null;
+      outcome: PluginConfigurationOutcome | null;
     }
   | {
       kind: 'operation';
@@ -36,7 +37,7 @@ declare module '../call-log' {
 
 export type PluginsCallDetail = CallDetailByModule['plugins'];
 
-export function decodePluginsCallDetail(value: unknown): PluginCallDetail | null {
+export function decodePluginsCallDetail(value: unknown, status: CallStatus): PluginCallDetail | null {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return null;
   const detail = value as Record<string, unknown>;
   if (detail.kind === 'catalog') {
@@ -49,13 +50,14 @@ export function decodePluginsCallDetail(value: unknown): PluginCallDetail | null
       || !count(detail.pluginCount) || !count(detail.enabledCount) || !count(detail.runningCount)) return null;
     return { kind: 'runtime', pluginCount: detail.pluginCount, enabledCount: detail.enabledCount, runningCount: detail.runningCount };
   }
-  if (!identity(detail.pluginId) || !outcome(detail.outcome)) return null;
+  if (!identity(detail.pluginId)) return null;
   if (detail.kind === 'configuration') {
-    if (!hasKeys(detail, ['kind', 'pluginId', 'enabled', 'outcome']) || typeof detail.enabled !== 'boolean') return null;
+    if (!hasKeys(detail, ['kind', 'pluginId', 'enabled', 'outcome']) || typeof detail.enabled !== 'boolean'
+      || !(outcome(detail.outcome) || (detail.outcome === 'defaultsUnconfirmed' && status === 'failed'))) return null;
     return { kind: 'configuration', pluginId: detail.pluginId, enabled: detail.enabled, outcome: detail.outcome };
   }
   if (detail.kind === 'operation') {
-    if (!hasKeys(detail, ['kind', 'pluginId', 'operation', 'outcome'])
+    if (!hasKeys(detail, ['kind', 'pluginId', 'operation', 'outcome']) || !outcome(detail.outcome)
       || (detail.operation !== 'install' && detail.operation !== 'update' && detail.operation !== 'uninstall')) return null;
     return { kind: 'operation', pluginId: detail.pluginId, operation: detail.operation, outcome: detail.outcome };
   }

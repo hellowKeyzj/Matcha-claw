@@ -18,6 +18,7 @@ pub struct OperationRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ControlOutcome {
     Succeeded(Value),
+    Failed(Value),
     Rejected(&'static str),
     Unknown(Value),
     Unavailable,
@@ -65,6 +66,9 @@ pub async fn capability_set_enabled(plugins: &PluginsModule, input: Value) -> Co
         Ok(ConfigurationOutcome::Configured) => {
             ControlOutcome::Succeeded(projection::project_capability_configured())
         }
+        Ok(ConfigurationOutcome::DefaultsUnconfirmed) => {
+            ControlOutcome::Failed(projection::project_control_defaults_unconfirmed())
+        }
         Ok(ConfigurationOutcome::Rejected) => {
             ControlOutcome::Rejected("Plugin configuration was rejected.")
         }
@@ -100,6 +104,9 @@ pub async fn set_enabled(plugins: &PluginsModule, input: Value) -> ControlOutcom
     {
         Ok(ConfigurationOutcome::Configured) => {
             ControlOutcome::Succeeded(projection::project_control_configured_result())
+        }
+        Ok(ConfigurationOutcome::DefaultsUnconfirmed) => {
+            ControlOutcome::Failed(projection::project_control_defaults_unconfirmed())
         }
         Ok(ConfigurationOutcome::Rejected) => {
             ControlOutcome::Rejected("Plugin configuration was rejected.")

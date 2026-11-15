@@ -3,9 +3,10 @@
  * Cross-platform path resolution helpers
  */
 import { app } from 'electron';
-import { join, resolve } from 'path';
+import { join } from 'path';
 import { homedir } from 'os';
 import { existsSync, mkdirSync, realpathSync } from 'fs';
+import { getStorageLayout } from '../main/storage';
 
 export {
   quoteForCmd,
@@ -29,45 +30,29 @@ export function expandPath(path: string): string {
  * Get the OpenClaw-owned config/state directory.
  */
 export function getOpenClawConfigDir(): string {
-  const configuredDirectory = process.env.OPENCLAW_CONFIG_DIR?.trim();
-  if (configuredDirectory) {
-    return resolve(expandPath(configuredDirectory));
-  }
-  const e2eUserDataDir = process.env.MATCHACLAW_E2E_USER_DATA_DIR?.trim();
-  if (process.env.MATCHACLAW_E2E === '1' && e2eUserDataDir) {
-    return resolve(join(e2eUserDataDir, 'openclaw'));
-  }
-  return resolve(join(homedir(), '.openclaw'));
+  return getStorageLayout().openClaw;
 }
 
 /**
  * Get the Matcha Agent-owned home directory, shared with standalone App Server.
  */
 export function getMatchaAgentHome(): string {
-  const configuredDirectory = process.env.MATCHA_AGENT_HOME;
-  if (configuredDirectory !== undefined) {
-    return resolve(configuredDirectory);
-  }
-  const e2eUserDataDir = process.env.MATCHACLAW_E2E_USER_DATA_DIR?.trim();
-  if (process.env.MATCHACLAW_E2E === '1' && e2eUserDataDir) {
-    return resolve(join(e2eUserDataDir, 'matcha-agent'));
-  }
-  return join(homedir(), '.matcha-agent');
+  return getStorageLayout().matchaAgent;
 }
 
 /**
  * Get the MatchaClaw-owned runtime-host state directory.
  */
 export function getRuntimeHostStateDir(): string {
-  return join(getUserDataRoot(), 'runtime-host');
+  return getStorageLayout().host;
 }
 
-function getUserDataRoot(): string {
-  const e2eUserDataDir = process.env.MATCHACLAW_E2E_USER_DATA_DIR?.trim();
-  if (process.env.MATCHACLAW_E2E === '1' && e2eUserDataDir) {
-    return e2eUserDataDir;
-  }
-  return app.getPath('userData');
+export function getProductStateDir(): string {
+  return getStorageLayout().productState;
+}
+
+export function getRuntimeLocalDir(): string {
+  return getStorageLayout().runtimeLocal;
 }
 
 /**
@@ -81,14 +66,14 @@ export function getMatchaClawConfigDir(): string {
  * Get MatchaClaw logs directory
  */
 export function getLogsDir(): string {
-  return join(app.getPath('userData'), 'logs');
+  return getStorageLayout().logs;
 }
 
 /**
  * Get MatchaClaw data directory
  */
 export function getDataDir(): string {
-  return app.getPath('userData');
+  return getStorageLayout().desktop;
 }
 
 /**

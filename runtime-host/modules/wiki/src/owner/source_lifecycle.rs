@@ -18,7 +18,7 @@ use crate::{
         WikiApplyGeneratedPagesReceipt, WikiDeleteSourceInput, WikiDeleteSourceReceipt,
         WikiFailure, WikiProjectSelector, WikiRevision, WikiSourceMoveReceipt, WikiSourceTask,
         WikiSourceTaskKind, WikiSourceTaskStatus, WikiSourceTasksReceipt, WikiSourceWatchConfig,
-        WikiWriteReceipt, normalize_relative_path, now_ms, project_id_for_root, resolve_project_path,
+        WikiWriteReceipt, normalize_relative_path, now_ms, resolve_project_path,
         stable_content_hash, system_time_ms,
     },
     ingest::{parser::is_safe_ingest_path, prompts, write as ingest_write},
@@ -407,7 +407,7 @@ pub(super) fn append_source_tasks(
 ) -> Result<(), WikiFailure> {
     let _tasks_lock = lock_source_tasks(root)?;
     let mut tasks = read_source_tasks_unlocked(root)?;
-    recover_source_tasks_unlocked(root, &mut tasks)?;
+    recover_source_tasks_unlocked(root, project_id, &mut tasks)?;
     for import in imports {
         let lock = super::source_execution::try_source_execution_lock(root, &import.source_relative_path)?
             .ok_or_else(|| WikiFailure::state("source already has an active execution"))?;
@@ -465,7 +465,7 @@ pub(super) fn stage_source_cleanups(
 ) -> Result<(), WikiFailure> {
     let _tasks_lock = lock_source_tasks(root)?;
     let mut tasks = read_source_tasks_unlocked(root)?;
-    recover_source_tasks_unlocked(root, &mut tasks)?;
+    recover_source_tasks_unlocked(root, project_id, &mut tasks)?;
     let mut pending = previous.pending_cleanup_paths.clone();
     pending.retain(|path, _| !observed.contains(path));
     let effects = deletions.iter().map(|path| (vec![path.clone()], Some(WikiSourceTaskKind::Deleted)))
@@ -573,7 +573,7 @@ pub(super) fn begin_generated_source_execution(
 ) -> Result<Arc<super::source_execution::SourceExecution>, WikiFailure> {
     let _tasks_lock = lock_source_tasks(root)?;
     let mut tasks = read_source_tasks_unlocked(root)?;
-    recover_source_tasks_unlocked(root, &mut tasks)?;
+    recover_source_tasks_unlocked(root, project_id, &mut tasks)?;
     let lock = super::source_execution::try_source_execution_lock(root, source_path)?
         .ok_or_else(|| WikiFailure::state("source already has an active execution"))?;
     let task_id = match latest_source_task_mut(&mut tasks, project_id, source_path) {
@@ -826,14 +826,10 @@ pub(super) fn source_tasks(
     root: &Path,
     input: WikiProjectSelector,
 ) -> Result<WikiSourceTasksReceipt, WikiFailure> {
-    let project_id = input.project_id;
-    let tasks = read_source_tasks(root)?
+    let project_id = input.project_id.ok_or_else(|| WikiFailure::state("Wiki project identity is unavailable"))?;
+    let tasks = read_source_tasks(root, &project_id)?
         .into_iter()
-        .filter(|task| {
-            project_id
-                .as_deref()
-                .is_none_or(|id| task.project_id() == id)
-        })
+        .filter(|task| task.project_id() == project_id)
         .collect();
     Ok(WikiSourceTasksReceipt::new(tasks))
 }
@@ -859,7 +855,7 @@ fn source_cleanup_is_current(
 ) -> Result<bool, WikiFailure> {
     let _tasks_lock = lock_source_tasks(root)?;
     let mut tasks = read_source_tasks_unlocked(root)?;
-    if recover_source_tasks_unlocked(root, &mut tasks)? {
+    if recover_source_tasks_unlocked(root, project_id, &mut tasks)? {
         write_json(root.join(SOURCE_TASKS_FILE), &tasks)?;
     }
     let snapshot = read_json::<FileSnapshot>(root.join(FILE_SNAPSHOT))?;
@@ -880,7 +876,7 @@ pub(super) async fn delete_source(
 ) -> Result<WikiDeleteSourceReceipt, WikiFailure> {
     let source_relative_path = source_relative_path(root, &input.source_path)?;
     if cleanup.is_some() {
-        recover_source_tasks(root)?;
+        recover_source_tasks(root, project_id)?;
     }
     let (_execution_locks, mut task_id) = lock_source_mutations(root, project_id, &[&source_relative_path])?;
     if let Some(cleanup) = cleanup {
@@ -1052,7 +1048,7 @@ pub(super) fn migrate_source_path(
     new_source_relative_path: &str,
     cleanup: &SourceCleanup,
 ) -> Result<WikiSourceMoveReceipt, WikiFailure> {
-    recover_source_tasks(root)?;
+    recover_source_tasks(root, project_id)?;
     let (_execution_locks, _) = lock_source_mutations(root, project_id, &[old_source_relative_path, new_source_relative_path])?;
     if !source_cleanup_is_current(root, project_id, new_source_relative_path, &WikiSourceTaskKind::Moved, cleanup)? {
         return Ok(WikiSourceMoveReceipt::new(old_source_relative_path.to_owned(), new_source_relative_path.to_owned(), Vec::new(), None));
@@ -3163,21 +3159,27 @@ fn lock_source_tasks(root: &Path) -> Result<std::fs::File, WikiFailure> {
     Ok(lock)
 }
 
-fn read_source_tasks(root: &Path) -> Result<Vec<WikiSourceTask>, WikiFailure> {
+fn read_source_tasks(root: &Path, project_id: &str) -> Result<Vec<WikiSourceTask>, WikiFailure> {
     let _tasks_lock = lock_source_tasks(root)?;
     let mut tasks = read_source_tasks_unlocked(root)?;
-    if recover_source_tasks_unlocked(root, &mut tasks)? {
+    if recover_source_tasks_unlocked(root, project_id, &mut tasks)? {
         write_json(root.join(SOURCE_TASKS_FILE), &tasks)?;
     }
     Ok(tasks)
 }
 
-pub(super) fn recover_source_tasks(root: &Path) -> Result<(), WikiFailure> {
-    read_source_tasks(root).map(|_| ())
+pub(super) fn recover_source_tasks(root: &Path, project_id: &str) -> Result<(), WikiFailure> {
+    read_source_tasks(root, project_id).map(|_| ())
 }
 
-fn recover_source_tasks_unlocked(root: &Path, tasks: &mut [WikiSourceTask]) -> Result<bool, WikiFailure> {
-    settle_source_tasks_unlocked(root, tasks)?;
+pub(super) fn validate_source_tasks(root: &Path, project_id: &str) -> Result<(), WikiFailure> {
+    let tasks = read_source_tasks_unlocked(root)?;
+    let snapshot = read_json::<FileSnapshot>(root.join(FILE_SNAPSHOT))?;
+    validate_source_task_settlements(&tasks, project_id, &snapshot)
+}
+
+fn recover_source_tasks_unlocked(root: &Path, project_id: &str, tasks: &mut [WikiSourceTask]) -> Result<bool, WikiFailure> {
+    settle_source_tasks_unlocked(root, project_id, tasks)?;
     let mut changed = false;
     for task in tasks {
         if task.is_paused() || !(task.status() == &WikiSourceTaskStatus::Running
@@ -3196,18 +3198,28 @@ fn recover_source_tasks_unlocked(root: &Path, tasks: &mut [WikiSourceTask]) -> R
     Ok(changed)
 }
 
-fn settle_source_tasks_unlocked(root: &Path, tasks: &mut [WikiSourceTask]) -> Result<(), WikiFailure> {
-    let snapshot = read_json::<FileSnapshot>(root.join(FILE_SNAPSHOT))?;
-    let project_id = project_id_for_root(root);
-    let mut tasks_changed = false;
+fn validate_source_task_settlements(
+    tasks: &[WikiSourceTask], project_id: &str, snapshot: &FileSnapshot,
+) -> Result<(), WikiFailure> {
     for task_id in &snapshot.pending_source_task_settlements {
-        let task = tasks.iter_mut().find(|task| task.id() == task_id)
-            .ok_or_else(|| WikiFailure::state("source settlement task no longer exists"))?;
-        if task.project_id() != project_id
+        let mut matches = tasks.iter().filter(|task| task.id() == task_id);
+        let task = matches.next().ok_or_else(|| WikiFailure::state("source settlement task no longer exists"))?;
+        if matches.next().is_some() || task.project_id() != project_id
             || !matches!(task.kind(), WikiSourceTaskKind::Deleted | WikiSourceTaskKind::Moved)
         {
             return Err(WikiFailure::state("Invalid source task settlement"));
         }
+    }
+    Ok(())
+}
+
+fn settle_source_tasks_unlocked(root: &Path, project_id: &str, tasks: &mut [WikiSourceTask]) -> Result<(), WikiFailure> {
+    let snapshot = read_json::<FileSnapshot>(root.join(FILE_SNAPSHOT))?;
+    validate_source_task_settlements(tasks, project_id, &snapshot)?;
+    let mut tasks_changed = false;
+    for task_id in &snapshot.pending_source_task_settlements {
+        let task = tasks.iter_mut().find(|task| task.id() == task_id)
+            .ok_or_else(|| WikiFailure::state("source settlement task no longer exists"))?;
         if task_is_open(task) && !task.is_paused()
             && let Some(_execution_lock) = super::source_execution::try_source_execution_lock(root, task.source_path())?
         {
@@ -3234,7 +3246,7 @@ fn update_source_task_for_run(
     let source_relative_path = source_relative_path(root, source_path)?;
     let _tasks_lock = lock_source_tasks(root)?;
     let mut tasks = read_source_tasks_unlocked(root)?;
-    recover_source_tasks_unlocked(root, &mut tasks)?;
+    recover_source_tasks_unlocked(root, project_id, &mut tasks)?;
     let mut staged = None;
     let mut task_id = None;
     if let Some(task) = latest_source_task_mut(&mut tasks, project_id, &source_relative_path) {
@@ -3649,7 +3661,7 @@ mod tests {
         ];
         append_source_task_paths(&root, "project", &paths, WikiSourceTaskKind::Modified).unwrap();
 
-        let tasks = read_source_tasks(&root).unwrap();
+        let tasks = read_source_tasks(&root, "project").unwrap();
         let a_id = tasks[0].id().to_owned();
         let b_id = tasks[1].id().to_owned();
         finish_source_execution(&root, &a_id, Some(&WikiFailure::state("failed"))).unwrap();
@@ -3658,13 +3670,13 @@ mod tests {
             retry.staged.as_ref().unwrap().source_relative_path,
             "raw/sources/docs/a.md"
         );
-        assert!(!read_source_tasks(&root).unwrap()[0].is_paused());
+        assert!(!read_source_tasks(&root, "project").unwrap()[0].is_paused());
 
         mark_source_task_running(&root, &b_id, "generate", None).unwrap();
         pause_source_task(&root, "project", "raw/sources/docs/b.md").unwrap();
-        assert!(read_source_tasks(&root).unwrap()[1].is_paused());
+        assert!(read_source_tasks(&root, "project").unwrap()[1].is_paused());
         finish_source_execution(&root, &b_id, Some(&WikiFailure::cancelled())).unwrap();
-        assert!(read_source_tasks(&root).unwrap()[1].is_paused());
+        assert!(read_source_tasks(&root, "project").unwrap()[1].is_paused());
         let resume = resume_source_task(&root, "project", "raw/sources/docs/b.md").unwrap();
         assert_eq!(
             resume.staged.as_ref().unwrap().source_relative_path,
@@ -3679,7 +3691,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let order = read_source_tasks(&root)
+        let order = read_source_tasks(&root, "project")
             .unwrap()
             .into_iter()
             .map(|task| task.source_path().to_owned())

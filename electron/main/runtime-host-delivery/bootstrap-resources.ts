@@ -3,7 +3,7 @@ import { isNativeExecutable } from './native-artifact.mjs';
 import { posix, win32 } from 'node:path';
 import { app } from 'electron';
 import { getPort } from '../../utils/config';
-import { getMatchaAgentHome, getOpenClawConfigDir, getRuntimeHostStateDir } from '../../utils/paths';
+import { getLogsDir, getMatchaAgentHome, getOpenClawConfigDir, getProductStateDir, getRuntimeHostStateDir, getRuntimeLocalDir } from '../../utils/paths';
 import {
   resolveRuntimeHostBinary,
   type ResolveRuntimeHostBinaryOptions,
@@ -63,6 +63,9 @@ export interface RuntimeHostBootstrapResolverDependencies {
   readonly getMatchaAgentHome?: () => string;
   readonly getOpenClawConfigDir?: () => string;
   readonly getRuntimeHostStateDir?: () => string;
+  readonly getProductStateDir?: () => string;
+  readonly getRuntimeLocalDir?: () => string;
+  readonly getLogsDir?: () => string;
   readonly getPort?: (
     name:
       | 'MATCHACLAW_RUNTIME_HOST'
@@ -102,7 +105,6 @@ export function resolveRuntimeHostBootstrap(
     { isFile, platform: currentProcess.platform, arch: currentProcess.arch }
   );
   const layout = resolveRuntimeLayout({
-    app: application,
     currentProcess,
     path,
     platform,
@@ -113,6 +115,9 @@ export function resolveRuntimeHostBootstrap(
     getMatchaAgentHome: dependencies.getMatchaAgentHome ?? getMatchaAgentHome,
     getOpenClawConfigDir: dependencies.getOpenClawConfigDir ?? getOpenClawConfigDir,
     getRuntimeHostStateDir: dependencies.getRuntimeHostStateDir ?? getRuntimeHostStateDir,
+    getProductStateDir: dependencies.getProductStateDir ?? getProductStateDir,
+    getRuntimeLocalDir: dependencies.getRuntimeLocalDir ?? getRuntimeLocalDir,
+    getLogsDir: dependencies.getLogsDir ?? getLogsDir,
     getPort: dependencies.getPort ?? getRuntimeHostBootstrapPort,
     runtimeHostBinary,
   });
@@ -145,6 +150,8 @@ export function resolveRuntimeHostBootstrap(
       appVersion: application.getVersion(),
       appLogDir: layout.appLogDir,
       runtimeHostStateDir: layout.runtimeHostStateDir,
+      productStateDir: layout.productStateDir,
+      runtimeLocalDir: layout.runtimeLocalDir,
       searxngResourcesDir: layout.searxngResourcesDir,
       runtimeHostMcpExecutable: layout.runtimeHostMcpExecutable,
       runtimeHostTransportPort: layout.runtimeHostTransportPort,
@@ -159,6 +166,8 @@ export function resolveRuntimeHostBootstrap(
     appVersion: application.getVersion(),
     appLogDir: layout.appLogDir,
     runtimeHostStateDir: layout.runtimeHostStateDir,
+    productStateDir: layout.productStateDir,
+    runtimeLocalDir: layout.runtimeLocalDir,
     searxngResourcesDir: layout.searxngResourcesDir,
     runtimeHostMcpExecutable: layout.runtimeHostMcpExecutable,
     runtimeHostTransportPort: layout.runtimeHostTransportPort,
@@ -168,7 +177,6 @@ export function resolveRuntimeHostBootstrap(
 }
 
 type RuntimeLayoutInput = {
-  readonly app: RuntimeHostApp;
   readonly currentProcess: RuntimeHostProcess;
   readonly path: DeliveryPath;
   readonly platform: BootstrapPlatform;
@@ -180,6 +188,9 @@ type RuntimeLayoutInput = {
   readonly getMatchaAgentHome: () => string;
   readonly getOpenClawConfigDir: () => string;
   readonly getRuntimeHostStateDir: () => string;
+  readonly getProductStateDir: () => string;
+  readonly getRuntimeLocalDir: () => string;
+  readonly getLogsDir: () => string;
   readonly getPort: (
     name:
       | 'MATCHACLAW_RUNTIME_HOST'
@@ -191,6 +202,8 @@ type RuntimeLayoutInput = {
 type RuntimeLayout = {
   readonly appLogDir: string;
   readonly runtimeHostStateDir: string;
+  readonly productStateDir: string;
+  readonly runtimeLocalDir: string;
   readonly searxngResourcesDir: string;
   readonly runtimeHostMcpExecutable: string;
   readonly runtimeHostTransportPort: number;
@@ -201,7 +214,6 @@ type RuntimeLayout = {
 };
 
 function resolveRuntimeLayout(input: RuntimeLayoutInput): RuntimeLayout {
-  const userData = input.app.getPath('userData');
   const storageRoot = input.getMatchaAgentHome();
   const resourcesRoot =
     input.mode === 'packaged' ? requireResourcesRoot(input.resourcesPath, input.path) : undefined;
@@ -242,8 +254,10 @@ function resolveRuntimeLayout(input: RuntimeLayoutInput): RuntimeLayout {
   const runtimeHostDirectory = input.path.dirname(input.runtimeHostBinary);
   const guardianExecutable = input.path.join(runtimeHostDirectory, 'runtime-host-guardian');
   return {
-    appLogDir: input.path.join(userData, 'logs'),
+    appLogDir: input.getLogsDir(),
     runtimeHostStateDir: input.getRuntimeHostStateDir(),
+    productStateDir: input.getProductStateDir(),
+    runtimeLocalDir: input.getRuntimeLocalDir(),
     searxngResourcesDir: input.mode === 'packaged'
       ? input.path.join(resourcesRoot!, 'searxng')
       : input.path.join(projectRoot!, 'build', 'searxng'),

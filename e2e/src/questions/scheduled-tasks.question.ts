@@ -52,3 +52,34 @@ export const ScheduledTaskEntry = () => Question.about('the current entry and re
 }));
 export const ScheduledTaskTriggerRejection = () => notes<ScheduledTaskNotes>().get('scheduledTaskRejection');
 export const ScheduledTaskExecution = () => notes<ScheduledTaskNotes>().get('scheduledTaskExecution');
+
+export type ScheduledTaskStatus = 'all' | 'active' | 'running' | 'paused' | 'failed';
+const statusLabels = new Map<ScheduledTaskStatus, RegExp>([
+  ['all', /^(All|全部)$/i], ['active', /^(Active|启用)$/i], ['running', /^(Running|执行中)$/i],
+  ['paused', /^(Paused|暂停)$/i], ['failed', /^(Failed|失败)$/i],
+]);
+export const ScheduledTaskStatusLabel = (status: ScheduledTaskStatus) => statusLabels.get(status)!;
+export const ScheduledTaskStatusIsReady = () => ScheduledTasksPage.statusCount(ScheduledTaskStatusLabel('all')).isVisible();
+export const ScheduledTaskStatusObservation = () => Question.about('the selected Cron status, all five counts and the exact visible job identities', async actor => {
+  const pressed = ScheduledTasksPage.pressedFilters;
+  const label = await actor.answer(Attribute.called('aria-label').of(pressed.first()));
+  const statuses = ['all', 'active', 'running', 'paused', 'failed'] as const;
+  const selected = statuses.find(status => ScheduledTaskStatusLabel(status).test(label ?? ''));
+  if (!selected || await actor.answer(pressed.count()) !== 1) throw new Error('Exactly one scheduled-task filter must be selected');
+  const counts = await Promise.all(statuses.map(async status => {
+    const count = await actor.answer(Text.of(ScheduledTasksPage.statusCount(ScheduledTaskStatusLabel(status))));
+    if (!/^\d+$/.test(count)) throw new Error(`No native count was rendered for scheduled status ${status}`);
+    return Number(count);
+  }));
+  const ids: string[] = [];
+  const rows = ScheduledTasksPage.jobRows;
+  for (let index = 0, length = await actor.answer(rows.count()); index < length; index++) {
+    const key = await actor.answer(Attribute.called('data-testid').of(rows.nth(index)));
+    if (!key?.startsWith('cron-job-card-')) throw new Error('Scheduled job card does not have an identity');
+    ids.push(key.slice('cron-job-card-'.length));
+  }
+  return {
+    at: Date.now(), runtime: await actor.answer(Attribute.called('aria-label').of(ScheduledTasksPage.selectedRuntime)),
+    selected, counts, ids, empty: await actor.answer(ScheduledTasksPage.empty.count()), noMatches: await actor.answer(ScheduledTasksPage.noMatches.count()),
+  };
+});

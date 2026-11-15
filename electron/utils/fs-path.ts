@@ -1,5 +1,11 @@
 import path from 'node:path';
 
+export function ordinaryFsPath(filePath: string): string {
+  if (process.platform !== 'win32' || !filePath.startsWith('\\\\?\\')) return filePath;
+  const path = filePath.slice(4);
+  return /^UNC\\/i.test(path) ? `\\\\${path.slice(4)}` : path;
+}
+
 export function fsPath(filePath: string, platform: NodeJS.Platform = process.platform): string {
   if (platform !== 'win32') {
     return filePath;

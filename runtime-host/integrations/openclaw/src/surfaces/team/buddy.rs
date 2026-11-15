@@ -123,6 +123,19 @@ impl TeamBuddyMarker {
         }).map(|_| ())
     }
 
+    pub(crate) fn remove_legacy(&self, workspace: &Path) -> io::Result<()> {
+        with_agents_file(workspace, false, |path| {
+            let mut content = read_if_exists(path)?;
+            if let Ok(blocks) = teamrun_blocks(&content) {
+                if let Some((_, range)) = blocks.into_iter().find(|(label, _)| *label == self.label) {
+                    content.replace_range(range, "");
+                    replace_file(path, content.as_bytes())?;
+                }
+            }
+            Ok(())
+        }).map(|_| ())
+    }
+
     fn block(&self) -> io::Result<String> {
         let separator = if self.content.is_empty() || self.content.ends_with('\n') {
             ""
@@ -147,8 +160,8 @@ impl fmt::Debug for TeamBuddyMarker {
     }
 }
 
-pub(crate) fn strip_teamrun_blocks(content: &str) -> io::Result<String> {
-    let blocks = teamrun_blocks(content)?;
+pub(crate) fn strip_teamrun_blocks(content: &str) -> String {
+    let blocks = teamrun_blocks(content).unwrap_or_default();
     let mut stripped = String::with_capacity(content.len());
     let mut offset = 0;
     for (_, range) in blocks {
@@ -156,7 +169,7 @@ pub(crate) fn strip_teamrun_blocks(content: &str) -> io::Result<String> {
         offset = range.end;
     }
     stripped.push_str(&content[offset..]);
-    Ok(stripped)
+    stripped
 }
 
 fn teamrun_blocks(content: &str) -> io::Result<Vec<(&str, Range<usize>)>> {

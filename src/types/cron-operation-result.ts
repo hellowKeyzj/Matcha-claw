@@ -22,15 +22,20 @@ export function isCronDeleteResult(value: unknown): value is CronDeleteResult {
 export function isCronJob(value: unknown): value is CronJob {
   return isRecord(value)
     && hasAllowedKeys(value, [
-      'id', 'name', 'agentId', 'message', 'model', 'schedule', 'delivery', 'target', 'enabled', 'systemManaged',
+      'id', 'name', 'agentId', 'effectiveAgentId', 'configRevision', 'sessionBound', 'formReadOnly',
+      'message', 'model', 'schedule', 'delivery', 'target', 'enabled', 'systemManaged',
       'createdAt', 'updatedAt', 'lastRun', 'nextRun', 'runningAt',
     ], [
-      'id', 'name', 'agentId', 'message', 'schedule', 'delivery', 'enabled', 'systemManaged', 'createdAt', 'updatedAt',
+      'id', 'name', 'schedule', 'delivery', 'enabled', 'systemManaged', 'createdAt', 'updatedAt',
     ])
     && isNonEmptyString(value.id)
     && isNonEmptyString(value.name)
-    && isNonEmptyString(value.agentId)
-    && typeof value.message === 'string'
+    && (value.agentId === undefined || isNonEmptyString(value.agentId))
+    && (value.effectiveAgentId === undefined || isNonEmptyString(value.effectiveAgentId))
+    && (value.configRevision === undefined || isNonEmptyString(value.configRevision))
+    && (value.sessionBound === undefined || value.sessionBound === true)
+    && (value.formReadOnly === undefined || value.formReadOnly === true)
+    && (value.message === undefined || typeof value.message === 'string')
     && (value.model === undefined || isNonEmptyString(value.model))
     && isSchedule(value.schedule)
     && isDelivery(value.delivery)
@@ -46,6 +51,7 @@ export function isCronJob(value: unknown): value is CronJob {
 
 function isSchedule(value: unknown): boolean {
   if (!isRecord(value) || typeof value.kind !== 'string') return false;
+  if (value.kind === 'on-exit' || value.kind === 'stream') return hasExactKeys(value, ['kind']);
   if (value.kind === 'at') return hasExactKeys(value, ['kind', 'at']) && isNonEmptyString(value.at);
   if (value.kind === 'every') return hasAllowedKeys(value, ['kind', 'everyMs', 'anchorMs'], ['kind', 'everyMs'])
     && isTimestamp(value.everyMs) && (value.anchorMs === undefined || isTimestamp(value.anchorMs));
@@ -57,10 +63,10 @@ function isSchedule(value: unknown): boolean {
 
 function isDelivery(value: unknown): boolean {
   if (!isRecord(value) || typeof value.mode !== 'string') return false;
-  if (value.mode === 'none') return hasExactKeys(value, ['mode']);
+  if (value.mode === 'none' || value.mode === 'default' || value.mode === 'webhook') return hasExactKeys(value, ['mode']);
   return value.mode === 'announce'
-    && hasAllowedKeys(value, ['mode', 'channel', 'to', 'accountId'], ['mode', 'channel'])
-    && isNonEmptyString(value.channel)
+    && hasAllowedKeys(value, ['mode', 'channel', 'to', 'accountId'], ['mode'])
+    && (value.channel === undefined || isNonEmptyString(value.channel))
     && (value.to === undefined || isNonEmptyString(value.to))
     && (value.accountId === undefined || isNonEmptyString(value.accountId));
 }

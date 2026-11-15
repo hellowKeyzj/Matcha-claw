@@ -18,8 +18,9 @@ chcp 65001 >nul 2>&1
 set OPENCLAW_EMBEDDED_IN=MatchaClaw
 set ELECTRON_RUN_AS_NODE=1
 set "OPENCLAW_ENTRY=%~dp0..\openclaw\openclaw.mjs"
+set "STORAGE_CLI=%~dp0..\storage\openclaw-cli.cjs"
 
-"%~dp0..\..\MatchaClaw.exe" "%OPENCLAW_ENTRY%" %*
+"%~dp0..\..\MatchaClaw.exe" "%STORAGE_CLI%" "%OPENCLAW_ENTRY%" %*
 set _EXIT=%ERRORLEVEL%
 
 if defined _CP chcp %_CP% >nul 2>&1

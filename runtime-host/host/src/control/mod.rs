@@ -7,5 +7,5 @@ pub use r#loop::ControlError;
 pub(crate) use r#loop::run_loop;
 pub(crate) use wire::{
     CommandInput, CommandOutcome, CronExecutionId, RejectionCode, SafeCronExecutionStatus,
-    SafeEvent, SafeRuntimeLifecycle,
+    SafeEvent, SafeOrganizationChange, SafeRuntimeLifecycle,
 };

@@ -20,6 +20,8 @@ pub(crate) struct Pending {
     pub run_id: Option<String>,
     pub category: String,
     pub request: Value,
+    #[serde(default)]
+    response: Option<serde::de::IgnoredAny>,
     pub availability: QuestionAvailability,
     pub delivery: QuestionDelivery,
     pub native_application: NativeApplication,
@@ -174,6 +176,13 @@ pub(crate) async fn pending(
         json!({"sessionId":id,"includeResolved":true}),
     )
     .await?;
+    decode_pending(value, id, None)
+}
+fn decode_pending(
+    value: Value,
+    id: &str,
+    instance_id: Option<&str>,
+) -> Result<Vec<Pending>, Failure> {
     let pending: Vec<Pending> = rpc::decode(
         value
             .get("items")
@@ -181,7 +190,9 @@ pub(crate) async fn pending(
             .ok_or(Failure::InvalidReadback)?,
     )?;
     for item in &pending {
-        if item.session_id != id {
+        if item.session_id != id
+            || instance_id.is_some_and(|instance| item.instance_id != instance)
+        {
             return Err(Failure::InvalidReadback);
         }
         item.receipt()?;
@@ -189,9 +200,8 @@ pub(crate) async fn pending(
     Ok(pending)
 }
 pub async fn list_questions(client: &Client, id: &str) -> Result<Vec<QuestionView>, Failure> {
-    rpc::get(client, id, None).await?;
-    pending(client, id, "questions")
-        .await?
+    let value = rpc::call(client, "questions.list", json!({"sessionId": id})).await?;
+    decode_pending(value, id, None)?
         .iter()
         .map(Pending::question)
         .collect()
@@ -199,6 +209,7 @@ pub async fn list_questions(client: &Client, id: &str) -> Result<Vec<QuestionVie
 pub struct ResponseFailure {
     pub failure: Failure,
     pub attempted: bool,
+    pub receipt: Option<QuestionReceipt>,
 }
 pub async fn respond_to_question(
     client: &Client,
@@ -206,33 +217,53 @@ pub async fn respond_to_question(
     answer: QuestionAnswer,
 ) -> Result<QuestionReceipt, ResponseFailure> {
     let response = async {
-        target.validate().map_err(|_| Failure::InvalidInput)?;
-        answer.validate().map_err(|_| Failure::InvalidInput)?;
-        rpc::get(client, &target.session_id, None).await?;
-        let questions = pending(client, &target.session_id, "questions").await?;
+        target
+            .validate()
+            .map_err(|_| (Failure::InvalidInput, None))?;
+        answer
+            .validate()
+            .map_err(|_| (Failure::InvalidInput, None))?;
+        let value = rpc::call(
+            client,
+            "questions.list",
+            json!({
+                "sessionId": target.session_id,
+                "instanceId": target.instance_id,
+                "includeResolved": true,
+            }),
+        )
+        .await
+        .map_err(|failure| (failure, None))?;
+        let questions = decode_pending(value, &target.session_id, Some(&target.instance_id))
+            .map_err(|failure| (failure, None))?;
         let question = questions
             .iter()
             .find(|item| item.target() == target)
-            .ok_or(Failure::InvalidInput)?
-            .question()?;
-        if question.availability != QuestionAvailability::Pending
-            || question.delivery != QuestionDelivery::NotSent
-            || !answer.matches_request(&question.request)
+            .ok_or((Failure::InvalidInput, None))?;
+        let view = question
+            .question()
+            .map_err(|failure| (failure, None))?;
+        if view.availability != QuestionAvailability::Pending
+            || view.delivery != QuestionDelivery::NotSent
+            || question.response.is_some()
+            || !answer.matches_request(&view.request)
         {
-            return Err(Failure::InvalidInput);
+            return Err((Failure::InvalidInput, question.receipt().ok()));
         }
-        serde_json::to_value(answer).map_err(|_| Failure::InvalidInput)
+        serde_json::to_value(answer).map_err(|_| (Failure::InvalidInput, None))
     }
     .await
-    .map_err(|failure| ResponseFailure {
+    .map_err(|(failure, receipt)| ResponseFailure {
         failure,
         attempted: false,
+        receipt,
     })?;
     let value = rpc::call(client,"questions.respond",json!({"sessionId":target.session_id,"instanceId":target.instance_id,"nativeRequestId":target.native_request_id,"response":response})).await
-        .map_err(|failure| ResponseFailure { failure, attempted: true })?;
+        .map_err(|failure| ResponseFailure { failure, attempted: true, receipt: None })?;
     receipt(&value, &target).ok_or(ResponseFailure {
         failure: Failure::InvalidReadback,
         attempted: true,
+        receipt: None,
     })
 }
 pub(crate) fn receipt(value: &Value, target: &QuestionTarget) -> Option<QuestionReceipt> {

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import fs from "node:fs/promises";
 import type { MemoryStore, MemoryEntry } from "./store.js";
 import { loadLanceDB } from "./store.js";
+import { resolveOpenClawStateDir } from "./runtime-paths.js";
 
 // ============================================================================
 // Types
@@ -61,7 +62,7 @@ function normalizeLegacyVector(value: unknown): number[] {
 function getDefaultLegacyPaths(): string[] {
   const home = homedir();
   return [
-    join(home, ".openclaw", "memory", "lancedb"),
+    join(resolveOpenClawStateDir(), "memory", "lancedb"),
     join(home, ".claude", "memory", "lancedb"),
     // Add more legacy paths as needed
   ];

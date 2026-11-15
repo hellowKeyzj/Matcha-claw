@@ -247,6 +247,7 @@
       "apiKeyConfigured": "API-ключ уже сохранён для этого провайдера.",
       "apiKeyMissing": "API-ключ ещё не сохранён для этого провайдера.",
       "apiKeyStored": "Ваш API-ключ хранится локально на вашем компьютере.",
+      "klingApiKeyHelp": "Введите актуальный Kling API Key (Bearer), а не старую пару AK/SK. При редактировании оставьте поле пустым, чтобы сохранить ключ.",
       "replaceApiKey": "Заменить API-ключ",
       "replaceApiKeyHelp": "Оставьте это поле пустым, чтобы сохранить текущий API-ключ.",
       "baseUrl": "Базовый URL",
@@ -296,7 +297,8 @@
       "openaiCompletions": "OpenAI Completions",
       "openaiResponses": "OpenAI Responses",
       "anthropic": "Совместимый с Anthropic",
-      "google": "Google Gemini"
+      "google": "Google Gemini",
+      "kling": "Kling"
     },
     "card": {
       "configured": "Настроен",
@@ -434,6 +436,23 @@
     "storedKeyFailed": "Ключ недоступен, обновите страницу",
     "operationFailed": "Проверка не завершена, повторите попытку",
     "clearFailed": "Не удалось очистить лицензию, повторите попытку"
+  },
+  "storage": {
+    "title": "Расположение данных",
+    "directories": {
+      "root": "Папка данных",
+      "desktop": "Настольное приложение",
+      "host": "Сервисы приложения",
+      "openClaw": "OpenClaw",
+      "matchaAgent": "Matcha Agent"
+    },
+    "openFolder": "Открыть папку",
+    "openDirectory": "Открыть папку: {{name}}",
+    "opening": "Открытие…",
+    "loading": "Загрузка расположения данных",
+    "readFailed": "Не удалось загрузить расположение данных.",
+    "retry": "Повторить",
+    "openFailed": "Не удалось открыть папку. Повторите попытку или откройте указанный путь вручную."
   },
   "diagnostics": {
     "title": "Diagnostics",

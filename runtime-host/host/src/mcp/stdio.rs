@@ -23,9 +23,9 @@ async fn run_connection(capability: Option<super::iab::Capability>) -> ExitCode 
     };
     let client = Arc::new(client);
     let team_client = Arc::clone(&client);
-    let team_run = TeamRunMcpFacade::new(Box::new(move |name, arguments| {
+    let team_run = TeamRunMcpFacade::new(Box::new(move |name, arguments, invocation| {
         let client = Arc::clone(&team_client);
-        Box::pin(async move { client.call(Family::Team, name, arguments).await })
+        Box::pin(async move { client.call_team(name, arguments, invocation).await })
     }));
     let maintenance_client = Arc::clone(&client);
     let maintenance = maintenance::MaintenanceMcpFacade::new(move |name, arguments| {

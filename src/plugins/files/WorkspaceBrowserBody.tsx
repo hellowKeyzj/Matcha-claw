@@ -1,6 +1,7 @@
 import { startTransition, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { ChevronDown, ChevronRight, FolderTree, GitCompare, PanelRight, RefreshCw } from 'lucide-react';
+import { ChevronDown, ChevronRight, FolderOpen, FolderTree, GitCompare, PanelRight, RefreshCw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { LoadingSpinner } from '@/components/common/LoadingSpinner';
 import { AppPluginManager } from '@/plugins/application-plugins/AppPluginManager';
@@ -9,8 +10,8 @@ import { classifyFileContentType, extnameOf, getMimeTypeForPath } from './file-t
 import { useFilePreviewSupport } from './extensions';
 import { cn } from '@/lib/utils';
 import { FilePreviewBody, type FilePreviewMode } from './FilePreviewBody';
-import { artifactFileErrorMessage } from './open-file-utils';
-import { formatWorkspacePathForDisplay, resolveWorkspaceRelativePath, type ArtifactPreviewTarget } from './types';
+import { artifactFileErrorMessage, openArtifactPathExternally } from './open-file-utils';
+import { formatWorkspacePathForDisplay, resolveArtifactLocalPath, resolveWorkspaceRelativePath, type ArtifactPreviewTarget } from './types';
 
 interface WorkspaceBrowserBodyProps {
   rootPath: string | null;
@@ -23,6 +24,7 @@ interface WorkspaceBrowserBodyProps {
   onPreviewModeChange?: (mode: FilePreviewMode) => void;
   previewHeaderTrailingAccessory?: ReactNode;
   recoveryAction?: ReactNode;
+  preparing?: boolean;
   className?: string;
   browseOnly?: boolean;
 }
@@ -299,6 +301,7 @@ export function WorkspaceBrowserBody({
   onPreviewModeChange,
   previewHeaderTrailingAccessory,
   recoveryAction,
+  preparing = false,
   className,
   browseOnly = false,
 }: WorkspaceBrowserBodyProps) {
@@ -314,7 +317,10 @@ export function WorkspaceBrowserBody({
   const treeVersionRef = useRef(0);
   const loadingPathsRef = useRef<Set<string>>(new Set());
   const effectiveRootPath = formatWorkspacePathForDisplay(rootPath?.trim() || '');
-  const workspaceAgentScope = workspaceContext?.agentScope;
+  const workspaceScope = workspaceContext?.scope;
+  const localWorkspacePath = workspaceScope?.endpoint.kind === 'native-runtime'
+    ? resolveArtifactLocalPath(rootPath?.trim() || '')
+    : null;
   const workspaceRootLabel = t('artifacts.workspaceTab');
   const workspaceLayout = useMemo(() => {
     if (availableWidth < WORKSPACE_SPLIT_MIN_WIDTH) {
@@ -374,13 +380,12 @@ export function WorkspaceBrowserBody({
     });
 
     try {
-      if (!workspaceAgentScope) {
+      if (!workspaceScope) {
         return;
       }
       const result = await hostFileListDir(
         {
-          endpoint: workspaceAgentScope.endpoint,
-          agentId: workspaceAgentScope.agentId,
+          scope: workspaceScope,
           relativePath,
         },
         {
@@ -417,7 +422,7 @@ export function WorkspaceBrowserBody({
 
   useEffect(() => {
     setDirectoryError(null);
-    if (!workspaceAgentScope) {
+    if (!workspaceScope || preparing) {
       treeVersionRef.current += 1;
       treeRef.current = null;
       setTreeState({ status: 'idle' });
@@ -438,8 +443,7 @@ export function WorkspaceBrowserBody({
       try {
         const result = await hostFileListDir(
           {
-            endpoint: workspaceAgentScope.endpoint,
-            agentId: workspaceAgentScope.agentId,
+            scope: workspaceScope,
             relativePath: '',
           },
           {
@@ -479,7 +483,7 @@ export function WorkspaceBrowserBody({
       cancelled = true;
       treeVersionRef.current += 1;
     };
-  }, [effectiveRootPath, reloadToken, workspaceAgentScope, workspaceRootLabel]);
+  }, [effectiveRootPath, preparing, reloadToken, workspaceScope, workspaceRootLabel]);
 
   useEffect(() => {
     const workspaceRoot = effectiveRootPath;
@@ -527,6 +531,16 @@ export function WorkspaceBrowserBody({
       cancelled = true;
     };
   }, [selectedFile, selectedFilePath, treeState]);
+
+  const handleOpenWorkspaceFolder = async () => {
+    if (!localWorkspacePath || preparing) return;
+    try {
+      const error = await openArtifactPathExternally(localWorkspacePath);
+      if (error) throw new Error(error);
+    } catch (error) {
+      toast.error(t('artifacts.openWorkspaceFolderFailed'), { description: artifactFileErrorMessage(error, t) });
+    }
+  };
 
   const handleTogglePath = (relativePath: string) => {
     const shouldExpand = !expandedPaths.has(relativePath);
@@ -638,8 +652,20 @@ export function WorkspaceBrowserBody({
                 variant="ghost"
                 size="icon"
                 className="h-7 w-7 rounded-md"
+                onClick={() => { void handleOpenWorkspaceFolder(); }}
+                disabled={!localWorkspacePath || preparing}
+                title={t('artifacts.openWorkspaceFolder')}
+                aria-label={t('artifacts.openWorkspaceFolder')}
+              >
+                <FolderOpen className="h-4 w-4" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-7 w-7 rounded-md"
                 onClick={() => setReloadToken((current) => current + 1)}
-                disabled={!workspaceAgentScope || treeState.status === 'loading'}
+                disabled={!workspaceScope || preparing || treeState.status === 'loading'}
                 title={t('common:actions.refresh', { defaultValue: 'Refresh' })}
                 aria-label={t('common:actions.refresh', { defaultValue: 'Refresh' })}
               >
@@ -651,7 +677,7 @@ export function WorkspaceBrowserBody({
           <div className="min-h-0 flex-1 overflow-auto p-1.5">
             {treeState.status === 'idle' ? (
               <div className="flex h-full items-center justify-center px-4 text-center text-sm text-muted-foreground">
-                {t('artifacts.workspaceEmpty')}
+                {preparing ? t('artifacts.workspacePreparing') : t('artifacts.workspaceEmpty')}
               </div>
             ) : null}
             {treeState.status === 'loading' ? (

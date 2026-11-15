@@ -16,7 +16,7 @@ pub(in crate::composition::host) use provider_migration::provision_provider_casc
 #[cfg(all(test, windows))]
 pub(in crate::composition::host) use runtime_roots::provision_private_directory;
 pub(in crate::composition::host) use runtime_roots::{
-    fleet_private_root_path, provision_fleet_private_root, runtime_local_root,
+    fleet_private_root_path, provision_fleet_private_root,
 };
 pub(in crate::composition::host) use sealed_resources::{
     SealedResources, provision_sealed_resources,

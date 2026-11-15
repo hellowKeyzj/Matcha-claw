@@ -1,5 +1,6 @@
 const MAX_JOB_ID_BYTES: usize = 4 * 1024;
 const MAX_RUN_ID_BYTES: usize = 4 * 1024;
+const MAX_CONFIG_REVISION_BYTES: usize = 4 * 1024;
 const MAX_NAME_BYTES: usize = 4 * 1024;
 const MAX_AGENT_ID_BYTES: usize = 4 * 1024;
 const MAX_MESSAGE_BYTES: usize = 64 * 1024;
@@ -66,8 +67,10 @@ pub struct CronUpdateCommand {
 }
 
 impl CronUpdateCommand {
+    #[allow(clippy::too_many_arguments)]
     pub fn try_new(
         job_id: String,
+        expected_config_revision: Option<String>,
         name: Option<String>,
         agent_id: Option<String>,
         message: Option<String>,
@@ -77,6 +80,9 @@ impl CronUpdateCommand {
         enabled: Option<bool>,
     ) -> Result<Self, InvalidCronCommand> {
         if !valid_job_id(&job_id)
+            || expected_config_revision
+                .as_deref()
+                .is_some_and(|value| !valid_text(value, MAX_CONFIG_REVISION_BYTES))
             || name
                 .as_deref()
                 .is_some_and(|value| !valid_text(value, MAX_NAME_BYTES))
@@ -104,7 +110,7 @@ impl CronUpdateCommand {
         }
         Ok(Self {
             job_id,
-            expected_config_revision: None,
+            expected_config_revision,
             name,
             agent_id,
             message,
@@ -384,6 +390,10 @@ pub struct CronJobView {
     pub id: String,
     pub name: String,
     pub agent_id: Option<String>,
+    pub effective_agent_id: Option<String>,
+    pub config_revision: Option<String>,
+    pub session_bound: bool,
+    pub form_read_only: bool,
     pub message: Option<String>,
     pub model: Option<String>,
     pub schedule: CronScheduleView,
@@ -408,16 +418,20 @@ pub enum CronScheduleView {
         expr: String,
         tz: Option<String>,
     },
+    OnExit,
+    Stream,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CronDeliveryView {
+    Default,
     None,
     Announce {
-        channel: String,
-        to: String,
-        account_id: String,
+        channel: Option<String>,
+        to: Option<String>,
+        account_id: Option<String>,
     },
+    Webhook,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -583,20 +597,24 @@ mod tests {
 
     #[test]
     fn update_rejects_empty_or_malformed_commands() {
-        assert!(CronUpdateCommand::try_new(
-            "cron-job".into(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .is_err());
+        assert!(
+            CronUpdateCommand::try_new(
+                "cron-job".into(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
         assert!(
             CronUpdateCommand::try_new(
                 "cron/job".into(),
+                None,
                 None,
                 None,
                 None,

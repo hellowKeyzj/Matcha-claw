@@ -146,7 +146,7 @@ impl PluginsModule {
             return self.plugins.operation(operation, plugin_id).await;
         };
         let (_, result) = self.operations().submit(recorder, self.mutation_target(&scope::openclaw()).map_err(|_| ())?, operations::Mutation::Operation { plugin_id, operation }).await.map_err(|_| ())?;
-        result.await.map(OperationOutcome::from).map_err(|_| ())
+        OperationOutcome::try_from(result.await.map_err(|_| ())?)
     }
 
     pub async fn admit_configuration(&self, plugin_id: String, enabled: bool) -> Result<CallReceipt, CallLogError> {

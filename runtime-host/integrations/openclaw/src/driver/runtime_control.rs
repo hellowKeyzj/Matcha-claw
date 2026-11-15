@@ -8,7 +8,7 @@ use runtime_directory::{
 
 use crate::{
     driver::{OpenClawDriver, control::ControlLease},
-    lifecycle::logs::sanitize_log_line,
+    lifecycle::logs::MAX_TAIL_ENTRY_BYTES,
 };
 
 impl RuntimeControlOps for OpenClawDriver {
@@ -50,8 +50,9 @@ impl RuntimeControlOps for OpenClawDriver {
             }
             let (cursor, reset, truncated) = match gateway {
                 Some(gateway) => {
+                    let mut sanitizer = diagnostics_module::LogLineSanitizer::new();
                     for line in gateway.lines {
-                        let line = sanitize_log_line(line.as_bytes());
+                        let line = sanitizer.sanitize_line(&line, MAX_TAIL_ENTRY_BYTES);
                         if !line.is_empty() && seen.insert(("gateway", line.clone())) {
                             entries.push(RuntimeLogEntry {
                                 source: "gateway",

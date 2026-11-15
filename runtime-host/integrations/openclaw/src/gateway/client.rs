@@ -41,6 +41,9 @@ use super::{
 
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(15);
 pub(crate) const RPC_DEADLINE: Duration = Duration::from_secs(30);
+// Same observation window and cadence as OpenClaw's restart-health check.
+const RESTART_HEALTH_DEADLINE: Duration = Duration::from_secs(60);
+const RESTART_HEALTH_INTERVAL: Duration = Duration::from_millis(500);
 const CLOSE_DEADLINE: Duration = Duration::from_secs(1);
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -65,9 +68,10 @@ impl GatewayControlSupervisor {
     }
 }
 
-struct ControlDispatcher {
+pub(crate) struct ControlDispatcher {
     dispatcher: Dispatcher,
     epoch: Option<super::ingress::GatewayEpoch>,
+    boot_id: Option<String>,
     receive_task: Mutex<Option<OwnedTask<()>>>,
     supports_goal: bool,
     max_payload: u64,
@@ -75,6 +79,22 @@ struct ControlDispatcher {
 }
 
 impl ControlDispatcher {
+    pub(crate) fn boot_id(&self) -> Option<&str> {
+        self.boot_id.as_deref()
+    }
+
+    pub(crate) async fn mutate_once(&self, request: wire::RpcRequest) -> MutationDelivery {
+        self.dispatcher.mutate_with_deadline(request, RPC_DEADLINE).await
+    }
+
+    pub(crate) async fn query_once(&self, request: wire::RpcRequest) -> Result<wire::GatewayResponse, GatewayClientError> {
+        self.dispatcher.query_with_deadline(request, RPC_DEADLINE).await.map_err(dispatcher_error)
+    }
+
+    pub(crate) async fn mutate_encoded_once(&self, id: String, encoded: String) -> MutationDelivery {
+        self.dispatcher.mutate_encoded(id, encoded, RPC_DEADLINE).await
+    }
+
     async fn mutate_session_request(
         &self,
         request: &wire::RpcRequest,
@@ -510,6 +530,12 @@ impl GatewayClient {
         }
     }
 
+    pub(crate) fn set_cron_change_sink(&self, sink: Option<watch::Sender<()>>) {
+        if let Some(ingest) = &self.event_ingest {
+            ingest.set_cron_change_sink(sink);
+        }
+    }
+
     pub(crate) fn with_event_ingest(mut self, ingest: Arc<SessionEventIngest>) -> Self {
         self.event_ingest = Some(ingest);
         self
@@ -780,23 +806,23 @@ impl GatewayClient {
         Err(RuntimeOperationFailure::Unknown)
     }
 
-    async fn hydrate_image_tasks(&self, control: &ControlDispatcher, identity: &sessions_module::state::SessionIdentity, generation: u64, sync: &mut sessions_module::ports::SessionSync) -> Result<(), sessions_module::ports::RuntimeOperationFailure> {
+    async fn hydrate_media_tasks(&self, control: &ControlDispatcher, identity: &sessions_module::state::SessionIdentity, generation: u64, sync: &mut sessions_module::ports::SessionSync) -> Result<(), sessions_module::ports::RuntimeOperationFailure> {
         use sessions_module::{ports::RuntimeOperationFailure, state::SessionFact};
         let tools = match &sync.view.tools { SessionFact::Complete(tools) | SessionFact::Incomplete { facts: tools, .. } => tools, _ => return Ok(()) };
-        let task_ids = tools.iter().filter(|tool| crate::session::image_tasks::needs_read(tool))
-            .filter_map(|tool| crate::session::image_tasks::task_id(tool).map(str::to_owned)).collect::<HashSet<_>>();
+        let task_ids = tools.iter().filter(|tool| crate::session::media_tasks::needs_read(tool))
+            .filter_map(|tool| crate::session::media_tasks::task_id(tool).map(str::to_owned)).collect::<HashSet<_>>();
         for task_id in task_ids {
-            let id = next_request_id("image-task-get");
+            let id = next_request_id("media-task-get");
             let request = wire::session_request(id.clone(), "tasks.get", serde_json::json!({ "taskId": task_id })).map_err(|_| RuntimeOperationFailure::Unknown)?;
             let (reply, result) = tokio::sync::oneshot::channel();
-            self.observations.pending.lock().expect("observation pending lock poisoned").insert(id.clone(), OrderedContext::ImageTask { identity: identity.clone(), generation, task_id, reply });
+            self.observations.pending.lock().expect("observation pending lock poisoned").insert(id.clone(), OrderedContext::MediaTask { identity: identity.clone(), generation, task_id, reply });
             let response = control.dispatcher.ordered_query(request).await;
             self.observations.pending.lock().expect("observation pending lock poisoned").remove(&id);
             if response.is_err() {
                 trace::log_unscoped("runtime.openclaw.image_task.read_unavailable", || serde_json::json!({ "identity": sessions_module::trace::identity_shape(identity), "generation": generation, "reason": "transport" }));
                 continue;
             }
-            let current = match result.await {
+            let (task, current) = match result.await {
                 Ok(Ok(current)) => current,
                 _ => {
                     trace::log_unscoped("runtime.openclaw.image_task.read_unavailable", || serde_json::json!({ "identity": sessions_module::trace::identity_shape(identity), "generation": generation, "reason": "native_or_binding" }));
@@ -804,9 +830,11 @@ impl GatewayClient {
                 }
             };
             if let SessionFact::Complete(tools) | SessionFact::Incomplete { facts: tools, .. } = &mut sync.view.tools {
-                for tool in tools {
-                    if let Some(updated) = current.iter().find(|current| current.tool_call_id == tool.tool_call_id) {
+                for tool in tools.iter_mut().filter(|tool| crate::session::media_tasks::task_id(tool) == Some(task.task_id.as_str())) {
+                    if let Some(updated) = current.iter().find(|current| current.tool_call_id == tool.tool_call_id && current.name == tool.name) {
                         tool.details = updated.details.clone();
+                    } else {
+                        crate::session::media_tasks::update_tool(tool, &task);
                     }
                 }
             }
@@ -842,19 +870,20 @@ impl GatewayClient {
         Ok(control.dispatcher.mutate_with_deadline_cancellable(request, RPC_DEADLINE, &CancellationToken::new()).await)
     }
 
-    pub(crate) async fn cancel_image_tasks(&self, identity: &sessions_module::state::SessionIdentity, run_id: &str) -> Result<Option<crate::session::image_tasks::ImageTaskCancellation>, sessions_module::ports::RuntimeOperationFailure> {
+    pub(crate) async fn cancel_image_tasks(&self, identity: &sessions_module::state::SessionIdentity, run_id: &str) -> Result<Option<crate::session::media_tasks::ImageTaskCancellation>, sessions_module::ports::RuntimeOperationFailure> {
         use sessions_module::ports::RuntimeOperationFailure;
         let binding = self.observations.entries.lock().expect("observation registry lock poisoned")
             .get(&identity_key(identity)).filter(|entry| !entry.paused).and_then(|entry| entry.source_epoch.map(|epoch| (entry.generation, epoch)));
         let Some((generation, epoch)) = binding else { return Ok(None); };
         let ingest = self.event_ingest.as_ref().ok_or(RuntimeOperationFailure::Unavailable)?;
-        let tools = ingest.image_task_tools(identity.clone(), generation, epoch, Arc::clone(&self.observations)).await?;
-        let task_ids = tools.iter().filter(|tool| crate::session::image_tasks::needs_read(tool))
+        let tools = ingest.media_task_tools(identity.clone(), generation, epoch, Arc::clone(&self.observations)).await?
+            .into_iter().filter(|tool| tool.name.as_deref() == Some("image_generate")).collect::<Vec<_>>();
+        let task_ids = tools.iter().filter(|tool| crate::session::media_tasks::is_active(tool))
             .filter(|tool| tool.run_id.as_deref() == Some(run_id) || tool.details.as_ref().and_then(|details| details.get("runId")).and_then(serde_json::Value::as_str) == Some(run_id)
                 || tool.details.as_ref().and_then(|details| details.pointer("/task/runId")).and_then(serde_json::Value::as_str) == Some(run_id))
-            .filter_map(|tool| crate::session::image_tasks::task_id(tool).map(str::to_owned)).collect::<HashSet<_>>();
+            .filter_map(|tool| crate::session::media_tasks::task_id(tool).map(str::to_owned)).collect::<HashSet<_>>();
         if task_ids.is_empty() { return Ok(None); }
-        let standalone = !tools.iter().any(|tool| task_ids.contains(crate::session::image_tasks::task_id(tool).unwrap_or_default()) && tool.run_id.as_deref() == Some(run_id));
+        let standalone = !tools.iter().any(|tool| task_ids.contains(crate::session::media_tasks::task_id(tool).unwrap_or_default()) && tool.run_id.as_deref() == Some(run_id));
         let mut cancelled = true;
         for task_id in task_ids {
             if !self.observations.is_active(identity, generation, epoch) { return Err(RuntimeOperationFailure::Unavailable); }
@@ -868,7 +897,7 @@ impl GatewayClient {
                 _ => return Err(RuntimeOperationFailure::Unknown),
             }
         }
-        Ok(Some(crate::session::image_tasks::ImageTaskCancellation { cancelled, standalone }))
+        Ok(Some(crate::session::media_tasks::ImageTaskCancellation { cancelled, standalone }))
     }
 
     pub(crate) async fn sync_observation(&self, identity: &sessions_module::state::SessionIdentity, generation: u64, page: crate::session::window::PageRequest, host_epoch: u64, input_ids: &[String]) -> Result<sessions_module::ports::SessionSync, sessions_module::ports::RuntimeOperationFailure> {
@@ -909,7 +938,7 @@ impl GatewayClient {
             let history = self.history_observation(&control, identity, generation, page, host_epoch, input_ids).await;
             history_elapsed_ms = started.map(|started| started.elapsed().as_secs_f64() * 1000.0);
             let mut history = history?;
-            self.hydrate_image_tasks(&control, identity, generation, &mut history).await?;
+            self.hydrate_media_tasks(&control, identity, generation, &mut history).await?;
             history.view.model_state = model_state;
             Ok(history)
         }.await;
@@ -966,7 +995,7 @@ impl GatewayClient {
         self.observations.restart(identity, generation, next_generation)?;
         self.observations.pending.lock().expect("observation pending lock poisoned").retain(|_, context| {
             let (target, target_generation) = match context {
-                OrderedContext::Subscribe { identity, generation, .. } | OrderedContext::History { identity, generation, .. } | OrderedContext::Describe { identity, generation, .. } | OrderedContext::ImageTask { identity, generation, .. } => (identity, generation),
+                OrderedContext::Subscribe { identity, generation, .. } | OrderedContext::History { identity, generation, .. } | OrderedContext::Describe { identity, generation, .. } | OrderedContext::MediaTask { identity, generation, .. } => (identity, generation),
             };
             target != identity || *target_generation != generation
         });
@@ -1009,7 +1038,7 @@ impl GatewayClient {
         }
         self.observations.pending.lock().expect("observation pending lock poisoned").retain(|_, context| {
             let (target, target_generation) = match context {
-                OrderedContext::Subscribe { identity, generation, .. } | OrderedContext::History { identity, generation, .. } | OrderedContext::Describe { identity, generation, .. } | OrderedContext::ImageTask { identity, generation, .. } => (identity, generation),
+                OrderedContext::Subscribe { identity, generation, .. } | OrderedContext::History { identity, generation, .. } | OrderedContext::Describe { identity, generation, .. } | OrderedContext::MediaTask { identity, generation, .. } => (identity, generation),
             };
             *target != identity || *target_generation != generation
         });
@@ -1116,6 +1145,48 @@ impl GatewayClient {
                 self.control_join_failed.store(true, Ordering::Release);
             }
         }
+    }
+
+    pub(crate) async fn ready_control(&self) -> Option<Arc<ControlDispatcher>> {
+        match &*self.control_state.lock().await {
+            GatewayControlConnectionState::Ready { control, .. } => Some(Arc::clone(control)),
+            _ => None,
+        }
+    }
+
+    pub(crate) async fn wait_for_new_boot(&self, previous: &str) -> Result<Arc<ControlDispatcher>, GatewayClientError> {
+        let mut readiness = self.control_readiness();
+        timeout(RESTART_HEALTH_DEADLINE, async {
+            loop {
+                let _ = readiness.borrow_and_update();
+                let reconnect = match &*self.control_state.lock().await {
+                    GatewayControlConnectionState::Ready { control, .. } => {
+                        let boot = control.boot_id.as_deref().ok_or(GatewayClientError::Protocol)?;
+                        if boot != previous { return Ok(Arc::clone(control)); }
+                        false
+                    }
+                    GatewayControlConnectionState::Closed { .. } => return Err(GatewayClientError::ConnectionClosed),
+                    GatewayControlConnectionState::Unavailable { error, .. } => {
+                        if !is_retryable_control_connection_error(*error) { return Err(*error); }
+                        true
+                    }
+                    _ => false,
+                };
+                if reconnect {
+                    // The ordinary dial budget can expire while the native listener is still down.
+                    tokio::select! {
+                        changed = readiness.changed() => changed.map_err(|_| GatewayClientError::ConnectionClosed)?,
+                        _ = sleep(RESTART_HEALTH_INTERVAL) => {
+                            if self.http_ready().await { self.ensure_control_supervision().await; }
+                        }
+                    }
+                } else {
+                    readiness.changed().await.map_err(|_| GatewayClientError::ConnectionClosed)?;
+                }
+            }
+        })
+        .await
+        .map_err(|_| GatewayClientError::ConnectDeadline)?
     }
 
     async fn ensure_control_ready(&self) -> Result<(), GatewayClientError> {
@@ -1291,7 +1362,7 @@ impl GatewayClient {
                         (None, task)
                     };
                     let supports_goal = hello.features.capabilities.iter().any(|capability| capability == crate::session::goal::START_CAPABILITY);
-                    let control = Arc::new(ControlDispatcher { dispatcher, epoch, receive_task: Mutex::new(Some(receive_task)), supports_goal, max_payload: hello.policy.max_payload, metadata_subscribed: Mutex::new(false) });
+                    let control = Arc::new(ControlDispatcher { dispatcher, epoch, boot_id: hello.server.boot_id, receive_task: Mutex::new(Some(receive_task)), supports_goal, max_payload: hello.policy.max_payload, metadata_subscribed: Mutex::new(false) });
                     {
                         let mut state = self.control_state.lock().await;
                         self.live_goal_capability.store(supports_goal, Ordering::Release);
@@ -1551,11 +1622,7 @@ impl GatewayClient {
 
     async fn control_dispatcher(&self) -> Result<Arc<ControlDispatcher>, GatewayClientError> {
         self.ensure_control_ready().await?;
-        let state = self.control_state.lock().await;
-        let GatewayControlConnectionState::Ready { control, .. } = &*state else {
-            return Err(GatewayClientError::Starting);
-        };
-        Ok(Arc::clone(control))
+        self.ready_control().await.ok_or(GatewayClientError::Starting)
     }
 
     async fn control_dispatcher_cancellable(&self, cancellation: &CancellationToken) -> Result<Arc<ControlDispatcher>, GatewayClientError> {
@@ -1680,12 +1747,10 @@ impl GatewayClient {
     }
 
     pub(crate) async fn rpc_mutation_once(&self, request: wire::RpcRequest) -> MutationDelivery {
-        let cancellation = CancellationToken::new();
-        let control = match self.control_dispatcher_cancellable(&cancellation).await {
-            Ok(control) => control,
-            Err(error) => return MutationDelivery::NotWritten(client_error_to_dispatcher_error(error)),
-        };
-        control.dispatcher.mutate_with_deadline_cancellable(request, RPC_DEADLINE, &cancellation).await
+        match self.control_dispatcher().await {
+            Ok(control) => control.mutate_once(request).await,
+            Err(error) => MutationDelivery::NotWritten(client_error_to_dispatcher_error(error)),
+        }
     }
 
     pub(crate) async fn rpc_mutation(&self, request: wire::RpcRequest) -> MutationDelivery {
@@ -1972,7 +2037,7 @@ impl GatewayClient {
     }
 }
 
-const CONTROL_METHODS: [&str; 15] = [
+const CONTROL_METHODS: [&str; 16] = [
     "status",
     "config.get",
     "config.patch",
@@ -1984,6 +2049,7 @@ const CONTROL_METHODS: [&str; 15] = [
     "sessions.describe",
     "tasks.get",
     "tasks.cancel",
+    "tools.invoke",
     "question.list",
     "question.get",
     wire::QUESTION_RESOLVE_METHOD,

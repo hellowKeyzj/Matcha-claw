@@ -33,6 +33,8 @@ interface RuntimeHostBootstrapBaseInput {
   readonly appLogDir: string;
   /** MatchaClaw Host-owned durable state root. */
   readonly runtimeHostStateDir: string;
+  readonly productStateDir: string;
+  readonly runtimeLocalDir: string;
   readonly searxngResourcesDir: string;
   /** Runtime-host executable started in Matcha MCP stdio mode by peer runtimes. */
   readonly runtimeHostMcpExecutable: string;
@@ -102,6 +104,8 @@ export function buildRuntimeHostBootstrap(input: RuntimeHostBootstrapInput): Uin
     appVersion: input.appVersion,
     appLogDir: input.appLogDir,
     runtimeHostStateDir: input.runtimeHostStateDir,
+    productStateDir: input.productStateDir,
+    runtimeLocalDir: input.runtimeLocalDir,
     searxngResourcesDir: input.searxngResourcesDir,
     runtimeHostMcpExecutable: input.runtimeHostMcpExecutable,
     ...(input.providerCredentialResolver
@@ -163,6 +167,8 @@ function validateBootstrapInput(input: RuntimeHostBootstrapInput): void {
   validateAbsolutePath(input.appLogDir, 'appLogDir', input.platform);
   validateDeliveryVerificationKey(input.deliveryVerificationKey);
   validateAbsolutePath(input.runtimeHostStateDir, 'runtimeHostStateDir', input.platform);
+  validateAbsolutePath(input.productStateDir, 'productStateDir', input.platform);
+  validateAbsolutePath(input.runtimeLocalDir, 'runtimeLocalDir', input.platform);
   validateAbsolutePath(input.searxngResourcesDir, 'searxngResourcesDir', input.platform);
   validateAbsolutePath(input.runtimeHostMcpExecutable, 'runtimeHostMcpExecutable', input.platform);
   validateParentCallbackBaseUrl(input.parentCallbackBaseUrl);

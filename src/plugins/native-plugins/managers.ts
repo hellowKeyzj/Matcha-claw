@@ -11,13 +11,13 @@ export const openClawPluginManager: NativePluginManagerContribution = {
   },
   requiresRuntimeStatus: true,
   supportsKindFilter: true,
-  card(plugin, enabledPluginIds, t) {
+  card(plugin, t) {
     if (plugin.runtime !== 'openclaw') return null;
     return {
       name: plugin.name,
       description: plugin.description,
       companionSkillSlugs: plugin.companionSkillSlugs,
-      enabled: enabledPluginIds.has(plugin.id),
+      enabled: plugin.enabled,
       kind: plugin.kind,
       identityScope: null,
       searchText: [plugin.id, plugin.version, plugin.name, plugin.description, plugin.platform],
@@ -33,7 +33,7 @@ export const matchaPluginManager: NativePluginManagerContribution = {
   },
   requiresRuntimeStatus: false,
   supportsKindFilter: false,
-  card(plugin, _enabledPluginIds, t) {
+  card(plugin, t) {
     if (plugin.runtime !== 'matcha-agent') return null;
     return {
       name: plugin.id,

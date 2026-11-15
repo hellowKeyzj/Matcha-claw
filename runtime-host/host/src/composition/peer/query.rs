@@ -1,11 +1,12 @@
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use foundation::execution::QueryRoute;
 
 use openclaw::gateway::request::{
     OpenClawBrowserGatewayRequest, OpenClawCanvasGatewayRequest, OpenClawMcpAppGatewayRequest,
     OpenClawProgressCardGatewayRequest, OpenClawQuestionListGatewayRequest,
-    OpenClawQuestionResolveGatewayRequest,
+    OpenClawQuestionResolveGatewayRequest, OpenClawVideoTaskRefreshGatewayRequest,
 };
 
 use crate::{
@@ -32,6 +33,10 @@ pub(crate) enum PeerQuery {
     OpenClawLogs {
         cursor: Option<u64>,
         reply: oneshot::Sender<Result<OpenClawLogSnapshot, ()>>,
+    },
+    MatchaDiagnosticLogs {
+        cancellation: CancellationToken,
+        reply: oneshot::Sender<Result<RuntimeLogSnapshot, ()>>,
     },
     OpenClawGatewayHealth {
         probe: bool,
@@ -133,6 +138,13 @@ pub(crate) enum PeerQuery {
             Result<openclaw::port::OpenClawGatewayRequestOutcome, crate::RequestAdmissionClosed>,
         >,
     },
+    OpenClawVideoTaskRefresh {
+        request: OpenClawVideoTaskRefreshGatewayRequest,
+        call: Option<openclaw::gateway::loopback::GatewayCallContext>,
+        reply: oneshot::Sender<
+            Result<openclaw::port::OpenClawGatewayRequestOutcome, crate::RequestAdmissionClosed>,
+        >,
+    },
 }
 
 impl PeerQuery {
@@ -147,6 +159,7 @@ impl PeerQuery {
             | Self::RuntimeGatewayStatus { .. }
             | Self::RuntimeControlUiUrl { .. }
             | Self::OpenClawLogs { .. }
+            | Self::MatchaDiagnosticLogs { .. }
             | Self::OpenClawGatewayHealth { .. }
             | Self::OpenClawGatewayStatus { .. }
             | Self::OpenClawControlUiUrl { .. }
@@ -175,6 +188,12 @@ impl PeerQuery {
                 QueryRoute::Keyed(PeerLaneKey::Question {
                     identity: sessions_module::command::session_identity_lane_key(&request.session_identity),
                     id: request.id.clone(),
+                })
+            }
+            Self::OpenClawVideoTaskRefresh { request, .. } => {
+                QueryRoute::Keyed(PeerLaneKey::VideoTask {
+                    identity: sessions_module::command::session_identity_lane_key(&request.session_identity),
+                    task_id: request.task_id.clone(),
                 })
             }
         }

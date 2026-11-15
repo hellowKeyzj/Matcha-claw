@@ -6,7 +6,7 @@ import {
 import { EnterChat } from '../../tasks/chat.task.js';
 import { OpenDiagnosticsArchiveSettings, SaveDiagnosticsArchive } from '../../tasks/diagnostics-archive.task.js';
 
-test('设置真实保存本次 Rust 诊断归档，公面只显示归档 ID 和统计而不泄露本地路径', async ({ actor }) => {
+test('设置真实保存本次Rust诊断归档，ZIP完整正文与同次原生回执一致，公面仅显示ID和统计且不泄露路径', async ({ actor }) => {
   const failures: unknown[] = [];
   try {
     await actor.attemptsTo(

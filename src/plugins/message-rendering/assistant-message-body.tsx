@@ -11,6 +11,8 @@ import { handleMarkdownCodeBlockCopy } from '@/plugins/message-rendering/markdow
 import { useLargeTextContent } from '@/plugins/message-rendering/large-text-loader';
 import type { SessionIdentity } from '@/types/desktop/runtime-address';
 import type { SessionLargeTextMetadata } from '@/types/session/tool-card';
+import { MessageTagView } from './message-tag-view';
+import type { MessageTagView as TagView } from './message-tags';
 
 interface AssistantMessageBodyProps {
   itemKey: string;
@@ -19,6 +21,8 @@ interface AssistantMessageBodyProps {
   attachedFiles?: ReadonlyArray<AttachedFileMeta>;
   isStreaming: boolean;
   largeText?: SessionLargeTextMetadata;
+  tagView?: TagView;
+  projectText?: (text: string, complete: boolean) => TagView;
   sessionIdentity?: SessionIdentity;
   endpointSessionId?: string | null;
   onBodyClick?: () => void;
@@ -42,6 +46,8 @@ export const AssistantMessageBody = memo(function AssistantMessageBody({
   attachedFiles,
   isStreaming,
   largeText,
+  tagView,
+  projectText,
   sessionIdentity,
   endpointSessionId,
   onBodyClick,
@@ -49,8 +55,13 @@ export const AssistantMessageBody = memo(function AssistantMessageBody({
 }: AssistantMessageBodyProps) {
   const extensions = useMarkdownExtensions();
   const largeTextContent = useLargeTextContent({ initialText: text, largeText, sessionIdentity, endpointSessionId });
+  const loadedTagView = useMemo(() => largeText && projectText
+    ? projectText(largeTextContent.text, largeTextContent.complete) : tagView,
+  [largeText, projectText, largeTextContent.text, largeTextContent.complete, tagView]);
+  const displayText = loadedTagView?.text ?? largeTextContent.text;
+  const structured = !!loadedTagView?.changed;
   const markdownHtml = useMemo(() => {
-    if (!largeTextContent.text.trim()) {
+    if (structured || !displayText.trim()) {
       return null;
     }
     const renderBody = isStreaming ? renderStreamingAssistantMarkdownBody : getOrBuildAssistantMarkdownBody;
@@ -58,10 +69,10 @@ export const AssistantMessageBody = memo(function AssistantMessageBody({
       key: itemKey,
       role: 'assistant',
       createdAt,
-      text: largeTextContent.text,
+      text: displayText,
       attachedFiles: attachedFiles ?? [],
     }, extensions)?.fullHtml ?? null;
-  }, [attachedFiles, createdAt, extensions, isStreaming, itemKey, largeTextContent.text]);
+  }, [attachedFiles, createdAt, extensions, isStreaming, itemKey, displayText, structured]);
   const html = useMemo(() => ({ __html: markdownHtml ?? '' }), [markdownHtml]);
   useEffect(() => {
     if (!isSessionTraceEnabled()) return;
@@ -125,13 +136,23 @@ export const AssistantMessageBody = memo(function AssistantMessageBody({
         'relative',
       )}
     >
-      <div className="chat-markdown text-[14px] leading-[1.68] text-foreground">
-        {!markdownHtml && (
+      <div className={cn(!structured && 'chat-markdown', 'text-[14px] leading-[1.68] text-foreground')}>
+        {structured ? <div className="space-y-3">
+          <MessageTagView view={loadedTagView!} sessionIdentity={sessionIdentity} onOpenFile={onOpenFile} renderText={(partText, key) => {
+            if (!partText.trim()) return null;
+            const renderBody = isStreaming ? renderStreamingAssistantMarkdownBody : getOrBuildAssistantMarkdownBody;
+            const rendered = renderBody({ key: `${itemKey}:${key}`, role: 'assistant', createdAt,
+              text: partText, attachedFiles: attachedFiles ?? [] }, extensions);
+            return rendered?.fullHtml ? <div className="chat-markdown max-w-none break-words" onClick={handleMarkdownBodyClick}
+              dangerouslySetInnerHTML={{ __html: rendered.fullHtml }} />
+              : <p className="m-0 whitespace-pre-wrap break-words" onClick={handleBodyClick}>{partText}</p>;
+          }} />
+        </div> : !markdownHtml && (
           <p
             className="m-0 whitespace-pre-wrap break-words"
             onClick={handleBodyClick}
           >
-            {largeTextContent.text}
+            {displayText}
           </p>
         )}
         {markdownHtml ? (

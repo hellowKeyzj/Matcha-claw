@@ -17,7 +17,8 @@ pub use selection::{
     TeamMaterializationCompilationResult, TeamSkillAuthorizationResult, TeamSkillDependencyCatalog,
     TeamSkillDependencyKind, TeamSkillDependencyPlan, TeamSkillDependencyPlanItem,
     TeamSkillDependencyPlanResult, TeamSkillDependencySeverity, TeamSkillDependencyStatus,
-    TeamSkillPackageValidation, TeamSkillPackageView, TeamSkillSelectionCommand,
+    TeamSkillPackageInspection, TeamSkillPackageValidation, TeamSkillPackageView, TeamSkillSelectionCommand,
     TeamSkillSelectionCommandResult, TeamSkillSelectionError, TeamSkillSelectionId,
     TeamSkillSelectionResolver, plan_team_skill_dependencies, validate_team_skill_package,
 };
+pub(crate) use selection::inspect_read_package;

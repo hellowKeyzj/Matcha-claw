@@ -23,8 +23,36 @@ export const ReadOriginalExternalConnectorRuntime = () => Interaction.where('#ac
 
 export const ArmExternalConnectorSubmission = (operation: 'rejection' | 'upsert' | 'probe' | 'remove') =>
   Interaction.where(`#actor records the single ${operation} submission before clicking`, async actor => {
-    actor.abilityTo(ExternalConnectors).arm(operation);
+    await actor.abilityTo(ExternalConnectors).arm(operation);
   });
+
+export const ArmExternalConnectorUpdate = (change: 'edit' | 'disable' | 'enable') =>
+  Interaction.where(`#actor binds the single ${change} update before clicking`, async actor => {
+    await actor.abilityTo(ExternalConnectors).armUpdate(change);
+  });
+
+export const ReadUpdatedConnector = () => Interaction.where('#actor verifies the bound update call, next revision and exact public fact', async actor => {
+  const receipt = await actor.abilityTo(ExternalConnectors).confirmUpdated();
+  await notes().set('externalConnectorUpdated', {
+    result: receipt.result, created: receipt.created, projection: receipt.projection, revisionAdvanced: receipt.revisionAdvanced,
+    revisionApplied: receipt.revisionApplied, exactPublicFact: receipt.exactPublicFact,
+  }).performAs(actor);
+  const resource = await actor.answer(notes<{ externalConnectorResource: { id: string; name: string; currentName: string } }>().get('externalConnectorResource'));
+  await notes().set('externalConnectorResource', { ...resource, currentName: receipt.displayName }).performAs(actor);
+});
+
+export const BeginConnectorEditCancellation = () => Interaction.where('#actor records the owned connector and mutation audit before cancelling an edit', async actor => {
+  await actor.abilityTo(ExternalConnectors).beginEditCancellation();
+});
+
+export const ReadCancelledConnectorEdit = () => Interaction.where('#actor independently confirms cancelled edits submitted no mutation', async actor => {
+  await notes().set('externalConnectorEditCancelled', await actor.abilityTo(ExternalConnectors).confirmEditCancelled()).performAs(actor);
+});
+
+export const ObserveExternalConnector = (phase: string) => Interaction.where(`#actor records the ${phase} owned connector against its public fact`, async actor => {
+  const ui = await actor.answer(notes<{ externalConnectorObservation: Parameters<ExternalConnectors['observe']>[1] }>().get('externalConnectorObservation'));
+  await actor.abilityTo(ExternalConnectors).observe(phase, ui);
+});
 
 export const ReadRejectedConnectorAbsence = () => Interaction.where('#actor confirms the rejected connector has no public stored fact', async actor => {
   const absent = await actor.abilityTo(ExternalConnectors).confirmRejectedAbsent();

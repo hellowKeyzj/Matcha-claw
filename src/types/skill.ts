@@ -3,6 +3,8 @@
  * Types for skills/plugins
  */
 
+export const SKILL_BUNDLE_MAX_FILES = 1024;
+
 /**
  * Skill data structure
  */

@@ -2,6 +2,7 @@ packages:
   - '.'
   - 'e2e'
   - 'apps/*'
+  - '!apps/marketing-operations'
   - 'packages/memory-lancedb-pro'
   - 'packages/openclaw-lark'
   - 'runtime-host'

@@ -28,10 +28,12 @@ import { dashboardPlugin } from '@/plugins/dashboard/plugin';
 import { callsPlugin } from '@/plugins/calls/plugin';
 import { searchPlugin } from '@/plugins/search/plugin';
 import { accessPlugin } from '@/plugins/access/plugin';
+import { feedbackPlugin } from '@/plugins/feedback/plugin';
 
 export const applicationPluginsHost = createPluginHost([
   applicationShellPlugin,
   workspacePlugin,
+  feedbackPlugin,
   applicationPluginsPlugin,
   runtimePlugin,
   accountPlugin,

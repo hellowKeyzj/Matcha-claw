@@ -45,23 +45,42 @@ impl ::diagnostics::DiagnosticsHostPort for HostDiagnostics {
                 .await
                 .map_err(|_| ::diagnostics::DiagnosticsArchiveError::OutputUnavailable)?
                 .map_err(|_| ::diagnostics::DiagnosticsArchiveError::OutputUnavailable)?;
-            let mut text = format!(
-                "source=openclaw\ncoverage=boundedSnapshot\ntruncated={}\nlifecycleTailEvicted={}\nreset={}\n\n",
-                snapshot.truncated, snapshot.lifecycle_tail_evicted, snapshot.reset,
-            );
-            const MARKER: &str = "\n[archive snapshot truncated]\n";
-            let limit = ::diagnostics::RUNTIME_LOG_SNAPSHOT_BYTE_LIMIT - MARKER.len();
-            for entry in snapshot.entries {
-                let line = format!("[{}] {}\n", entry.source, entry.line);
-                let remaining = limit.saturating_sub(text.len());
-                if line.len() > remaining {
-                    text.push_str(&line[..line.floor_char_boundary(remaining)]);
-                    text.push_str(MARKER);
-                    break;
-                }
-                text.push_str(&line);
-            }
-            Ok(Some(text))
+            Ok(Some(format_log_snapshot(
+                "openclaw",
+                snapshot.truncated,
+                snapshot.lifecycle_tail_evicted,
+                snapshot.reset,
+                snapshot
+                    .entries
+                    .into_iter()
+                    .map(|entry| (entry.source, entry.line)),
+            )))
+        })
+    }
+
+    fn matcha_log_snapshot(
+        &self,
+    ) -> ::diagnostics::DiagnosticsFuture<
+        '_,
+        Result<Option<String>, ::diagnostics::DiagnosticsArchiveError>,
+    > {
+        Box::pin(async move {
+            let snapshot = self
+                .peer
+                .matcha_diagnostic_logs()
+                .await
+                .map_err(|_| ::diagnostics::DiagnosticsArchiveError::OutputUnavailable)?
+                .map_err(|_| ::diagnostics::DiagnosticsArchiveError::OutputUnavailable)?;
+            Ok(Some(format_log_snapshot(
+                "matcha-agent",
+                snapshot.truncated,
+                snapshot.lifecycle_tail_evicted,
+                snapshot.reset,
+                snapshot
+                    .entries
+                    .into_iter()
+                    .map(|entry| (entry.source, entry.line)),
+            )))
         })
     }
 
@@ -78,4 +97,27 @@ impl ::diagnostics::DiagnosticsHostPort for HostDiagnostics {
             }
         })
     }
+}
+
+fn format_log_snapshot(
+    source: &'static str,
+    truncated: bool,
+    lifecycle_tail_evicted: bool,
+    reset: bool,
+    entries: impl IntoIterator<Item = (&'static str, String)>,
+) -> String {
+    const MARKER: &str = "\n[archive snapshot truncated]\n";
+    let mut text = format!(
+        "source={source}\ncoverage=boundedSnapshot\ntruncated={truncated}\nlifecycleTailEvicted={lifecycle_tail_evicted}\nreset={reset}\n\n",
+    );
+    let limit = ::diagnostics::RUNTIME_LOG_SNAPSHOT_BYTE_LIMIT - MARKER.len();
+    for (entry_source, entry_line) in entries {
+        let line = format!("[{entry_source}] {entry_line}\n");
+        if text.len().saturating_add(line.len()) > limit {
+            text.push_str(MARKER);
+            break;
+        }
+        text.push_str(&line);
+    }
+    text
 }

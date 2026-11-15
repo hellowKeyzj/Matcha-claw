@@ -104,6 +104,17 @@ impl TeamMemberIntroductions for ProviderTeamMemberIntroductions {
             });
             match outcome {
                 ProviderTextGenerationOutcome::Generated { response, .. } => {
+                    if !matches!(response.finish_reason, Some(LlmFinishReason::Stop)) || response.text.trim().is_empty() {
+                        let finish_reason = match &response.finish_reason {
+                            Some(LlmFinishReason::Stop) => "stop",
+                            Some(LlmFinishReason::Length) => "length",
+                            Some(LlmFinishReason::ToolUse) => "tool_use",
+                            Some(LlmFinishReason::ContentFilter) => "content_filter",
+                            Some(LlmFinishReason::Other(_)) => "other",
+                            None => "missing",
+                        };
+                        eprintln!("[organization] phase=member-introduction finish={finish_reason} empty={}", response.text.trim().is_empty());
+                    }
                     Ok(MemberIntroductionOutput {
                         text: response.text,
                         complete: matches!(response.finish_reason, Some(LlmFinishReason::Stop)),

@@ -15,13 +15,14 @@ use foundation::process::{
 };
 
 use super::{JoinError, LifecycleError, ShutdownError};
-use crate::client::Client;
+use crate::{client::Client, lifecycle::logs::MatchaLifecycleLogBuffer};
 
 pub struct MatchaPeer {
     handle: SupervisorHandle,
     supervisor: Supervisor,
     native: Client,
     search: crate::search::OfflineControl,
+    lifecycle_logs: MatchaLifecycleLogBuffer,
     source_epoch: Arc<AtomicU64>,
 }
 
@@ -44,18 +45,24 @@ impl MatchaPeer {
         _working_directory: PathBuf,
         native: Client,
         search: crate::search::OfflineControl,
+        lifecycle_logs: MatchaLifecycleLogBuffer,
     ) -> Self {
         Self {
             handle,
             supervisor,
             native,
             search,
+            lifecycle_logs,
             source_epoch: Arc::new(AtomicU64::new(1)),
         }
     }
 
     pub(crate) fn search_control(&self) -> crate::search::OfflineControl {
         self.search.clone()
+    }
+
+    pub(crate) fn lifecycle_logs(&self) -> MatchaLifecycleLogBuffer {
+        self.lifecycle_logs.clone()
     }
 
     pub fn native_client(&self) -> Client {

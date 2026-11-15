@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
-import { useLayoutStore } from '@/app/layout/store';
+import { selectChatContainerWidth, useLayoutStore } from '@/app/layout/store';
 import { invokeIpc } from '@/lib/api-client';
 import {
   CHAT_WORKSPACE_LAYOUT,
   clampChatSidePanelWidth,
-  type ChatSidePanelMode,
   type ChatWindowDockPhase,
 } from '@/app/layout/workspace';
 
@@ -19,48 +18,18 @@ interface WindowRightDockOptions {
 }
 
 type ChatWindowDockState =
+  | { phase: 'closed' }
   | {
-    phase: 'closed';
-    mode: 'docked';
-    sidePanelWidth: number;
-    mainWidth: null;
-    appliedDockWidth: 0;
-  }
-  | {
-    phase: 'opening';
-    mode: 'docked';
+    phase: 'opening' | 'closing';
     sidePanelWidth: number;
     mainWidth: number;
-    anchorMainWidth: number;
     baseWidth: number;
-    anchorBaseWidth: number;
-    appliedDockWidth: 0;
-  }
-  | {
-    phase: 'open';
-    mode: 'docked';
-    sidePanelWidth: number;
-    mainWidth: number;
-    anchorMainWidth: number;
-    baseWidth: number;
-    anchorBaseWidth: number;
     appliedDockWidth: number;
   }
   | {
     phase: 'open';
-    mode: 'overlay';
-    sidePanelWidth: number;
-    mainWidth: null;
-    appliedDockWidth: 0;
-  }
-  | {
-    phase: 'closing';
-    mode: ChatSidePanelMode;
-    sidePanelWidth: number;
-    mainWidth: number;
-    anchorMainWidth: number;
+    widthAnchor: { panelWidth: number; dockWidth: number };
     baseWidth: number;
-    anchorBaseWidth: number;
     appliedDockWidth: number;
   };
 
@@ -77,16 +46,6 @@ interface UseChatWindowDockControllerOptions {
   setPanelWidth: (width: number, commit?: boolean) => void;
 }
 
-function createClosedDockState(sidePanelWidth: number): ChatWindowDockState {
-  return {
-    phase: 'closed',
-    mode: 'docked',
-    sidePanelWidth,
-    mainWidth: null,
-    appliedDockWidth: 0,
-  };
-}
-
 function normalizeWidth(width: number): number {
   return Math.max(0, Math.round(width));
 }
@@ -99,11 +58,7 @@ function readLayoutWidth(chatLayoutRef: RefObject<HTMLDivElement | null>): numbe
   return normalizeWidth(chatLayoutRef.current?.getBoundingClientRect().width ?? window.innerWidth);
 }
 
-function readMainWidth(
-  chatLayoutRef: RefObject<HTMLDivElement | null>,
-  sidePanelWidth: number,
-  mode: ChatSidePanelMode,
-): number {
+function readMainWidth(chatLayoutRef: RefObject<HTMLDivElement | null>): number {
   const stageNode = chatLayoutRef.current?.firstElementChild;
   if (stageNode instanceof HTMLElement) {
     const measuredWidth = normalizeWidth(stageNode.getBoundingClientRect().width);
@@ -111,15 +66,18 @@ function readMainWidth(
       return measuredWidth;
     }
   }
-  const layoutWidth = readLayoutWidth(chatLayoutRef);
-  if (mode === 'docked') {
-    return Math.max(1, layoutWidth - sidePanelWidth - CHAT_WORKSPACE_LAYOUT.paneResizerWidth);
-  }
-  return Math.max(1, layoutWidth);
+  return Math.max(1, readLayoutWidth(chatLayoutRef));
 }
 
 function resolveDockedMainWidth(layoutWidth: number, sidePanelWidth: number): number {
   return Math.max(1, normalizeWidth(layoutWidth) - sidePanelWidth - CHAT_WORKSPACE_LAYOUT.paneResizerWidth);
+}
+
+function resolvePanelWidth(state: Extract<ChatWindowDockState, { phase: 'open' }>, preferredWidth: number, containerWidth: number): number {
+  const width = state.appliedDockWidth > 0
+    ? state.widthAnchor.panelWidth + state.appliedDockWidth - state.widthAnchor.dockWidth
+    : preferredWidth;
+  return normalizePanelWidth(width, containerWidth);
 }
 
 function getAppliedDockWidth(result: WindowRightDockResult | unknown): number {
@@ -130,10 +88,6 @@ function getAppliedDockWidth(result: WindowRightDockResult | unknown): number {
   return typeof appliedWidth === 'number' && Number.isFinite(appliedWidth)
     ? normalizeWidth(appliedWidth)
     : 0;
-}
-
-function isDockWidthUsable(width: number): boolean {
-  return width >= CHAT_WORKSPACE_LAYOUT.sidePanelMinWidth + CHAT_WORKSPACE_LAYOUT.paneResizerWidth;
 }
 
 function waitForNextPaint(): Promise<void> {
@@ -154,76 +108,35 @@ function waitForNextPaint(): Promise<void> {
   });
 }
 
-function waitForWindowWidthAtLeast(width: number): Promise<boolean> {
+function waitForWindowWidth(width: number, direction: 'expand' | 'shrink'): Promise<void> {
   const targetWidth = normalizeWidth(width);
   return new Promise((resolve) => {
-    let resolved = false;
-    const timeoutId = window.setTimeout(() => finish(false), 800);
-    const intervalId = window.setInterval(checkWidth, 16);
-    function finish(reached: boolean) {
-      if (resolved) {
-        return;
-      }
-      resolved = true;
+    const finish = () => {
       window.clearTimeout(timeoutId);
-      window.clearInterval(intervalId);
       window.removeEventListener('resize', checkWidth);
-      resolve(reached);
-    }
-    function checkWidth() {
-      if (resolved) {
-        return;
-      }
-      const reached = normalizeWidth(window.innerWidth) >= targetWidth - 1;
-      if (reached) {
-        finish(true);
-      }
-    }
+      resolve();
+    };
+    const checkWidth = () => {
+      const currentWidth = normalizeWidth(window.innerWidth);
+      if (direction === 'expand' ? currentWidth >= targetWidth - 1 : currentWidth <= targetWidth + 1) finish();
+    };
+    const timeoutId = window.setTimeout(finish, 800);
     window.addEventListener('resize', checkWidth);
     checkWidth();
   });
 }
 
-function waitForWindowWidthAtMost(width: number): Promise<boolean> {
-  const targetWidth = normalizeWidth(width);
-  return new Promise((resolve) => {
-    let resolved = false;
-    const timeoutId = window.setTimeout(() => finish(false), 800);
-    const intervalId = window.setInterval(checkWidth, 16);
-    function finish(reached: boolean) {
-      if (resolved) {
-        return;
-      }
-      resolved = true;
-      window.clearTimeout(timeoutId);
-      window.clearInterval(intervalId);
-      window.removeEventListener('resize', checkWidth);
-      resolve(reached);
-    }
-    function checkWidth() {
-      if (resolved) {
-        return;
-      }
-      const reached = normalizeWidth(window.innerWidth) <= targetWidth + 1;
-      if (reached) {
-        finish(true);
-      }
-    }
-    window.addEventListener('resize', checkWidth);
-    checkWidth();
-  });
-}
-
-function publishRightDockLayout(phase: ChatWindowDockPhase, dockWidth: number, baseWidth: number): void {
-  useLayoutStore.getState().setViewportRightDockLayout({
-    phase,
-    dockWidth: normalizeWidth(dockWidth),
-    baseWidth: Math.max(1, normalizeWidth(baseWidth)),
-  });
+function publishRightDockLayout(phase: ChatWindowDockPhase, dockWidth: number, baseWidth: number, sidePanelWidth: number): void {
+  const store = useLayoutStore.getState();
+  const layout = { phase, dockWidth: normalizeWidth(dockWidth), baseWidth: Math.max(1, normalizeWidth(baseWidth)), sidePanelWidth };
+  const previous = store.viewportRightDockLayout;
+  if (previous?.phase === layout.phase && previous.dockWidth === layout.dockWidth && previous.baseWidth === layout.baseWidth && previous.sidePanelWidth === layout.sidePanelWidth) return;
+  store.setViewportRightDockLayout(layout);
 }
 
 function clearRightDockLayout(): void {
-  useLayoutStore.getState().setViewportRightDockLayout(null);
+  const store = useLayoutStore.getState();
+  if (store.viewportRightDockLayout) store.setViewportRightDockLayout(null);
 }
 
 export function useChatWindowDockController({
@@ -238,7 +151,7 @@ export function useChatWindowDockController({
   closePanel,
   setPanelWidth,
 }: UseChatWindowDockControllerOptions) {
-  const [dockState, setDockState] = useState<ChatWindowDockState>(() => createClosedDockState(preferredWidth));
+  const [dockState, setDockState] = useState<ChatWindowDockState>({ phase: 'closed' });
   const dockStateRef = useRef(dockState);
   const mountedRef = useRef(true);
   const transitionSeqRef = useRef(0);
@@ -247,6 +160,7 @@ export function useChatWindowDockController({
   const panelOpenRef = useRef(panelOpen);
   const preferredWidthRef = useRef(preferredWidth);
   const renderWidthRef = useRef(renderWidth);
+  const containerWidthRef = useRef(containerWidth);
   const openPanelRef = useRef(openPanel);
   const closePanelRef = useRef(closePanel);
   const setPanelWidthRef = useRef(setPanelWidth);
@@ -256,13 +170,27 @@ export function useChatWindowDockController({
   panelOpenRef.current = panelOpen;
   preferredWidthRef.current = preferredWidth;
   renderWidthRef.current = renderWidth;
+  containerWidthRef.current = containerWidth;
   openPanelRef.current = openPanel;
   closePanelRef.current = closePanel;
   setPanelWidthRef.current = setPanelWidth;
 
-  const commitDockState = useCallback((nextState: ChatWindowDockState) => {
+  const commitDockState = useCallback((nextState: ChatWindowDockState, preferredWidth = preferredWidthRef.current) => {
+    if (nextState.phase === 'opening') {
+      publishRightDockLayout('opening', nextState.sidePanelWidth + CHAT_WORKSPACE_LAYOUT.paneResizerWidth, nextState.baseWidth, nextState.sidePanelWidth);
+    } else if (nextState.phase !== 'closed') {
+      const sidePanelWidth = nextState.phase === 'open'
+        ? resolvePanelWidth(nextState, preferredWidth, Number.POSITIVE_INFINITY)
+        : nextState.sidePanelWidth;
+      publishRightDockLayout(nextState.phase, nextState.appliedDockWidth, nextState.baseWidth, sidePanelWidth);
+    } else {
+      clearRightDockLayout();
+    }
     dockStateRef.current = nextState;
-    setDockState(nextState);
+    setDockState((current) => current.phase === 'open' && nextState.phase === 'open'
+      && current.baseWidth === nextState.baseWidth && current.appliedDockWidth === nextState.appliedDockWidth
+      && current.widthAnchor.panelWidth === nextState.widthAnchor.panelWidth && current.widthAnchor.dockWidth === nextState.widthAnchor.dockWidth
+      ? current : nextState);
   }, []);
 
   const setWindowRightDockWidth = useCallback(async (width: number, options?: WindowRightDockOptions) => {
@@ -280,106 +208,57 @@ export function useChatWindowDockController({
       return;
     }
     const flush = options?.flush !== false;
-    const currentState = dockStateRef.current;
-    if (currentState.phase === 'opening' || currentState.phase === 'open' || currentState.phase === 'closing') {
+    if (dockStateRef.current.phase !== 'closed') {
       openPanelRef.current();
       return;
     }
 
-    const seq = transitionSeqRef.current + 1;
-    transitionSeqRef.current = seq;
+    const seq = ++transitionSeqRef.current;
     const baseWindowWidth = normalizeWidth(window.innerWidth);
     const sidePanelWidth = normalizePanelWidth(preferredWidthRef.current, Number.POSITIVE_INFINITY);
     const requestedDockWidth = sidePanelWidth + CHAT_WORKSPACE_LAYOUT.paneResizerWidth;
-    const mainWidth = readMainWidth(chatLayoutRef, sidePanelWidth, 'overlay');
+    const mainWidth = readMainWidth(chatLayoutRef);
     const openingState: ChatWindowDockState = {
       phase: 'opening',
-      mode: 'docked',
       sidePanelWidth,
       mainWidth,
-      anchorMainWidth: mainWidth,
       baseWidth: baseWindowWidth,
-      anchorBaseWidth: baseWindowWidth,
       appliedDockWidth: 0,
     };
     const beginOpening = () => {
-      if (enabledRef.current) {
-        publishRightDockLayout('opening', requestedDockWidth, baseWindowWidth);
-      }
       commitDockState(openingState);
+      openPanelRef.current();
     };
-
     if (flush) {
       flushSync(beginOpening);
     } else {
       beginOpening();
     }
 
-    if (!mountedRef.current || transitionSeqRef.current !== seq) {
-      return;
-    }
-
+    if (!mountedRef.current || transitionSeqRef.current !== seq || !enabledRef.current) return;
     const appliedDockWidth = await setWindowRightDockWidth(requestedDockWidth, { currentDockWidth: 0 });
     const openingCancelled = () => (
-      !mountedRef.current
-      || transitionSeqRef.current !== seq
-      || !enabledRef.current
+      !mountedRef.current || transitionSeqRef.current !== seq || !enabledRef.current
     );
-
-    if (openingCancelled()) {
-      return;
+    if (openingCancelled()) return;
+    if (appliedDockWidth > 0) {
+      await waitForWindowWidth(baseWindowWidth + appliedDockWidth, 'expand');
+      if (openingCancelled()) return;
     }
 
-    let docked = false;
-    if (isDockWidthUsable(appliedDockWidth)) {
-      const windowExpanded = await waitForWindowWidthAtLeast(baseWindowWidth + appliedDockWidth);
-      if (openingCancelled()) {
-        return;
-      }
-      if (windowExpanded) {
-        docked = normalizeWidth(window.innerWidth) >= baseWindowWidth + appliedDockWidth - 1;
-      }
-    }
-    if (openingCancelled()) {
-      return;
-    }
-    if (!docked) {
-      if (appliedDockWidth > 0) {
-        await setWindowRightDockWidth(0, { currentDockWidth: appliedDockWidth });
-        if (!mountedRef.current || transitionSeqRef.current !== seq) {
-          return;
-        }
-      }
-      clearRightDockLayout();
-      const closedState = createClosedDockState(preferredWidthRef.current);
-      if (flush) {
-        flushSync(() => {
-          commitDockState(closedState);
-          closePanelRef.current();
-        });
-      } else {
-        commitDockState(closedState);
-        closePanelRef.current();
-      }
-      return;
-    }
-
-    const finalSidePanelWidth = appliedDockWidth - CHAT_WORKSPACE_LAYOUT.paneResizerWidth;
-
+    const layoutWidth = readLayoutWidth(chatLayoutRef);
+    const finalSidePanelWidth = normalizePanelWidth(
+      appliedDockWidth > 0
+        ? Math.max(CHAT_WORKSPACE_LAYOUT.sidePanelMinWidth, appliedDockWidth - CHAT_WORKSPACE_LAYOUT.paneResizerWidth)
+        : preferredWidthRef.current,
+      layoutWidth,
+    );
+    const baseWidth = Math.max(1, normalizeWidth(window.innerWidth) - appliedDockWidth);
     const completeOpening = () => {
-      setPanelWidthRef.current(finalSidePanelWidth);
-
-      openPanelRef.current();
-      publishRightDockLayout('open', appliedDockWidth, baseWindowWidth);
-
       commitDockState({
         phase: 'open',
-        mode: 'docked',
-        sidePanelWidth: finalSidePanelWidth,
-        mainWidth,
-        anchorMainWidth: mainWidth,
-        baseWidth: baseWindowWidth,
-        anchorBaseWidth: baseWindowWidth,
+        widthAnchor: { panelWidth: finalSidePanelWidth, dockWidth: appliedDockWidth },
+        baseWidth,
         appliedDockWidth,
       });
     };
@@ -398,58 +277,19 @@ export function useChatWindowDockController({
     }
     const flush = options?.flush !== false;
     const currentState = dockStateRef.current;
-    if (currentState.phase === 'closing') {
-      return;
-    }
+    if (currentState.phase === 'closing') return;
     if (currentState.phase === 'closed') {
       closePanelRef.current();
       return;
     }
-    const seq = transitionSeqRef.current + 1;
-    transitionSeqRef.current = seq;
-    const sidePanelWidth = currentState.sidePanelWidth;
-    const dockLayout = useLayoutStore.getState().viewportRightDockLayout;
-    const windowWidth = normalizeWidth(window.innerWidth);
-    const appliedDockWidth = currentState.mode === 'docked'
-      ? currentState.appliedDockWidth || sidePanelWidth + CHAT_WORKSPACE_LAYOUT.paneResizerWidth
-      : 0;
-    const baseWindowWidth = currentState.mode === 'docked'
-      ? currentState.baseWidth
-      : windowWidth;
-    const currentDockWidth = currentState.mode === 'docked'
-      ? Math.max(appliedDockWidth, windowWidth - baseWindowWidth)
-      : 0;
-    const windowDockActive = currentState.mode === 'docked'
-      && currentDockWidth > 0
-      && (currentState.phase === 'opening' || !dockLayout || windowWidth > dockLayout.baseWidth + 1);
-    const closeDockOptions = windowDockActive && currentState.phase !== 'opening'
-      ? { currentDockWidth }
-      : undefined;
-    const closingState: ChatWindowDockState = {
-      phase: 'closing',
-      mode: currentState.mode,
-      sidePanelWidth,
-      mainWidth: currentState.mode === 'docked'
-        ? currentState.mainWidth
-        : readMainWidth(chatLayoutRef, sidePanelWidth, currentState.mode),
-      anchorMainWidth: currentState.mode === 'docked'
-        ? currentState.anchorMainWidth
-        : readMainWidth(chatLayoutRef, sidePanelWidth, currentState.mode),
-      baseWidth: baseWindowWidth,
-      anchorBaseWidth: currentState.mode === 'docked'
-        ? currentState.anchorBaseWidth
-        : baseWindowWidth,
-      appliedDockWidth: currentDockWidth,
-    };
+    const seq = ++transitionSeqRef.current;
+    const { appliedDockWidth, baseWidth } = currentState;
     const beginClosing = () => {
-      if (windowDockActive) {
-        publishRightDockLayout('closing', currentDockWidth, baseWindowWidth);
-      } else {
-        clearRightDockLayout();
-      }
-      commitDockState(closingState);
+      const sidePanelWidth = currentState.phase === 'open'
+        ? resolvePanelWidth(currentState, preferredWidthRef.current, readLayoutWidth(chatLayoutRef))
+        : currentState.sidePanelWidth;
+      commitDockState({ phase: 'closing', sidePanelWidth, mainWidth: readMainWidth(chatLayoutRef), baseWidth, appliedDockWidth });
     };
-
     if (flush) {
       flushSync(beginClosing);
     } else {
@@ -457,173 +297,128 @@ export function useChatWindowDockController({
     }
 
     try {
-      if (windowDockActive) {
-        await waitForNextPaint();
-        if (!mountedRef.current || transitionSeqRef.current !== seq || dockStateRef.current.phase !== 'closing') {
-          return;
-        }
-        await setWindowRightDockWidth(0, closeDockOptions);
-        await waitForWindowWidthAtMost(baseWindowWidth);
-      }
+      if (appliedDockWidth > 0 || currentState.phase === 'opening') await waitForNextPaint();
+      if (!mountedRef.current || transitionSeqRef.current !== seq) return;
+      // A maximized window may still own a normal-window expansion to reclaim on restore.
+      await setWindowRightDockWidth(0, { currentDockWidth: appliedDockWidth });
+      if (appliedDockWidth > 0) await waitForWindowWidth(baseWidth, 'shrink');
     } finally {
       if (mountedRef.current && transitionSeqRef.current === seq) {
-        const closedState = createClosedDockState(preferredWidthRef.current);
-        clearRightDockLayout();
-        if (flush) {
-          flushSync(() => {
-            commitDockState(closedState);
-            closePanelRef.current();
-          });
-        } else {
-          commitDockState(closedState);
+        const completeClosing = () => {
+          commitDockState({ phase: 'closed' });
           closePanelRef.current();
+        };
+        if (flush) {
+          flushSync(completeClosing);
+        } else {
+          completeClosing();
         }
       }
     }
   }, [chatLayoutRef, commitDockState, setWindowRightDockWidth]);
 
   const toggleSidePanel = useCallback(() => {
-    const currentState = dockStateRef.current;
-    if (panelOpenRef.current || currentState.phase !== 'closed') {
+    if (panelOpenRef.current || dockStateRef.current.phase !== 'closed') {
       void closeSidePanel();
-      return;
+    } else {
+      void openSidePanel();
     }
-    void openSidePanel();
   }, [closeSidePanel, openSidePanel]);
 
-  const resizeSidePanelWidth = useCallback((nextWidth: number) => {
-    if (inlineRef.current) {
-      setPanelWidthRef.current(nextWidth, false);
-      return;
-    }
+  const updateSidePanelWidth = useCallback((nextWidth: number | undefined, commit: boolean) => {
     const currentState = dockStateRef.current;
-    const layoutWidth = readLayoutWidth(chatLayoutRef);
-    const sidePanelWidth = normalizePanelWidth(nextWidth, layoutWidth);
-    if (currentState.phase !== 'open' || currentState.mode !== 'docked') {
-      setPanelWidthRef.current(sidePanelWidth, false);
-      return;
-    }
-    if (sidePanelWidth === currentState.sidePanelWidth) return;
-    const mainWidth = resolveDockedMainWidth(layoutWidth, sidePanelWidth);
-    const baseWidth = Math.max(1, normalizeWidth(window.innerWidth) - sidePanelWidth - CHAT_WORKSPACE_LAYOUT.paneResizerWidth);
+    const store = useLayoutStore.getState();
+    const layoutWidth = store.chatWorkspaceWidth > 0 ? selectChatContainerWidth(store) : containerWidthRef.current;
+    const currentWidth = currentState.phase === 'open'
+      ? resolvePanelWidth(currentState, preferredWidthRef.current, layoutWidth)
+      : renderWidthRef.current;
+    const requestedWidth = normalizePanelWidth(nextWidth ?? currentWidth, Number.POSITIVE_INFINITY);
+    const resizeSidebar = !inlineRef.current && currentState.phase === 'open' && store.chatWorkspaceWidth > 0;
+    const sidePanelWidth = normalizePanelWidth(requestedWidth, resizeSidebar ? store.chatWorkspaceWidth : layoutWidth);
+    if (resizeSidebar) store.setSidePanelResized(true);
+    setPanelWidthRef.current(sidePanelWidth, commit);
+    if (inlineRef.current || currentState.phase !== 'open') return;
     commitDockState({
       ...currentState,
-      sidePanelWidth,
-      mainWidth,
-      anchorMainWidth: mainWidth,
-      baseWidth,
-      anchorBaseWidth: baseWidth,
-      appliedDockWidth: sidePanelWidth + CHAT_WORKSPACE_LAYOUT.paneResizerWidth,
-    });
-  }, [chatLayoutRef, commitDockState]);
+      widthAnchor: { panelWidth: sidePanelWidth, dockWidth: currentState.appliedDockWidth },
+    }, sidePanelWidth);
+  }, [commitDockState]);
+
+  const resizeSidePanelWidth = useCallback((nextWidth: number) => {
+    updateSidePanelWidth(nextWidth, false);
+  }, [updateSidePanelWidth]);
 
   const commitSidePanelWidth = useCallback((nextWidth?: number) => {
-    const currentState = dockStateRef.current;
-    const layoutWidth = readLayoutWidth(chatLayoutRef);
-    const sidePanelWidth = normalizePanelWidth(nextWidth ?? (inlineRef.current ? renderWidthRef.current : currentState.sidePanelWidth), layoutWidth);
-    setPanelWidthRef.current(sidePanelWidth);
-    if (inlineRef.current || currentState.phase !== 'open' || currentState.mode !== 'docked' || currentState.appliedDockWidth <= 0) {
-      return;
-    }
-    const dockWidth = sidePanelWidth + CHAT_WORKSPACE_LAYOUT.paneResizerWidth;
-    const baseWidth = Math.max(1, normalizeWidth(window.innerWidth) - dockWidth);
-    const mainWidth = resolveDockedMainWidth(layoutWidth, sidePanelWidth);
-    publishRightDockLayout('open', dockWidth, baseWidth);
-    commitDockState({
-      ...currentState,
-      sidePanelWidth,
-      mainWidth,
-      anchorMainWidth: mainWidth,
-      baseWidth,
-      anchorBaseWidth: baseWidth,
-      appliedDockWidth: dockWidth,
-    });
-    void setWindowRightDockWidth(dockWidth, { resizeWindow: false });
-  }, [chatLayoutRef, commitDockState, setWindowRightDockWidth]);
+    updateSidePanelWidth(nextWidth, true);
+  }, [updateSidePanelWidth]);
 
   useEffect(() => {
-    const syncDockedPanelWidth = () => {
-      const currentState = dockStateRef.current;
-      if (!enabledRef.current
-        || currentState.phase !== 'open' || currentState.mode !== 'docked') {
-        return;
+    let active = true;
+    let pending = false;
+    let running = false;
+    const syncDockedPanelWidth = async () => {
+      pending = true;
+      if (running) return;
+      running = true;
+      try {
+        while (active && pending) {
+          pending = false;
+          const currentState = dockStateRef.current;
+          if (!enabledRef.current || currentState.phase !== 'open') continue;
+          const seq = transitionSeqRef.current;
+          const appliedDockWidth = await setWindowRightDockWidth(
+            resolvePanelWidth(currentState, preferredWidthRef.current, readLayoutWidth(chatLayoutRef)) + CHAT_WORKSPACE_LAYOUT.paneResizerWidth,
+            { resizeWindow: false },
+          );
+          const latest = dockStateRef.current;
+          if (!active || !mountedRef.current || !enabledRef.current || transitionSeqRef.current !== seq || latest.phase !== 'open') continue;
+          const baseWidth = Math.max(1, normalizeWidth(window.innerWidth) - appliedDockWidth);
+          if (latest.appliedDockWidth === appliedDockWidth && latest.baseWidth === baseWidth) continue;
+          const dockResumed = appliedDockWidth > 0 && latest.appliedDockWidth === 0;
+          commitDockState({
+            ...latest,
+            widthAnchor: dockResumed
+              ? { panelWidth: normalizePanelWidth(preferredWidthRef.current, readLayoutWidth(chatLayoutRef)), dockWidth: appliedDockWidth }
+              : latest.widthAnchor,
+            baseWidth,
+            appliedDockWidth,
+          });
+        }
+      } finally {
+        running = false;
       }
-      const windowWidth = normalizeWidth(window.innerWidth);
-      const minimumDockWidth = CHAT_WORKSPACE_LAYOUT.sidePanelMinWidth + CHAT_WORKSPACE_LAYOUT.paneResizerWidth;
-      const anchorBaseWidth = currentState.anchorBaseWidth;
-      const nextBaseWidth = Math.min(anchorBaseWidth, Math.max(1, windowWidth - minimumDockWidth));
-      const nextDockWidth = Math.max(minimumDockWidth, windowWidth - nextBaseWidth);
-      const baseWidthDelta = anchorBaseWidth - nextBaseWidth;
-      const sidePanelWidth = nextDockWidth - CHAT_WORKSPACE_LAYOUT.paneResizerWidth;
-      const mainWidth = Math.max(1, currentState.anchorMainWidth - baseWidthDelta);
-      if (
-        sidePanelWidth === currentState.sidePanelWidth
-        && mainWidth === currentState.mainWidth
-        && nextBaseWidth === currentState.baseWidth
-        && nextDockWidth === currentState.appliedDockWidth
-      ) {
-        return;
-      }
-      setPanelWidthRef.current(sidePanelWidth);
-      publishRightDockLayout('open', nextDockWidth, nextBaseWidth);
-      commitDockState({
-        ...currentState,
-        sidePanelWidth,
-        mainWidth,
-        baseWidth: nextBaseWidth,
-        appliedDockWidth: nextDockWidth,
-      });
-      void setWindowRightDockWidth(nextDockWidth, { resizeWindow: false });
     };
-
     window.addEventListener('resize', syncDockedPanelWidth);
     return () => {
+      active = false;
       window.removeEventListener('resize', syncDockedPanelWidth);
     };
-  }, [commitDockState, setWindowRightDockWidth]);
-
-  useLayoutEffect(() => {
-    const currentState = dockStateRef.current;
-    if (!enabled || inline || currentState.phase !== 'open' || currentState.mode !== 'docked') return;
-    const mainWidth = resolveDockedMainWidth(containerWidth, currentState.sidePanelWidth);
-    if (mainWidth === currentState.mainWidth) return;
-    // Keep window resizing anchored to the current non-dock layout.
-    const anchorMainWidth = mainWidth + currentState.anchorBaseWidth - currentState.baseWidth;
-    commitDockState({ ...currentState, mainWidth, anchorMainWidth });
-  }, [commitDockState, containerWidth, dockState.phase, enabled, inline]);
+  }, [chatLayoutRef, commitDockState, setWindowRightDockWidth]);
 
   useLayoutEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
       transitionSeqRef.current += 1;
-      const currentState = dockStateRef.current;
-      if (currentState.phase === 'opening' || currentState.appliedDockWidth > 0) {
-        void setWindowRightDockWidth(0);
-      }
-      dockStateRef.current = createClosedDockState(preferredWidthRef.current);
+      if (dockStateRef.current.phase !== 'closed') void setWindowRightDockWidth(0);
+      dockStateRef.current = { phase: 'closed' };
       clearRightDockLayout();
     };
   }, [setWindowRightDockWidth]);
 
   useLayoutEffect(() => {
     if (!enabled || inline) {
-      const currentState = dockStateRef.current;
-      if (currentState.phase !== 'closed') {
+      if (dockStateRef.current.phase !== 'closed') {
         transitionSeqRef.current += 1;
-        commitDockState(createClosedDockState(preferredWidthRef.current));
-      }
-      clearRightDockLayout();
-      if (currentState.phase === 'opening' || currentState.appliedDockWidth > 0) {
+        commitDockState({ phase: 'closed' });
         void setWindowRightDockWidth(0);
       }
+      clearRightDockLayout();
       return;
     }
-
-    const currentState = dockStateRef.current;
-    if (panelOpen && currentState.phase === 'closed') {
+    if (panelOpen && dockStateRef.current.phase === 'closed') {
       void openSidePanel({ flush: false });
-    } else if (!panelOpen && currentState.phase !== 'closed') {
+    } else if (!panelOpen && dockStateRef.current.phase !== 'closed') {
       void closeSidePanel({ flush: false });
     }
   }, [closeSidePanel, commitDockState, enabled, inline, openSidePanel, panelOpen, setWindowRightDockWidth]);
@@ -632,18 +427,15 @@ export function useChatWindowDockController({
     const phase: ChatWindowDockPhase = inline ? enabled && panelOpen ? 'open' : 'closed'
       : dockState.phase;
     const sidePanelMounted = phase !== 'closed';
-    const sidePanelWidth = inline || phase === 'closed'
-      ? renderWidth
-      : dockState.sidePanelWidth;
-    const sidePanelMainWidth = !inline && phase !== 'closed' && dockState.mode === 'docked'
-      ? dockState.mainWidth
-      : null;
-
+    const sidePanelWidth = inline || dockState.phase === 'closed' ? renderWidth
+      : dockState.phase === 'open' ? resolvePanelWidth(dockState, preferredWidth, containerWidth) : dockState.sidePanelWidth;
+    const sidePanelMainWidth = inline || dockState.phase === 'closed' ? null
+      : dockState.phase === 'open' ? resolveDockedMainWidth(containerWidth, sidePanelWidth) : dockState.mainWidth;
     return {
       phase,
       sidePanelMounted,
       sidePanelExpanded: panelOpen || sidePanelMounted,
-      sidePanelMode: inline || phase === 'closed' ? 'docked' : dockState.mode,
+      sidePanelMode: 'docked' as const,
       sidePanelWidth,
       sidePanelMainWidth,
       sidePanelVisible: sidePanelMounted,
@@ -653,5 +445,5 @@ export function useChatWindowDockController({
       resizeSidePanelWidth,
       commitSidePanelWidth,
     };
-  }, [closeSidePanel, commitSidePanelWidth, dockState, enabled, inline, openSidePanel, panelOpen, renderWidth, resizeSidePanelWidth, toggleSidePanel]);
+  }, [closeSidePanel, commitSidePanelWidth, containerWidth, dockState, enabled, inline, openSidePanel, panelOpen, preferredWidth, renderWidth, resizeSidePanelWidth, toggleSidePanel]);
 }

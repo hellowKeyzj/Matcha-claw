@@ -7,7 +7,8 @@ import { Button } from '@/components/ui/button';
 import { WorkspaceMenu } from './WorkspaceMenu';
 import { cn } from '@/lib/utils';
 import { useContributions } from '@/plugin-host/react';
-import { useWorkspace } from './context';
+import { useWorkspace, WorkspaceSourcePane } from './context';
+import { oppositeWorkspacePane } from './page-placement';
 import { workspaceLaunchers, type WorkspaceCloseHandler, type WorkspaceController, type WorkspaceLauncher, type WorkspacePage, type WorkspacePageProps, type WorkspacePanelProps, type WorkspacePane } from './extensions';
 
 const MENU_PAGE_SIZE = 40;
@@ -21,10 +22,9 @@ function getPaneTabs(pages: readonly WorkspacePage[], activeId: string | null): 
   return { pages, tabs: pages.length > 50 ? pages.slice(start, start + MENU_PAGE_SIZE) : pages, start };
 }
 
-const LauncherItem = memo(function LauncherItem({ launcher, workspace }: {
-  launcher: WorkspaceLauncher; workspace: WorkspaceController;
-}) {
+const LauncherItem = memo(function LauncherItem({ launcher }: { launcher: WorkspaceLauncher }) {
   const { t } = useTranslation('workspace');
+  const workspace = useWorkspace();
   const execute = useCallback(() => {
     void Promise.resolve().then(() => launcher.execute({ workspace, sessionIdentity: workspace.sessionIdentity, scopeKey: workspace.scopeKey }))
       .catch((error: unknown) => toast.error(error instanceof Error ? error.message : t('openFailed')));
@@ -35,8 +35,9 @@ const LauncherItem = memo(function LauncherItem({ launcher, workspace }: {
   return <Button type="button" variant="ghost" onClick={execute} title={label} className="h-9 w-full justify-start rounded-lg px-3 motion-reduce:transition-none">{content}</Button>;
 });
 
-const LauncherMenu = memo(function LauncherMenu({ launchers, workspace }: { launchers: readonly WorkspaceLauncher[]; workspace: WorkspaceController }) {
+const LauncherMenu = memo(function LauncherMenu({ launchers }: { launchers: readonly WorkspaceLauncher[] }) {
   const { t } = useTranslation('workspace');
+  const workspace = useWorkspace();
   return <WorkspaceMenu label={t('addPage')} align="start" scopeKey={workspace.scopeKey}
     items={launchers.map((launcher) => ({ id: launcher.id, icon: launcher.icon, label: t(launcher.label, { defaultValue: launcher.defaultLabel }) }))}
     onSelect={(id) => launchers.find((launcher) => launcher.id === id)?.execute({ workspace, sessionIdentity: workspace.sessionIdentity, scopeKey: workspace.scopeKey })}>
@@ -85,8 +86,8 @@ function PageContent({ page, pageProps }: { page: WorkspacePage; pageProps: Work
   return page.render(pageProps);
 }
 
-const PageSlot = memo(function PageSlot({ page, active, style, tabId, panelId, closePage, registerCloseHandler, ...props }: Omit<WorkspacePageProps, 'onClose' | 'registerCloseHandler'> & {
-  page: WorkspacePage; active: boolean; style: CSSProperties; tabId?: string; panelId: string;
+const PageSlot = memo(function PageSlot({ page, pane, active, style, tabId, panelId, closePage, registerCloseHandler, ...props }: Omit<WorkspacePageProps, 'onClose' | 'registerCloseHandler'> & {
+  page: WorkspacePage; pane: WorkspacePane; active: boolean; style: CSSProperties; tabId?: string; panelId: string;
   closePage: WorkspaceController['closePage']; registerCloseHandler: WorkspaceController['registerCloseHandler'];
 }) {
   const { t } = useTranslation('workspace');
@@ -112,13 +113,13 @@ const PageSlot = memo(function PageSlot({ page, active, style, tabId, panelId, c
         <div aria-hidden="true" className="h-3 w-2/3 rounded bg-muted" />
         <span>{t('loading')}</span>
       </div>}>
-        <PageContent page={page} pageProps={{ ...props, onClose, registerCloseHandler: register }} />
+        <WorkspaceSourcePane pane={pane}><PageContent page={page} pageProps={{ ...props, onClose, registerCloseHandler: register }} /></WorkspaceSourcePane>
       </Suspense>
     </ErrorBoundary>}
   </div>;
 });
 
-function PaneHeader({ pane, pageTabs: { pages, tabs, start }, workspace, launchers, visible, style, actions, onHide, id, onDragStart, onDragEnd, pendingPageFocusRef }: {
+const PaneHeader = memo(function PaneHeader({ pane, pageTabs: { pages, tabs, start }, workspace, launchers, visible, style, actions, onHide, id, onDragStart, onDragEnd, pendingPageFocusRef }: {
   pane: WorkspacePane; pageTabs: PaneTabs; workspace: WorkspaceController;
   launchers: readonly WorkspaceLauncher[]; visible: boolean; style: CSSProperties; actions?: ReactNode; onHide: () => void; id: string;
   onDragStart: (event: DragEvent<HTMLDivElement>, pageId: string) => void; onDragEnd: () => void;
@@ -184,9 +185,9 @@ function PaneHeader({ pane, pageTabs: { pages, tabs, start }, workspace, launche
     {visible && pages.length > 50 && <div className="no-drag shrink-0"><PageOverflow pages={pages} activeId={activeId} onSelect={select} scopeKey={workspace.scopeKey} /></div>}
     {actions && <div className="no-drag shrink-0">{actions}</div>}
     {pane === 'side' && <>
-      {visible && <LauncherMenu launchers={launchers} workspace={workspace} />}
+      {visible && <WorkspaceSourcePane pane="side"><LauncherMenu launchers={launchers} /></WorkspaceSourcePane>}
       <Button type="button" variant="ghost" size="icon" className={iconButtonClass}
-        onClick={() => setLayout({ fullscreen: !layout.fullscreen, composer: layout.fullscreen ? undefined : 'dock' })}
+        onClick={() => setLayout({ fullscreen: !layout.fullscreen })}
         title={fullscreenLabel} aria-label={fullscreenLabel} aria-pressed={layout.fullscreen}>
         {layout.fullscreen ? <Minimize2 aria-hidden="true" className="h-4 w-4" /> : <Maximize2 aria-hidden="true" className="h-4 w-4" />}
       </Button>
@@ -195,7 +196,7 @@ function PaneHeader({ pane, pageTabs: { pages, tabs, start }, workspace, launche
       </Button>
     </>}
   </div>;
-}
+});
 
 export const WorkspacePanel = memo(function WorkspacePanel(props: WorkspacePanelProps) {
   const { t } = useTranslation('workspace');
@@ -224,8 +225,7 @@ export const WorkspacePanel = memo(function WorkspacePanel(props: WorkspacePanel
     workspace.movePage(drag.pageId, pane);
     endDrag();
   };
-  const dragTarget: WorkspacePane | null = drag && pagePlacements[drag.pageId]
-    ? pagePlacements[drag.pageId] === 'main' ? 'side' : 'main' : null;
+  const dragTarget = drag && pagePlacements[drag.pageId] ? oppositeWorkspacePane(pagePlacements[drag.pageId]) : null;
   const dropVisible = dragTarget === 'main' ? props.mainVisible || props.visible : props.visible;
   const id = useId();
   return <div className="contents">
@@ -237,14 +237,16 @@ export const WorkspacePanel = memo(function WorkspacePanel(props: WorkspacePanel
       className="flex min-h-0 min-w-0 flex-col items-center overflow-y-auto bg-card p-6">
       <div className="my-auto w-full max-w-xs shrink-0 space-y-1">
         <p className="px-3 pb-2 text-sm text-muted-foreground">{t(launchers.length ? 'addPage' : 'noLaunchers')}</p>
-        {launchers.map((launcher) => <LauncherItem key={launcher.id} launcher={launcher} workspace={workspace} />)}
+        <WorkspaceSourcePane pane="side">
+          {launchers.map((launcher) => <LauncherItem key={launcher.id} launcher={launcher} />)}
+        </WorkspaceSourcePane>
       </div>
     </div>}
     {pages.map((page) => {
       const pane = pagePlacements[page.id];
       const visible = (pane === 'main' ? props.mainVisible : props.visible) && activePageIds[pane] === page.id;
       return <PageSlot key={page.lifetime === 'workspace' || page.retainOnSessionChange ? page.id : JSON.stringify(page.workspaceDraftId ? [page.workspaceDraftId, page.id] : [workspace.scopeKey, workspace.draftId, page.id])}
-        page={page} active={visible}
+        page={page} pane={pane} active={visible}
         style={(pane === 'main' ? props.mainStyle : props.sideStyle).body}
         tabId={tabIds.has(page.id) ? `${id}-tab-${encodeURIComponent(page.id)}` : undefined} panelId={`${id}-panel-${encodeURIComponent(page.id)}`}
         sessionIdentity={workspace.sessionIdentity ?? undefined} workspaceDraftId={page.workspaceDraftId}

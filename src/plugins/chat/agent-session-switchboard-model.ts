@@ -1,4 +1,5 @@
 import type { AgentAvatarStyle } from '@/types/subagent';
+import type { TeamRunStatus } from '@/types/team-workspace';
 import type { AgentSessionsPaneSessionEntry } from '@/plugins/chat/store/selectors';
 import { buildRuntimeEndpointKey, type SessionIdentity } from '@/types/desktop/runtime-address';
 
@@ -76,6 +77,7 @@ export interface AgentSessionSwitchboardTeamRoleInput {
 export interface AgentSessionSwitchboardTeamRunInput {
   runId: string;
   label: string;
+  status: TeamRunStatus;
   leader: AgentSessionSwitchboardTeamRoleInput | null;
   roles: readonly AgentSessionSwitchboardTeamRoleInput[];
 }

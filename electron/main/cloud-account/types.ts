@@ -400,3 +400,37 @@ export type CloudPackageLocalDownload = Readonly<{
   meteringBinding?: CloudPackageMeteringBinding;
   entitlementStatus?: string;
 }>;
+
+export type CloudFeedbackKind = 'bug' | 'feature' | 'experience';
+export type CloudFeedbackSeverity = 'blocker' | 'major' | 'minor';
+
+export type CloudFeedbackAttachment = Readonly<{
+  fileName: string;
+  body: Blob;
+}>;
+
+export type CloudFeedbackSubmission = Readonly<{
+  title: string;
+  description: string;
+  kind: CloudFeedbackKind;
+  severity: CloudFeedbackSeverity;
+  appVersion: string;
+  clientOs: string;
+  clientArch: string;
+  clientRoute: string;
+  clientLocale: string;
+  clientMeta?: JsonRecord;
+  attachments?: readonly CloudFeedbackAttachment[];
+  diagnostics?: CloudFeedbackAttachment;
+}>;
+
+export type CloudFeedbackSubmissionResult = Readonly<{
+  id: number;
+  title: string;
+  status: string;
+  kind: CloudFeedbackKind | string;
+  severity: CloudFeedbackSeverity | string;
+  attachmentCount: number;
+  hasDiagnostics: boolean;
+  createdAt: string;
+}>;

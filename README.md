@@ -111,6 +111,7 @@ Create and manage specialized subagents in a visual workspace. Built-in draft ge
 
 ### ✅ Session Task Center & Team Discussion Hub
 Plan and track persistent session tasks in `/tasks`, while Chat shows the current run's `TodoWrite` checklist as part of the same task snapshot pipeline. Agent task tools use `TaskCreate` / `TaskUpdate` / `TaskList` / `TaskGet` / `TodoWrite`; the Task Center manages only persistent tasks and keeps **Long Tasks** and **Scheduled Tasks** in one place.
+Create teams with **+** in Chat’s **Teams** sidebar tab. Teams use stacked member avatars; select a run to discuss with its agents and edit nodes, connections, and settings in the workspace run graph. YAML import/export and run controls are available there, without a separate Teams page.
 
 ### 📡 Multi-Channel Management
 Configure and monitor multiple AI channels simultaneously. Each channel operates independently, allowing you to run specialized agents for different tasks.
@@ -130,6 +131,16 @@ Environment variables for bundled search skills:
 - `TAVILY_API_KEY` for `tavily-search` (OAuth may also be supported by upstream skill runtime)
 - `find-skills` does not require API keys
 
+The optional [Marketing Workbench](apps/marketing-operations/README.md) is an independently installed app plugin for video creation, libraries, video collection, project dashboards, and activity calendars. It also monitors competitors, connected accounts, product listings, Google Trends, weather and UK outages. Project dashboards compare imported snapshots for the same posts and link to either date’s records. Project spreadsheets preserve original video numbers and score weights without replacing destination score settings. Library backups carry cited local rule versions, and competitor backups preserve targets and groups without carrying over approvals. Group comment schedules prioritize posts not yet sampled, and saved comments can be exported by page. Approved TikTok One accounts can schedule Marketplace creator sampling; eligible TikTok account owners can request their official export and choose a saved video in Studio. Confirmed TikTok Discover and Instagram Popular queries collect first-page samples, not sitewide results. Daily or weekly weather plans support multiple times and optional dates in the original time zone, with separate approval for forecasts and NWS alerts. NWS saves all active severity levels for offline browsing; older schedules must be re-enabled to use the wider scope. Google Trends supports subregions and offline import of complete result exports. The plugin uses MatchaClaw’s model and file services without depending on the reference site’s backend or login.
+
+Account reports can be imported from authorized exports or synced from local files, published Google Sheets CSV, or a private worksheet shared with a read-only service account. Imported reports show the linked script when its explicit source ID matches a restored script. Account data can sort videos by composite score with project-specific weights. Dashboards show post observations and dated audience profiles separately. Competitor targets and groups can be backed up across YouTube, Instagram, and Facebook. Scheduled analysis can include saved Facebook Page samples without fetching again. Studio can import local TikTok comment samples or preview first-page public comments on verified owned videos with separate TikTok Business authorization. The package does not include business data from the reference site.
+The activity calendar can refresh authorized sources, including Japan’s official holidays and supported announcements from Amazon, TikTok Shop, and Walmart. Each resulting event retains the original announcement and its date evidence.
+
+Project workbooks retain explicit source-script links and read-only deletion and metric repair history. Reviewed YouTube videos can be refreshed in batches of up to 256. Supported imported weather plans can run once or on an approved daily schedule, using either non-commercial Open-Meteo access or your own subscription.
+The workbench uses the light Steep design independently of the host theme. Studio, Assets, and Video collection are always available in the top navigation; other sections are grouped under More pages.
+Studio can combine reported metrics, authorized video frames, transcription and comments, and can attach a library image to a shot. Video collection supports reusable keyword groups as well as authorized account reads. The library can back up original media and restore reference-site script attachments and finished videos when the original files are explicitly matched to the script revision.
+It requires a MatchaClaw version that supports App Plugins SDK 1.7.0.
+
 ### 🔐 Secure Provider Integration
 Connect to multiple AI providers (OpenAI, Anthropic, and more) with credentials managed by the runtime-host local backend. OpenAI supports both API key and browser OAuth (Codex subscription) sign-in.
 Provider credentials and model entries are managed separately: edit provider cards for auth/base URL settings, and use the model catalog under **Settings → Models** for model IDs, `Context Window`, and `Max Tokens`.
@@ -142,6 +153,8 @@ When the managed `browser-relay` plugin is enabled, MatchaClaw also auto-install
 
 ### 🔑 License Gate & Diagnostics
 The setup wizard requires license validation before continuing. Runtime access is guarded by a license gate, and Settings now provides dedicated sections for License, Task Plugin, Diagnostics, and user avatar management.
+
+Signed-in users can use **Feedback** to send screenshots, recordings, and an optional diagnostics archive. Attachments may total up to 250 MiB, including a diagnostics archive of up to 50 MiB. Local diagnostics export is unaffected.
 
 ### 🌙 Adaptive Theming
 Light mode, dark mode, or system-synchronized themes. MatchaClaw adapts to your preferences automatically.
@@ -183,6 +196,14 @@ pnpm dev
 ```
 ### First Launch
 
+On Windows, the NSIS installation wizard keeps the **software location** and **data location** separate. Only a truly fresh installation can choose a new, empty data folder; the default is `%LOCALAPPDATA%\MatchaClaw`, so you can continue without changing it. Windows does not show an in-app data-location page on first launch.
+
+On macOS/Linux, only a truly fresh first launch shows a lightweight in-app page with the **default data location**. Use **Change location** to choose another empty folder, **Continue** to initialize storage and restart, or **Quit** (or close the page) to quit without saving a storage configuration.
+
+On all platforms, an existing `storage.json` in the fixed bootstrap directory is fully validated and reused. Invalid configuration or an unavailable data location stops setup or startup with an error instead of creating default data elsewhere. Without this configuration, existing data stays in place. Upgrades and reinstalls that retain data keep the same data root, without prompting again or migrating data; **Settings → Data location** only displays and opens the current folder(s).
+
+Silent Windows installations automatically initialize the default data location for truly fresh installs. A truly fresh Windows launch without an installer-selected location, including extracted distributions and development runs, also initializes the default location automatically.
+
 When you launch MatchaClaw for the first time, the **Setup Wizard** will guide you through:
 
 1. **License & Language** – Validate your license key and configure your preferred locale
@@ -195,6 +216,20 @@ AI providers are configured after setup in **Settings → Models / Providers**, 
 
 > Note for Moonshot (Kimi): MatchaClaw keeps Kimi web search enabled by default.  
 > When Moonshot is configured, MatchaClaw also syncs Kimi web search to the China endpoint (`https://api.moonshot.cn/v1`) in OpenClaw config.
+
+### Data Location and Offline Migration
+
+The unified layout keeps desktop app data, application service data, OpenClaw data, Matcha Agent data, and private runtime data separate under `data/`, alongside `tools/`, `cache/`, `logs/desktop/`, and `temp/`. Existing data formats are preserved. The updater's cache remains in its standard system location and can be rebuilt.
+
+Offline migration is currently **Windows only** and requires a newer installation containing the bundled migration script; the old 1.0.8 release does not support this command. Exit MatchaClaw and all related runtimes/CLIs, then run the script as the same user, without elevation. Replace the installation path below; `-DataRoot` must be an absolute local path that does not yet exist.
+
+```powershell
+& 'C:\path\to\MatchaClaw\resources\storage\migrate.ps1' -DataRoot 'D:\MatchaClawData'
+```
+
+The command copies and verifies data, updates paths in the target copy, then switches `storage.json` only after success. Data roots remain real directories; source data is neither changed nor deleted. Existing directory Junctions are copied as references, never traversed: internal targets move to the new location, external targets stay unchanged, and already-broken references are retained. Other link types remain unsupported. Failure leaves the active location unchanged; an incomplete target may remain and must not be reused.
+
+An active `memory-lancedb-pro` currently blocks migration: an installed copy may not support relocated storage, and upgrading the desktop app does not replace this optional plugin. The script neither upgrades nor disables it, and will not activate a copy that may keep reading or writing the old location.
 
 ### Proxy Settings
 

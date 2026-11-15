@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use toolchain::NativeToolchain;
 
 use crate::{
-    lifecycle::{output::StartupDiagnosticCategory, secret::Secret},
+    lifecycle::{logs::MatchaLifecycleLogBuffer, output::StartupDiagnosticCategory, secret::Secret},
     peer::{
         ConstructionError, MatchaPeer, MatchaPeerFactory, MatchaPeerInput,
         MatchaPeerLifecycleHandle, MatchaPeerSessionHandle,
@@ -24,6 +24,7 @@ pub struct MatchaAgentInstance {
 #[derive(Clone)]
 pub struct MatchaRuntimeDriver {
     lifecycle: MatchaPeerLifecycleHandle,
+    lifecycle_logs: MatchaLifecycleLogBuffer,
     pub(crate) search: crate::search::OfflineControl,
     session: MatchaPeerSessionHandle,
     channels: crate::channels::Channels,
@@ -36,6 +37,7 @@ impl MatchaRuntimeDriver {
     fn new(peer: &MatchaPeer) -> Self {
         Self {
             lifecycle: peer.lifecycle_handle(),
+            lifecycle_logs: peer.lifecycle_logs(),
             search: peer.search_control(),
             session: peer.session_handle(),
             channels: crate::channels::Channels::new(peer.native_client()),
@@ -47,6 +49,10 @@ impl MatchaRuntimeDriver {
 
     pub fn lifecycle_handle(&self) -> MatchaPeerLifecycleHandle {
         self.lifecycle.clone()
+    }
+
+    pub(crate) fn lifecycle_logs(&self) -> &MatchaLifecycleLogBuffer {
+        &self.lifecycle_logs
     }
 
     pub fn session_handle(&self) -> MatchaPeerSessionHandle {

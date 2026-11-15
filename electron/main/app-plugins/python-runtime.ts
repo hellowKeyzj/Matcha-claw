@@ -13,7 +13,7 @@ async function exists(path: string): Promise<boolean> {
 export function pluginProcessEnvironment(): NodeJS.ProcessEnv {
   const environment: NodeJS.ProcessEnv = {};
   // Runtime credentials are never a plugin capability. Model calls use the private Host callback.
-  for (const name of ['PATH', 'Path', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'LANG', 'LC_ALL', 'SSL_CERT_FILE', 'SSL_CERT_DIR']) {
+  for (const name of ['PATH', 'Path', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR', 'HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'LANG', 'LC_ALL', 'SSL_CERT_FILE', 'SSL_CERT_DIR']) {
     if (process.env[name] !== undefined) environment[name] = process.env[name];
   }
   return environment;
@@ -35,7 +35,13 @@ export async function preparePluginPython(load: PluginLoad, callbacks: AppPlugin
   await mkdir(join(load.storagePath, '.python'), { recursive: true, mode: 0o700 });
   // A failed preparation owns no running backend; never reuse a partial environment.
   await rm(environmentPath, { recursive: true, force: true });
-  const env = { ...pluginProcessEnvironment(), UV_PROJECT_ENVIRONMENT: environmentPath, UV_NO_PROGRESS: '1' };
+  const env = {
+    ...pluginProcessEnvironment(),
+    UV_CACHE_DIR: process.env.UV_CACHE_DIR,
+    UV_PYTHON_INSTALL_DIR: process.env.UV_PYTHON_INSTALL_DIR,
+    UV_PROJECT_ENVIRONMENT: environmentPath,
+    UV_NO_PROGRESS: '1',
+  };
   const run = async (args: string[]) => {
     signal.throwIfAborted();
     const owned = await AppPluginProcess.launch(uv, args, load.storagePath, env);

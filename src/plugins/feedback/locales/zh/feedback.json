@@ -1,0 +1,79 @@
+{
+  "tabTitle": "问题反馈",
+  "entry": {
+    "title": "问题反馈",
+    "ariaLabel": "打开问题反馈"
+  },
+  "kind": {
+    "bug": "问题",
+    "feature": "建议",
+    "experience": "体验"
+  },
+  "severity": {
+    "minor": "轻微",
+    "major": "影响使用",
+    "blocker": "卡死阻断"
+  },
+  "composer": {
+    "titlePlaceholder": "一句话概括问题或建议",
+    "bodyPlaceholder": "直接说说遇到了什么，也可以 Ctrl+V 粘贴截图或拖入录屏…",
+    "dropHint": "松手添加截图或录屏",
+    "addMedia": "截图/录屏",
+    "addMediaTitle": "选择图片或录屏（支持拖拽与 Ctrl+V 粘贴）",
+    "removeAttachment": "移除附件",
+    "previewAttachment": "预览附件",
+    "closePreview": "关闭预览",
+    "uploading": "上传中…"
+  },
+  "diagnostics": {
+    "toggle": "附带诊断日志",
+    "inspectAria": "查看自动收集的环境信息",
+    "snapshotTitle": "自动脱敏诊断快照",
+    "version": "应用版本",
+    "platform": "系统平台",
+    "route": "当前页面",
+    "account": "提交账号",
+    "logs": "脱敏日志",
+    "logsValue": "runtime / renderer"
+  },
+  "actions": {
+    "submit": "提交反馈",
+    "collectingDiagnostics": "收集诊断日志…",
+    "uploadingAttachments": "上传媒体证据…",
+    "submitting": "正在提交…",
+    "submitAnother": "继续提交",
+    "done": "完成"
+  },
+  "receipt": {
+    "title": "反馈已提交",
+    "withBoth": "已附带 {{count}} 个媒体证据与脱敏诊断包",
+    "withMedia": "已附带 {{count}} 个媒体证据",
+    "withDiagnostics": "已附带脱敏诊断包",
+    "plain": "已同步归档至云端队列"
+  },
+  "guest": {
+    "title": "登录 Matcha 账号以提交反馈",
+    "subtitle": "登录后会自动关联环境信息并生成可追溯编号。",
+    "signIn": "前往登录",
+    "exportLocal": "仅导出本地诊断包",
+    "exporting": "正在导出…",
+    "exported": "已导出脱敏诊断包",
+    "exportCancelled": "已取消导出",
+    "exportFailed": "导出诊断包失败"
+  },
+  "errors": {
+    "titleRequired": "请先填写一句话概要",
+    "tooManyAttachments": "最多可附带 6 个截图或录屏",
+    "unsupportedType": "仅支持 PNG/JPG/WebP/GIF 图片及 MP4/WebM/MOV 录屏",
+    "imageTooLarge": "单张图片不能超过 10 MB",
+    "videoTooLarge": "单个录屏不能超过 50 MB",
+    "totalTooLarge": "附件总大小不能超过 250 MiB",
+    "diagnosticsTooLarge": "诊断包超过 50 MiB，可取消勾选后继续提交",
+    "stageFailed": "附件准备失败，请重试",
+    "diagnosticsFailed": "诊断包收集失败，可取消勾选后继续提交",
+    "submitFailed": "提交失败，请稍后重试"
+  },
+  "toast": {
+    "pasted": "已粘贴 {{count}} 个媒体文件"
+  }
+}

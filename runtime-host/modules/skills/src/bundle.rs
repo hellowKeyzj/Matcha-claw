@@ -5,16 +5,20 @@ use std::{
 };
 
 pub const MAX_CONTENT_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_FILES_PER_BUNDLE: usize = 1024;
 
-const MAX_BUNDLES: usize = 32;
-const MAX_FILES_PER_BUNDLE: usize = 64;
-// Content and paths may expand sixfold in JSON; reserve space for envelopes.
+pub const MAX_BUNDLES: usize = 32;
 pub(crate) const MAX_JSON_BYTES: usize =
-    6 * (MAX_CONTENT_BYTES + MAX_BUNDLES * MAX_FILES_PER_BUNDLE * MAX_PATH_BYTES) + 1024 * 1024;
+    json_budget(MAX_CONTENT_BYTES + MAX_BUNDLES * MAX_FILES_PER_BUNDLE * MAX_PATH_BYTES);
 pub(crate) const MAX_PATH_BYTES: usize = 240;
 const MAX_SKILL_KEY_BYTES: usize = 96;
 const SKILL_MANIFEST: &str = "SKILL.md";
 const MANAGED_MARKER: &str = ".matchaclaw-managed";
+
+// Content and paths may expand sixfold in JSON; reserve space for envelopes.
+pub(crate) const fn json_budget(text_bytes: usize) -> usize {
+    6 * text_bytes + 1024 * 1024
+}
 
 #[derive(Clone, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,7 +29,7 @@ pub struct Bundle {
 
 impl Bundle {
     pub fn try_new(skill_key: String, files: Vec<BundleFile>) -> Result<Self, ()> {
-        let skill_key = normalize_skill_key(skill_key)?;
+        let skill_key = normalize_skill_key(&skill_key).ok_or(())?;
         validate_files(&files)?;
         Ok(Self { skill_key, files })
     }
@@ -141,10 +145,6 @@ fn validate_files(files: &[BundleFile]) -> Result<(), ()> {
     Ok(())
 }
 
-fn normalize_skill_key(value: String) -> Result<String, ()> {
-    normalize_skill_key_value(&value).ok_or(())
-}
-
 fn validate_file_path(value: &str) -> Result<(), ()> {
     if value.is_empty()
         || value.len() > MAX_PATH_BYTES
@@ -168,7 +168,7 @@ fn validate_file_path(value: &str) -> Result<(), ()> {
     Ok(())
 }
 
-fn has_valid_manifest(files: &[BundleFile]) -> bool {
+pub fn has_valid_manifest(files: &[BundleFile]) -> bool {
     let Some(manifest) = files.iter().find(|file| file.path == SKILL_MANIFEST) else {
         return false;
     };
@@ -198,7 +198,7 @@ fn nonempty_field(line: &str, field: &str) -> bool {
         .is_some_and(|value| !value.trim().trim_matches(['\'', '"']).is_empty())
 }
 
-pub(crate) fn normalize_skill_key_value(value: &str) -> Option<String> {
+pub fn normalize_skill_key(value: &str) -> Option<String> {
     let value = value.trim().to_ascii_lowercase();
     if value.is_empty()
         || value.len() > MAX_SKILL_KEY_BYTES

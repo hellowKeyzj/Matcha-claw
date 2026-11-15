@@ -8,7 +8,9 @@ use openclaw::session::events::SessionEvent;
 
 use crate::{HostEvent, RuntimeLifecycle, RuntimeState};
 
-use super::{CronExecutionId, SafeCronExecutionStatus, SafeEvent, SafeRuntimeLifecycle};
+use super::{
+    CronExecutionId, SafeCronExecutionStatus, SafeEvent, SafeOrganizationChange, SafeRuntimeLifecycle,
+};
 
 const OPENCLAW_LIFECYCLE_EVENT: &str = "openclaw.lifecycle";
 const OPENCLAW_RUNTIME_EVENT: &str = "openclaw.runtime";
@@ -61,10 +63,12 @@ pub(crate) fn project_observed(
         HostEvent::BoardResync => {
             project_accepted(observation, "board:resync", SafeEvent::BoardResync {})
         }
-        HostEvent::OrganizationChanged => project_accepted(
+        HostEvent::OrganizationChanged(change) => project_accepted(
             observation,
             "organization.changed",
-            SafeEvent::OrganizationChanged {},
+            SafeEvent::OrganizationChanged {
+                change: safe_organization_change(change),
+            },
         ),
         HostEvent::OpenClaw(event) => project_openclaw_observed(event, observation),
         HostEvent::CronExecution(event) => project_cron_execution_observed(event, observation),
@@ -220,6 +224,32 @@ fn observe_event(
         stage,
         reason: Some(reason),
     }));
+}
+
+fn safe_organization_change(change: organization::OrganizationChange) -> SafeOrganizationChange {
+    match change {
+        organization::OrganizationChange::Run {
+            team_id,
+            run_id,
+            projections,
+            idempotency_key,
+        } => SafeOrganizationChange::Run {
+            team_id: team_id.map(|id| id.as_str().to_owned()),
+            run_id: run_id.as_str().to_owned(),
+            projections,
+            idempotency_key: idempotency_key.map(|key| key.as_str().to_owned()),
+        },
+        organization::OrganizationChange::Team {
+            team_id,
+            list,
+            snapshot,
+        } => SafeOrganizationChange::Team {
+            team_id: team_id.as_str().to_owned(),
+            list,
+            snapshot,
+        },
+        organization::OrganizationChange::Resync => SafeOrganizationChange::Resync {},
+    }
 }
 
 fn safe_runtime_lifecycle(lifecycle: RuntimeLifecycle) -> SafeRuntimeLifecycle {

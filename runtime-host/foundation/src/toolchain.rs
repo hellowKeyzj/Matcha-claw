@@ -268,7 +268,7 @@ fn is_file(path: &Path) -> bool {
 }
 
 fn toolchain_environment() -> Vec<(OsString, OsString)> {
-    const KEYS: [&str; 10] = [
+    const KEYS: [&str; 13] = [
         "PATH",
         "HOME",
         "USERPROFILE",
@@ -278,6 +278,9 @@ fn toolchain_environment() -> Vec<(OsString, OsString)> {
         "APPDATA",
         "TEMP",
         "TMP",
+        "TMPDIR",
+        "UV_CACHE_DIR",
+        "UV_PYTHON_INSTALL_DIR",
         "XDG_CACHE_HOME",
     ];
     let mut environment = KEYS

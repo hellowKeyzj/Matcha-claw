@@ -28,6 +28,8 @@ export const SHELL_INVOKE_CHANNELS = [
   'app:version',
   'app:name',
   'app:platform',
+  'app:storage-status',
+  'app:open-storage-directory',
   'app:graphics-status',
   'app:set-graphics-acceleration',
   'window:minimize',

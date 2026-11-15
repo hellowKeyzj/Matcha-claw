@@ -20,6 +20,7 @@ pub mod search;
 pub mod sealed;
 pub mod session;
 pub mod skill;
+pub mod storage;
 pub mod task;
 pub mod team;
 pub mod tool;

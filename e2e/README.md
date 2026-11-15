@@ -72,7 +72,7 @@ pnpm --dir e2e test src/scenarios/licensed/world-storage.spec.ts
 ## 真实运行前提
 
 - 安装根 Electron 与原生依赖，并按原项目脚本准备 Bun、Git Bash、OpenClaw、Matcha CLI、Rust Host 和 App Server；`build:vite:e2e` 只构建桌面代码，不替代 native 构建。系统 PATH 须有现成的 Python 3.12，确保隔离环境的 `uv python find 3.12` 成功，避免应用自身的工具链准备触发下载安装。
-- 复用现有 `vite.config.ts` 的 E2E mode，输出到 `e2e/.cache/app/`，不覆盖日常 `dist/`、`dist-electron/`。构建脚本保留生产 Main/preload 的 CommonJS 包边界，避免继承 E2E 工程的 ESM 类型。默认缓存构建的运行时工作目录仍为仓库根。`E2E_MAIN` 指定其他 `dist-electron/main/index.js` 时，须提供包含桌面与 native 工件的完整应用工程根；Main、preload、Renderer、工具预检和启动 cwd 绑定同一工程根，不再混用仓库 native。专用 Profile 仍固定在本仓库；回执记录实际 cwd/Renderer URL 与启动前四工件路径/hash。两种模式均通过该页面的公开 IPC 读取安全许可回执，证明 preload 桥实际可用；不依赖 Electron 未承诺的 preload getter，也不把磁盘身份当作进程加载或 Host ready 证明。
+- 复用现有 `vite.config.ts` 的 E2E mode，输出到 `e2e/.cache/app/`，不覆盖日常 `dist/`、`dist-electron/`。构建脚本保留生产 Main/preload 的 CommonJS 包边界与应用清单的 name/version/main，避免继承 E2E 工程的 ESM 类型；Electron以该应用目录启动，运行中的应用路径、名称和版本须与清单一致。默认缓存构建的运行时工作目录仍为仓库根。`E2E_MAIN` 指定其他 `dist-electron/main/index.js` 时，须提供包含桌面与 native 工件的完整应用工程根；Main、preload、Renderer、工具预检和启动 cwd 绑定同一工程根，不再混用仓库 native。专用 Profile 仍固定在本仓库；回执记录实际 cwd/Renderer URL 与启动前四工件路径/hash。两种模式均通过该页面的公开 IPC 读取安全许可回执，证明 preload 桥实际可用；不依赖 Electron 未承诺的 preload getter，也不把磁盘身份当作进程加载或 Host ready 证明。
 - 按上述模式选择专用 Profile；场景共用它和同一应用，不读取日常真实账号、授权或模型密钥。`licensed` 复用专用 Profile 的原生授权，`unlicensed` 验证未授权门禁，不添加 E2E 放行旁路。
 - 单 worker、禁止并行、无重试、首次失败停止，避免 Playwright 更换 worker 后悄悄启动另一应用。场景应声明起点并恢复自己修改的 UI 状态，不清空共享 Profile。
 - Serenity 的 Browser fixture 通过本次 Electron 的随机 loopback DevTools 端点连接同一应用；不是另启 Chromium，也不连接日常应用。Actor 借用 Electron，不拥有关闭权。

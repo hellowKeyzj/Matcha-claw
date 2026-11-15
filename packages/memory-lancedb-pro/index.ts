@@ -4,7 +4,6 @@
  */
 
 import type { MemoryPluginApi as OpenClawPluginApi } from "./src/plugin-api.js";
-import { homedir } from "node:os";
 import { join, dirname, basename, win32 as winPath } from "node:path";
 import { readFile, readdir, writeFile, mkdir, appendFile, stat } from "node:fs/promises";
 import { readFileSync } from "node:fs";
@@ -61,7 +60,7 @@ import { buildReflectionMappedMetadata } from "./src/reflection-mapped-metadata.
 import { createMemoryCLI } from "./cli.js";
 import { isNoise } from "./src/noise-filter.js";
 import { normalizeAutoCaptureText } from "./src/auto-capture-cleanup.js";
-import { readPluginPackageVersion } from "./src/runtime-paths.js";
+import { getManagedMemoryOauthPath, readPluginPackageVersion, resolveOpenClawStateDir } from "./src/runtime-paths.js";
 
 // Import smart extraction & lifecycle components
 import { SmartExtractor, createExtractionRateLimiter } from "./src/smart-extractor.js";
@@ -286,24 +285,21 @@ type ReflectionInjectMode = "inheritance-only" | "inheritance+derived";
 // Default Configuration
 // ============================================================================
 
-function getDefaultDbPath(): string {
-  const home = homedir();
-  return join(home, ".openclaw", "memory", "lancedb-pro");
+function getDefaultDbPath(api?: OpenClawPluginApi): string {
+  return join(resolveOpenClawStateDir(api), "memory", "lancedb-pro");
 }
 
-function getDefaultWorkspaceDir(): string {
-  const home = homedir();
-  return join(home, ".openclaw", "workspace");
+function getDefaultWorkspaceDir(api?: OpenClawPluginApi): string {
+  return join(resolveOpenClawStateDir(api), "workspace");
 }
 
-function getDefaultMdMirrorDir(): string {
-  const home = homedir();
-  return join(home, ".openclaw", "memory", "md-mirror");
+function getDefaultMdMirrorDir(api?: OpenClawPluginApi): string {
+  return join(resolveOpenClawStateDir(api), "memory", "md-mirror");
 }
 
-function resolveWorkspaceDirFromContext(context: Record<string, unknown> | undefined): string {
+function resolveWorkspaceDirFromContext(context: Record<string, unknown> | undefined, api: OpenClawPluginApi): string {
   const runtimePath = typeof context?.workspaceDir === "string" ? context.workspaceDir.trim() : "";
-  return runtimePath || getDefaultWorkspaceDir();
+  return runtimePath || getDefaultWorkspaceDir(api);
 }
 
 function resolveEnvVars(value: string): string {
@@ -396,7 +392,7 @@ function createConfiguredLlmClient(
       ? resolveEnvVars(config.llm.baseURL)
       : config.embedding.baseURL;
   const llmOauthPath = llmAuth === "oauth"
-    ? resolveOptionalPathWithEnv(api, config.llm?.oauthPath, ".memory-lancedb-pro/oauth.json")
+    ? resolveOptionalPathWithEnv(api, config.llm?.oauthPath?.trim() || getManagedMemoryOauthPath(), ".memory-lancedb-pro/oauth.json")
     : undefined;
   const llmOauthProvider = llmAuth === "oauth" ? config.llm?.oauthProvider : undefined;
 
@@ -1803,11 +1799,10 @@ function resolveAgentWorkspaceMap(api: OpenClawPluginApi): AgentWorkspaceMap {
     }
   }
 
-  // Fallback: read from openclaw.json (respect OPENCLAW_HOME if set)
+  // Fallback: read from the selected native OpenClaw config.
   if (Object.keys(map).length === 0) {
     try {
-      const openclawHome = process.env.OPENCLAW_HOME || join(homedir(), ".openclaw");
-      const configPath = join(openclawHome, "openclaw.json");
+      const configPath = api.resolvePath(process.env.OPENCLAW_CONFIG_PATH?.trim() || join(resolveOpenClawStateDir(api), "openclaw.json"));
       const raw = readFileSync(configPath, "utf8");
       const parsed = JSON.parse(raw);
       const list = parsed?.agents?.list;
@@ -1833,7 +1828,7 @@ function createMdMirrorWriter(
   if (config.mdMirror?.enabled !== true) return null;
 
   const fallbackDir = api.resolvePath(
-    config.mdMirror.dir ?? getDefaultMdMirrorDir(),
+    config.mdMirror.dir ?? getDefaultMdMirrorDir(api),
   );
   const workspaceMap = resolveAgentWorkspaceMap(api);
 
@@ -2024,7 +2019,7 @@ let _singletonState: PluginSingletonState | null = null;
 
 function _initPluginState(api: OpenClawPluginApi): PluginSingletonState {
   const config = parsePluginConfig(api.pluginConfig);
-  let resolvedDbPath = normalizeStoragePath(api.resolvePath(config.dbPath || getDefaultDbPath()));
+  let resolvedDbPath = normalizeStoragePath(api.resolvePath(config.dbPath || getDefaultDbPath(api)));
 
   const vectorDim = getEffectiveVectorDimensions(
     config.embedding.model,
@@ -2626,7 +2621,7 @@ const memoryLanceDBProPlugin = {
         scopeManager,
         embedder,
         agentId: undefined, // Will be determined at runtime from context
-        workspaceDir: getDefaultWorkspaceDir(),
+        workspaceDir: getDefaultWorkspaceDir(api),
         mdMirror,
         workspaceBoundary: config.workspaceBoundary,
         selfImprovementMaxEntries: config.selfImprovement?.maxEntries,
@@ -3729,7 +3724,7 @@ const memoryLanceDBProPlugin = {
 
         if (_dedupHookEvent("bootstrap", event)) return;
         try {
-          const workspaceDir = resolveWorkspaceDirFromContext(context);
+          const workspaceDir = resolveWorkspaceDirFromContext(context, api);
 
           if (config.selfImprovement?.ensureLearningFiles !== false) {
             await ensureSelfImprovementLearningFiles(workspaceDir);
@@ -4090,7 +4085,7 @@ const memoryLanceDBProPlugin = {
         let reflectionRan = false;
         try {
           pruneReflectionSessionState();
-          const workspaceDir = resolveWorkspaceDirFromContext(context);
+          const workspaceDir = resolveWorkspaceDirFromContext(context, api);
           if (!cfg) {
             api.logger.warn(`memory-reflection: command:${action} missing cfg in hook context; skip reflection`);
             return;

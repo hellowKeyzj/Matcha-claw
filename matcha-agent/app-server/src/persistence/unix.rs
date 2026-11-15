@@ -13,6 +13,13 @@ use std::{
 use super::Failure;
 
 pub(super) fn write_path(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    write_path_with(path, |output| output.write_all(bytes))
+}
+
+pub(super) fn write_path_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), Failure> {
     let name = path
         .file_name()
         .ok_or_else(|| Failure::io("path", io::ErrorKind::InvalidInput.into()))?;
@@ -25,10 +32,18 @@ pub(super) fn write_path(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
         .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
         .open(parent)
         .map_err(|error| Failure::io("directory_open", error))?;
-    write_at(&directory, name, bytes)
+    write_at_with(&directory, name, write)
 }
 
 pub(super) fn write_at(directory: &File, name: &OsStr, bytes: &[u8]) -> Result<(), Failure> {
+    write_at_with(directory, name, |output| output.write_all(bytes))
+}
+
+fn write_at_with(
+    directory: &File,
+    name: &OsStr,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), Failure> {
     let name = component(name)?;
     if !directory
         .metadata()
@@ -76,9 +91,7 @@ pub(super) fn write_at(directory: &File, name: &OsStr, bytes: &[u8]) -> Result<(
     // SAFETY: openat returned a new, owned file descriptor.
     let mut output = unsafe { File::from_raw_fd(descriptor) };
     let result = (|| {
-        output
-            .write_all(bytes)
-            .map_err(|error| Failure::io("write", error))?;
+        write(&mut output).map_err(|error| Failure::io("write", error))?;
         output
             .flush()
             .map_err(|error| Failure::io("flush", error))?;

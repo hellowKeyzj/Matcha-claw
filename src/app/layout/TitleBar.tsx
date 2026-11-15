@@ -5,16 +5,17 @@
  * Linux: use native title bar for better IME compatibility.
  */
 import { useState, useEffect } from 'react';
-import { Minus, Square, X, Copy, Settings, PanelLeft } from 'lucide-react';
-import { useNavigate } from 'react-router-dom';
+import { Minus, Square, X, Copy, Settings, PanelLeft, MessageSquareWarning } from 'lucide-react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import logoPng from '@/assets/logo.png';
 import { invokeIpc } from '@/lib/api-client';
 import { preloadApplicationPath } from '@/app/navigation';
 import { usePluginHost } from '@/plugin-host/react';
-import { useLayoutStore } from './store';
+import { selectChatWorkspaceLayout, useLayoutStore } from './store';
 import { useLocalLicenseLocked } from '@/plugins/account/stores/license';
 import { buildSettingsSectionLink } from '@/plugins/settings/sections';
+import { openFeedbackWorkspace } from '@/plugins/feedback/open';
 
 export function TitleBar() {
   const platform = window.electron?.platform;
@@ -30,15 +31,15 @@ export function TitleBar() {
 }
 
 function SidebarToggleButton() {
-  const sidebarVisible = useLayoutStore((state) => state.sidebarVisible);
-  const setSidebarVisible = useLayoutStore((state) => state.setSidebarVisible);
+  const sidebarVisible = useLayoutStore((state) => selectChatWorkspaceLayout(state).sidebarOccupiedWidth > 0);
+  const toggleSidebar = useLayoutStore((state) => state.toggleSidebar);
   const { t } = useTranslation();
   const label = sidebarVisible ? t('sidebar.collapseMenu') : t('sidebar.expandMenu');
 
   return (
     <button
       type="button"
-      onClick={() => setSidebarVisible(!sidebarVisible)}
+      onClick={toggleSidebar}
       className="flex h-7 w-7 items-center justify-center rounded-[10px] text-[hsl(var(--shell-icon))] transition-[background-color,color] hover:bg-[hsl(var(--shell-surface-hover))] hover:text-[hsl(var(--shell-icon-active))] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
       title={label}
       aria-label={label}
@@ -78,11 +79,35 @@ function SettingsButton() {
   );
 }
 
+function FeedbackButton() {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const { t } = useTranslation('feedback');
+  const licenseLocked = useLocalLicenseLocked();
+
+  if (licenseLocked) {
+    return null;
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => openFeedbackWorkspace(navigate, location.pathname)}
+      className="flex h-full w-10 items-center justify-center rounded-[10px] text-[hsl(var(--shell-icon))] transition-[background-color,color] hover:bg-[hsl(var(--shell-surface-hover))] hover:text-[hsl(var(--shell-icon-active))] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      title={t('entry.title')}
+      aria-label={t('entry.ariaLabel')}
+    >
+      <MessageSquareWarning aria-hidden="true" className="h-[17px] w-[17px]" />
+    </button>
+  );
+}
+
 function MacTitleBar() {
   return (
     <div className="drag-region flex h-12 shrink-0 items-center justify-end border-b bg-[hsl(var(--shell-surface))] px-3 [border-color:hsl(var(--shell-border))]">
       <div className="no-drag flex h-full">
         <SidebarToggleButton />
+        <FeedbackButton />
         <SettingsButton />
       </div>
     </div>
@@ -126,6 +151,7 @@ function WindowsTitleBar() {
       </div>
 
       <div className="no-drag flex h-full">
+        <FeedbackButton />
         <SettingsButton />
         <button
           onClick={handleMinimize}

@@ -11,7 +11,7 @@ use crate::{
 };
 
 use super::{
-    Failure, Kind, MAX_DURATION, Output, Protocol, Request, ark, dashscope, google, openai,
+    Failure, Kind, MAX_DURATION, Output, Protocol, Request, ark, dashscope, google, kling, openai,
     openrouter,
 };
 
@@ -27,6 +27,8 @@ pub enum VideoTaskKind {
     DashScopeVideo,
     #[serde(rename = "ark-video")]
     ArkVideo,
+    #[serde(rename = "kling-video")]
+    KlingVideo,
 }
 
 impl VideoTaskKind {
@@ -37,6 +39,7 @@ impl VideoTaskKind {
             Self::OpenRouterVideo => Protocol::OpenRouter,
             Self::DashScopeVideo => Protocol::DashScope,
             Self::ArkVideo => Protocol::Ark,
+            Self::KlingVideo => Protocol::Kling,
         }
     }
 }
@@ -108,6 +111,7 @@ impl Protocol {
             Self::OpenRouter => VideoTaskKind::OpenRouterVideo,
             Self::DashScope => VideoTaskKind::DashScopeVideo,
             Self::Ark => VideoTaskKind::ArkVideo,
+            Self::Kling => VideoTaskKind::KlingVideo,
         }
     }
 
@@ -118,6 +122,7 @@ impl Protocol {
             Self::OpenRouter => openrouter::is_remote_id(id),
             Self::DashScope => dashscope::is_remote_id(id),
             Self::Ark => ark::is_remote_id(id),
+            Self::Kling => kling::is_remote_id(id),
         }
     }
 
@@ -140,9 +145,18 @@ impl Protocol {
                 openrouter::submit_video(client, endpoint, credential, model, request).await
             }
             Self::DashScope => {
-                dashscope::submit_video(client, endpoint, credential, model, request).await
+                dashscope::submit_video(
+                    client,
+                    endpoint,
+                    credential,
+                    model,
+                    request,
+                    self.endpoint_validates_options(endpoint),
+                )
+                .await
             }
             Self::Ark => ark::submit_video(client, endpoint, credential, model, request).await,
+            Self::Kling => kling::submit_video(client, endpoint, credential, model, request).await,
         }
     }
 
@@ -159,6 +173,7 @@ impl Protocol {
             Self::OpenRouter => openrouter::query_video(client, endpoint, credential, id).await,
             Self::DashScope => dashscope::query_video(client, endpoint, credential, id).await,
             Self::Ark => ark::query_video(client, endpoint, credential, id).await,
+            Self::Kling => kling::query_video(client, endpoint, credential, id).await,
         }
     }
 
@@ -175,6 +190,7 @@ impl Protocol {
             Self::OpenRouter => openrouter::collect_video(client, endpoint, credential, id).await,
             Self::DashScope => dashscope::collect_video(client, endpoint, credential, id).await,
             Self::Ark => ark::collect_video(client, endpoint, credential, id).await,
+            Self::Kling => kling::collect_video(client, endpoint, credential, id).await,
         }
     }
 }
@@ -200,8 +216,12 @@ pub(crate) async fn submit_video(
         request.selection_id.as_deref(),
     )?;
     let protocol = super::protocol(account)?;
-    protocol.validate(model, &request)?;
     let endpoint = super::endpoint(account, protocol)?;
+    protocol.validate(
+        model,
+        &request,
+        protocol.endpoint_validates_options(&endpoint),
+    )?;
     let client = client.ok_or(Failure::ProviderUnavailable)?;
     let execution = async {
         let credential = super::credential(account, resolver).await?;

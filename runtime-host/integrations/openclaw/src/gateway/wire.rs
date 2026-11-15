@@ -11,7 +11,7 @@ pub(crate) mod search;
 pub(crate) mod team;
 
 pub use cron::{
-    CronDeliveryView, CronJob, CronJobCreate, CronJobPatch, CronJobState, CronJobUpdate, CronJobs,
+    CronDeliveryView, CronJob, CronJobCreate, CronJobPatch, CronJobState, CronJobs,
     CronRemoved, CronRunHistoryEntry, CronRunHistoryPage, CronRunLog, CronRunLogEntry,
     CronRunReceipt, CronRunStatus, CronSchedule, CronScheduleView, CronSessionTarget, CronWakeMode,
     add_request, decode_add, decode_list, decode_remove, decode_run, decode_runs, decode_runs_page,
@@ -682,6 +682,11 @@ pub(crate) fn rpc_request(
     })
 }
 
+pub(crate) struct PluginConsent {
+    plugin_id: String,
+    review_token: String,
+}
+
 pub struct GatewayError {
     pub(crate) retryable: Option<bool>,
     pub(crate) startup_sidecars: bool,
@@ -690,6 +695,7 @@ pub struct GatewayError {
     pub(crate) browser_act_code: Option<&'static str>,
     pub(crate) board_error_reason: Option<&'static str>,
     pub(crate) artifact_error_type: Option<&'static str>,
+    pub(crate) plugin_consent: Option<PluginConsent>,
     pub(crate) code: String,
     pub(crate) message: String,
     #[cfg(test)]
@@ -717,6 +723,11 @@ impl GatewayError {
 
     pub(crate) fn board_error_reason(&self) -> Option<&'static str> {
         self.board_error_reason
+    }
+
+    pub(crate) fn plugin_consent_token(&self, plugin_id: &str) -> Option<&str> {
+        let consent = self.plugin_consent.as_ref()?;
+        (consent.plugin_id == plugin_id).then_some(consent.review_token.as_str())
     }
 
     pub(crate) const fn retryable(&self) -> Option<bool> {
@@ -843,6 +854,7 @@ impl fmt::Debug for HelloOk {
 pub struct GatewayServer {
     pub version: String,
     pub connection_id: String,
+    pub(crate) boot_id: Option<String>,
 }
 
 impl fmt::Debug for GatewayServer {
@@ -1396,7 +1408,46 @@ impl ErrorWire {
         valid_string(&self.code) && valid_string(&self.message)
     }
 
+    fn plugin_consent(&self) -> Option<PluginConsent> {
+        if self.code != "INVALID_REQUEST" {
+            return None;
+        }
+        let details = self.details.as_ref()?.as_object()?;
+        let non_empty_string = |value: &Value| value.as_str().is_some_and(valid_string);
+        if details.get("capabilityConsentCode")?.as_str()? != "PLUGIN_CAPABILITY_CONSENT_REQUIRED"
+            || details.keys().any(|key| {
+                !matches!(key.as_str(), "capabilityConsentCode" | "pluginId" | "reviewToken" | "widened" | "acceptedAt")
+            })
+            || !details.get("acceptedAt").is_none_or(non_empty_string)
+        {
+            return None;
+        }
+        let plugin_id = details.get("pluginId")?.as_str()?;
+        let review_token = details.get("reviewToken")?.as_str()?;
+        if plugin_id.is_empty()
+            || review_token.len() != 64
+            || !review_token.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
+        }
+        if let Some(widened) = details.get("widened") {
+            for (group, items) in widened.as_object()? {
+                if !matches!(group.as_str(),
+                    "channels" | "providers" | "tools" | "contracts" | "hooks" | "mcpServers"
+                    | "cliCommands" | "cliBackends" | "skills" | "dangerousConfigFlags"
+                ) || !items.as_array()?.iter().all(non_empty_string) {
+                    return None;
+                }
+            }
+        }
+        Some(PluginConsent {
+            plugin_id: plugin_id.to_owned(),
+            review_token: review_token.to_owned(),
+        })
+    }
+
     fn into_public(self) -> GatewayError {
+        let plugin_consent = self.plugin_consent();
         let Self {
             code,
             message,
@@ -1456,6 +1507,7 @@ impl ErrorWire {
             browser_act_code,
             board_error_reason,
             artifact_error_type,
+            plugin_consent,
             code,
             message,
             #[cfg(test)]
@@ -1509,6 +1561,7 @@ impl HelloWire {
             server: GatewayServer {
                 version: self.server.version,
                 connection_id: self.server.conn_id,
+                boot_id: self.server.boot_id,
             },
             features: GatewayFeatures {
                 methods: self.features.methods,

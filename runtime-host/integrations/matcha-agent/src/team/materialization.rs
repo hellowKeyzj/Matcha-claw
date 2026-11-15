@@ -99,29 +99,45 @@ fn block_range(content: &str, owner: &str) -> Result<Option<std::ops::Range<usiz
     let ends = content.match_indices(&end).collect::<Vec<_>>();
     match (begins.as_slice(), ends.as_slice()) {
         ([], []) => Ok(None),
-        ([(start, _)], [(finish, _)]) if start < finish => Ok(Some(*start..*finish + end.len())),
+        ([(start, _)], [(finish, _)])
+            if start < finish
+                && !content[*start + begin.len()..*finish].contains("<!-- matcha-team:") =>
+        {
+            Ok(Some(*start..*finish + end.len()))
+        }
         _ => Err(Reason::InvalidTeamRunBlocks),
     }
 }
 
-pub(super) fn strip_blocks(content: &str) -> Result<String, Reason> {
+pub(super) fn strip_blocks(content: &str, managed_owner: Option<&str>) -> String {
     let mut remaining = content;
     let mut output = String::new();
     while let Some(start) = remaining.find("<!-- matcha-team:") {
-        output.push_str(&remaining[..start]);
-        let header_end = remaining[start..]
-            .find(":begin -->")
-            .ok_or(Reason::InvalidTeamRunBlocks)?
-            + start;
-        let owner = &remaining[start + "<!-- matcha-team:".len()..header_end];
-        let range = block_range(remaining, owner)?.ok_or(Reason::InvalidTeamRunBlocks)?;
-        if range.start != start {
-            return Err(Reason::InvalidTeamRunBlocks);
+        let header = &remaining[start + "<!-- matcha-team:".len()..];
+        let Some(header_end) = header.find(":begin -->") else {
+            return content.to_owned();
+        };
+        let owner = &header[..header_end];
+        if !owner.strip_prefix("team-agent:").is_some_and(|hash| {
+            hash.len() == 64
+                && hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }) {
+            return content.to_owned();
         }
-        remaining = &remaining[range.end..];
+        let Ok(Some(range)) = block_range(content, owner) else {
+            return content.to_owned();
+        };
+        let end = range.end - (content.len() - remaining.len());
+        output.push_str(&remaining[..start]);
+        if managed_owner == Some(owner) {
+            output.push_str(&remaining[start..end]);
+        }
+        remaining = &remaining[end..];
     }
     output.push_str(remaining);
-    Ok(output)
+    output
 }
 
 async fn apply_block(
@@ -153,10 +169,16 @@ async fn remove_block(
 ) -> Result<(), Reason> {
     let file = profiles::file(client, id, "AGENTS.md", cancellation).await?;
     let mut content = file.content.clone().unwrap_or_default();
-    let Some(range) = block_range(&content, owner)? else {
+    let Ok(Some(range)) = block_range(&content, owner) else {
         return Ok(());
     };
-    if read_only || content[range.clone()] != block(owner, Some(markdown))? {
+    let Ok(expected) = block(owner, Some(markdown)) else {
+        return Ok(());
+    };
+    if content[range.clone()] != expected {
+        return Ok(());
+    }
+    if read_only {
         return Err(Reason::NativeReadbackMismatch);
     }
     content.replace_range(range, "");
@@ -202,7 +224,7 @@ async fn verify_role(
         }
         _ => {}
     }
-    if ownership == RoleMaterializationOwnership::Managed || role.agents_markdown().is_some() {
+    if ownership == RoleMaterializationOwnership::Managed {
         let file = profiles::file(client, &id, "AGENTS.md", cancellation).await?;
         let content = file.content.as_deref().unwrap_or("");
         let expected = block(&owner, role.agents_markdown())?;
@@ -220,6 +242,7 @@ async fn verify_role(
         NativeWorkspaceReceipt::try_new(agent.paths.workspace)
             .map_err(|_| Reason::WorkspaceMissing)?,
     );
+    // External legacy markdown remains immutable request identity, not a native file requirement.
     if let Some(markdown) = role.agents_markdown() {
         receipt = receipt.with_agents_markdown(markdown);
     }
@@ -305,7 +328,7 @@ pub(super) async fn materialize(
             return rejected(reason);
         }
     };
-    // Check all External tools, skills and owned-block conflicts before any native mutation.
+    // Check External tool/skill availability and Managed instructions before any native mutation.
     for role in request.intent().agents() {
         let expected_tools = match tools(role) {
             Ok(tools) => tools,
@@ -319,21 +342,23 @@ pub(super) async fn materialize(
                 return rejected(reason);
             }
         };
-        if let Err(reason) = block(
-            &owner(
-                request.intent().endpoint().as_str(),
-                request.intent().team().as_str(),
-                role.role().as_str(),
-            ),
-            role.agents_markdown(),
-        ) {
-            report(
-                observer.as_ref(),
-                TeamCreationStage::ConfiguringTeam,
-                reason,
-            )
-            .await;
-            return rejected(reason);
+        if matches!(role.agent(), RoleMaterializationAgent::Managed { .. }) {
+            if let Err(reason) = block(
+                &owner(
+                    request.intent().endpoint().as_str(),
+                    request.intent().team().as_str(),
+                    role.role().as_str(),
+                ),
+                role.agents_markdown(),
+            ) {
+                report(
+                    observer.as_ref(),
+                    TeamCreationStage::ConfiguringTeam,
+                    reason,
+                )
+                .await;
+                return rejected(reason);
+            }
         }
         if let RoleMaterializationAgent::External { agent: id } = role.agent() {
             let check = async {
@@ -343,21 +368,6 @@ pub(super) async fn materialize(
                 }
                 skills::verify(&client, id.as_str(), role.skills(), &sources, &cancellation)
                     .await?;
-                if let Some(markdown) = role.agents_markdown() {
-                    let owner = owner(
-                        request.intent().endpoint().as_str(),
-                        request.intent().team().as_str(),
-                        role.role().as_str(),
-                    );
-                    let file =
-                        profiles::file(&client, id.as_str(), "AGENTS.md", &cancellation).await?;
-                    let content = file.content.as_deref().unwrap_or("");
-                    let expected = block(&owner, Some(markdown))?;
-                    if block_range(content, &owner)?.is_some_and(|range| content[range] != expected)
-                    {
-                        return Err(Reason::NativeReadbackMismatch);
-                    }
-                }
                 Ok(())
             }
             .await;
@@ -369,32 +379,6 @@ pub(super) async fn materialize(
     }
     for role in request.intent().agents() {
         let RoleMaterializationAgent::Managed { name } = role.agent() else {
-            if let (RoleMaterializationAgent::External { agent }, Some(markdown)) =
-                (role.agent(), role.agents_markdown())
-            {
-                let owner = owner(
-                    request.intent().endpoint().as_str(),
-                    request.intent().team().as_str(),
-                    role.role().as_str(),
-                );
-                if let Err(reason) = apply_block(
-                    &client,
-                    agent.as_str(),
-                    &owner,
-                    Some(markdown),
-                    &cancellation,
-                )
-                .await
-                {
-                    report(
-                        observer.as_ref(),
-                        TeamCreationStage::ConfiguringTeam,
-                        reason,
-                    )
-                    .await;
-                    return Outcome::OutcomeUnknown;
-                }
-            }
             continue;
         };
         let owner = owner(

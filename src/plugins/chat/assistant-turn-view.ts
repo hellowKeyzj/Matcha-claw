@@ -4,6 +4,8 @@ import { createAttachedMediaMatcher } from '@/plugins/message-rendering/md-link'
 import type { ToolSlot } from '@/plugins/message-rendering/tool-groups';
 import type { SessionAssistantTurnSegment } from '@/types/session/tool-card';
 import { isCoveredToolOnlyItem } from './tool-group-plan';
+import { presentMessageTagChunks, type MessageTagView } from '@/plugins/message-rendering/message-tags';
+import type { MessageTagEnvironment } from '@/plugins/message-rendering/message-tag-environment';
 
 type MarkdownFenceState = { marker: '`' | '~'; length: number } | null;
 
@@ -44,6 +46,7 @@ export function buildAssistantTurnView(
   showThinking: boolean,
   formatText: (text: string) => string,
   toolSlots?: ReadonlyMap<string, ToolSlot>,
+  tagEnvironment?: MessageTagEnvironment,
 ) {
   const seen = new Set<string>();
   const attachedFiles: AttachedFileMeta[] = [];
@@ -61,14 +64,34 @@ export function buildAssistantTurnView(
   const attached = createAttachedMediaMatcher(attachedFiles);
   const segments: SessionAssistantTurnSegment[] = [];
   const messageRenderTextByKey = new Map<string, string>();
+  const fenceBefore = new Map<string, MarkdownFenceState>();
   let fenceState: MarkdownFenceState = null;
+  const chunks = mediaSegments.flatMap((segment) => {
+    if (segment.kind !== 'message') return [];
+    fenceBefore.set(segment.key, fenceState);
+    fenceState = advanceMarkdownFenceState(segment.text, fenceState);
+    return [{ key: segment.key, text: segment.text, complete: !segment.largeText || segment.largeText.loadedBytes === segment.largeText.totalBytes }];
+  });
+  const context = { ...tagEnvironment?.context, role: 'assistant' as const };
+  const renderers = tagEnvironment?.renderers ?? [];
+  const formatView = (view: MessageTagView, key: string): MessageTagView => {
+    const parts = view.parts.map((part) => part.kind === 'text'
+      ? { ...part, text: formatText(removeLeadingFenceClose(part.text, fenceBefore.get(key) ?? null)) } : part);
+    const text = parts.map((part) => part.kind === 'text' ? part.text : part.block.presentation.text).join('');
+    return { ...view, parts, text, visible: !!text.trim() || parts.some((part) => part.kind === 'tag' && !!part.block.renderer.component) };
+  };
+  const tagViews = new Map([...presentMessageTagChunks(chunks, renderers, context, item.status === 'streaming' || item.status === 'waiting_tool')]
+    .map(([key, view]) => [key, formatView(view, key)]));
+  const projectMessageText = (key: string, raw: string, complete: boolean): MessageTagView => {
+    const next = chunks.map((chunk) => chunk.key === key ? { key, text: raw, complete } : chunk);
+    return formatView(presentMessageTagChunks(next, renderers, context, item.status === 'streaming' || item.status === 'waiting_tool').get(key)!, key);
+  };
   for (const segment of mediaSegments) {
     switch (segment.kind) {
       case 'message': {
-        const text = formatText(removeLeadingFenceClose(segment.text, fenceState));
-        messageRenderTextByKey.set(segment.key, text);
-        fenceState = advanceMarkdownFenceState(segment.text, fenceState);
-        if (segment.largeText || text.trim()) segments.push({ ...segment, text });
+        const view = tagViews.get(segment.key)!;
+        messageRenderTextByKey.set(segment.key, view.text);
+        if (segment.largeText || view.visible) segments.push(segment);
         break;
       }
       case 'thinking':
@@ -93,6 +116,7 @@ export function buildAssistantTurnView(
   const active = item.status === 'streaming' || item.status === 'waiting_tool';
   const pendingMode = !segments.length && !isCoveredToolOnlyItem(item, toolSlots) && active
     ? (item.pendingState ?? (item.status === 'waiting_tool' ? 'activity' : 'typing')) : null;
-  return { segments, attachedFiles, messageRenderTextByKey, pendingMode,
-    plainText: formatText(item.text.trim()), visible: segments.length > 0 || !!pendingMode };
+  return { segments, attachedFiles, messageRenderTextByKey, tagViews, projectMessageText, pendingMode,
+    plainText: chunks.length ? chunks.map((chunk) => tagViews.get(chunk.key)!.text).join('') : formatText(item.text.trim()),
+    visible: segments.length > 0 || !!pendingMode };
 }

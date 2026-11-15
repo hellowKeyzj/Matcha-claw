@@ -41,6 +41,85 @@ importers:
       '@buape/carbon':
         specifier: 0.16.0
         version: 0.16.0(@emnapi/core@1.10.0)(@emnapi/runtime@1.10.0)(ffmpeg-static@5.3.0)
+      '@dicebear/collection':
+        specifier: ^9.4.2
+        version: 9.4.2(@dicebear/core@9.4.2)
+      '@dicebear/core':
+        specifier: ^9.4.2
+        version: 9.4.2
+      '@lydell/node-pty':
+        specifier: 1.2.0-beta.12
+        version: 1.2.0-beta.12
+      '@monaco-editor/react':
+        specifier: ^4.7.0
+        version: 4.7.0(monaco-editor@0.55.1)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+      '@slack/bolt':
+        specifier: ^4.6.0
+        version: 4.7.0(@types/express@5.0.6)
+      '@xterm/addon-fit':
+        specifier: ^0.11.0
+        version: 0.11.0
+      '@xterm/xterm':
+        specifier: ^6.0.0
+        version: 6.0.0
+      clawhub:
+        specifier: ^0.5.0
+        version: 0.5.0
+      croner:
+        specifier: ^10.0.1
+        version: 10.0.1
+      electron-store:
+        specifier: ^11.0.2
+        version: 11.0.2
+      electron-updater:
+        specifier: ^6.8.3
+        version: 6.8.3
+      fflate:
+        specifier: ^0.8.3
+        version: 0.8.3
+      grammy:
+        specifier: ^1.42.0
+        version: 1.42.0(encoding@0.1.13)
+      katex:
+        specifier: ^0.16.45
+        version: 0.16.45
+      koffi:
+        specifier: 3.1.6
+        version: 3.1.6
+      monaco-editor:
+        specifier: ^0.55.1
+        version: 0.55.1
+      ms:
+        specifier: ^2.1.3
+        version: 2.1.3
+      pdfjs-dist:
+        specifier: ^6.5.438
+        version: 6.5.438
+      qrcode:
+        specifier: 1.5.4
+        version: 1.5.4
+      ssh2:
+        specifier: ^1.17.0
+        version: 1.17.0
+      tar:
+        specifier: ^6.2.1
+        version: 6.2.1
+      undici:
+        specifier: 7.24.7
+        version: 7.24.7
+      ws:
+        specifier: ^8.19.0
+        version: 8.19.0
+      xlsx:
+        specifier: ^0.18.5
+        version: 0.18.5
+      yaml:
+        specifier: ^2.9.0
+        version: 2.9.0
+    devDependencies:
+      '@aws-sdk/client-bedrock':
+        specifier: 3.1020.0
+        version: 3.1020.0
       '@codemirror/autocomplete':
         specifier: 6.20.3
         version: 6.20.3
@@ -65,36 +144,120 @@ importers:
       '@codemirror/view':
         specifier: 6.43.11
         version: 6.43.11
-      '@dicebear/collection':
-        specifier: ^9.4.2
-        version: 9.4.2(@dicebear/core@9.4.2)
-      '@dicebear/core':
-        specifier: ^9.4.2
-        version: 9.4.2
       '@embedpdf/pdfium':
         specifier: 2.15.1
         version: 2.15.1
+      '@eslint/js':
+        specifier: ^10.0.1
+        version: 10.0.1(eslint@10.0.0(jiti@1.21.7))
       '@fluentui/react-icons':
         specifier: ^2.0.345
         version: 2.0.345(react@19.2.4)
+      '@larksuite/openclaw-lark':
+        specifier: workspace:@hotwvpyym/openclaw-lark@*
+        version: link:packages/openclaw-lark
       '@lezer/highlight':
         specifier: 1.2.3
         version: 1.2.3
-      '@lydell/node-pty':
-        specifier: 1.2.0-beta.12
-        version: 1.2.0-beta.12
       '@modelcontextprotocol/sdk':
         specifier: ^1.32.2
         version: 1.32.2(zod@4.6.7)
-      '@monaco-editor/react':
-        specifier: ^4.7.0
-        version: 4.7.0(monaco-editor@0.55.1)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+      '@noble/hashes':
+        specifier: 1.8.0
+        version: 1.8.0
+      '@openclaw/kimi-provider':
+        specifier: 2026.9.3
+        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
+      '@openclaw/opencode-provider':
+        specifier: 2026.9.3
+        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
+      '@openclaw/qianfan-provider':
+        specifier: 2026.9.3
+        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
+      '@openclaw/qqbot':
+        specifier: 2026.7.1
+        version: 2026.7.1(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
+      '@openclaw/qwen-provider':
+        specifier: 2026.9.3
+        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
+      '@openclaw/searxng-plugin':
+        specifier: 2026.9.3
+        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
+      '@openclaw/stepfun-provider':
+        specifier: 2026.9.3
+        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
+      '@openclaw/tencent-provider':
+        specifier: 2026.9.3
+        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
+      '@openclaw/volcengine-provider':
+        specifier: 2026.9.3
+        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
+      '@openclaw/xiaomi-provider':
+        specifier: 2026.9.3
+        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
+      '@playwright/test':
+        specifier: ^1.58.2
+        version: 1.59.1
+      '@radix-ui/react-dialog':
+        specifier: ^1.1.15
+        version: 1.1.15(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+      '@radix-ui/react-dropdown-menu':
+        specifier: ^2.1.16
+        version: 2.1.16(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+      '@radix-ui/react-label':
+        specifier: ^2.1.8
+        version: 2.1.8(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+      '@radix-ui/react-popover':
+        specifier: ^1.1.15
+        version: 1.1.15(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+      '@radix-ui/react-progress':
+        specifier: ^1.1.8
+        version: 1.1.8(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+      '@radix-ui/react-radio-group':
+        specifier: ^1.3.8
+        version: 1.3.8(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+      '@radix-ui/react-select':
+        specifier: ^2.2.6
+        version: 2.2.6(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+      '@radix-ui/react-separator':
+        specifier: ^1.1.8
+        version: 1.1.8(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+      '@radix-ui/react-slot':
+        specifier: ^1.2.4
+        version: 1.2.4(@types/react@19.2.14)(react@19.2.4)
+      '@radix-ui/react-switch':
+        specifier: ^1.2.6
+        version: 1.2.6(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+      '@radix-ui/react-tabs':
+        specifier: ^1.1.13
+        version: 1.1.13(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+      '@radix-ui/react-toast':
+        specifier: ^1.2.15
+        version: 1.2.15(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+      '@radix-ui/react-tooltip':
+        specifier: ^1.2.8
+        version: 1.2.8(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
       '@rhwp/core':
         specifier: 0.8.7
         version: 0.8.7
-      '@slack/bolt':
-        specifier: ^4.6.0
-        version: 4.7.0(@types/express@5.0.6)
+      '@sinclair/typebox':
+        specifier: ^0.34.48
+        version: 0.34.48
+      '@slack/web-api':
+        specifier: ^7.15.0
+        version: 7.15.0
+      '@soimy/dingtalk':
+        specifier: 3.8.1
+        version: 3.8.1(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
+      '@tencent-weixin/openclaw-weixin':
+        specifier: 2.4.10
+        version: 2.4.10(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
+      '@testing-library/jest-dom':
+        specifier: ^6.9.1
+        version: 6.9.1
+      '@testing-library/react':
+        specifier: ^16.3.2
+        version: 16.3.2(@testing-library/dom@10.4.1)(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
       '@tiptap/core':
         specifier: 3.31.0
         version: 3.31.0(@tiptap/pm@3.31.0)
@@ -161,15 +324,45 @@ importers:
       '@tiptap/suggestion':
         specifier: 3.31.0
         version: 3.31.0(@floating-ui/dom@1.7.5)(@tiptap/core@3.31.0(@tiptap/pm@3.31.0))(@tiptap/pm@3.31.0)
+      '@types/jsdom':
+        specifier: ^30.0.0
+        version: 30.0.0
+      '@types/markdown-it':
+        specifier: ^14.1.2
+        version: 14.1.2
+      '@types/node':
+        specifier: ^25.3.0
+        version: 25.3.0
+      '@types/node-forge':
+        specifier: ^1.3.14
+        version: 1.3.14
       '@types/opentype.js':
         specifier: ^1.3.10
         version: 1.3.10
       '@types/pngjs':
         specifier: ^6.0.5
         version: 6.0.5
+      '@types/react':
+        specifier: ^19.2.14
+        version: 19.2.14
+      '@types/react-dom':
+        specifier: ^19.2.3
+        version: 19.2.3(@types/react@19.2.14)
+      '@types/ssh2':
+        specifier: ^1.15.5
+        version: 1.15.5
       '@types/three':
         specifier: ^0.186.0
         version: 0.186.0
+      '@types/ws':
+        specifier: ^8.18.1
+        version: 8.18.1
+      '@typescript-eslint/eslint-plugin':
+        specifier: ^8.56.0
+        version: 8.56.0(@typescript-eslint/parser@8.56.0(eslint@10.0.0(jiti@1.21.7))(typescript@5.9.3))(eslint@10.0.0(jiti@1.21.7))(typescript@5.9.3)
+      '@typescript-eslint/parser':
+        specifier: ^8.56.0
+        version: 8.56.0(eslint@10.0.0(jiti@1.21.7))(typescript@5.9.3)
       '@univerjs/core':
         specifier: 0.25.1
         version: 0.25.1(react@19.2.4)(rxjs@7.8.2)
@@ -248,286 +441,15 @@ importers:
       '@univerjs/ui':
         specifier: 0.25.1
         version: 0.25.1(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)(rxjs@7.8.2)
-      '@xterm/addon-fit':
-        specifier: ^0.11.0
-        version: 0.11.0
-      '@xterm/xterm':
-        specifier: ^6.0.0
-        version: 6.0.0
-      acorn:
-        specifier: ^8.18.0
-        version: 8.18.0
-      bidi-js:
-        specifier: ^1.1.0
-        version: 1.1.0
-      cfb:
-        specifier: ^1.2.2
-        version: 1.2.2
-      clawhub:
-        specifier: ^0.5.0
-        version: 0.5.0
-      croner:
-        specifier: ^10.0.1
-        version: 10.0.1
-      docx:
-        specifier: 9.7.1
-        version: 9.7.1
-      electron-store:
-        specifier: ^11.0.2
-        version: 11.0.2
-      electron-updater:
-        specifier: ^6.8.3
-        version: 6.8.3
-      fast-xml-parser:
-        specifier: 5.12.0
-        version: 5.12.0
-      fflate:
-        specifier: ^0.8.3
-        version: 0.8.3
-      genoffice-katex:
-        specifier: npm:katex@0.18.2
-        version: katex@0.18.2
-      grammy:
-        specifier: ^1.42.0
-        version: 1.42.0(encoding@0.1.13)
-      harfbuzzjs:
-        specifier: ^1.6.4
-        version: 1.6.4
-      json5:
-        specifier: 2.2.3
-        version: 2.2.3
-      jszip:
-        specifier: 3.10.1
-        version: 3.10.1
-      katex:
-        specifier: ^0.16.45
-        version: 0.16.45
-      koffi:
-        specifier: 3.1.6
-        version: 3.1.6
-      konva:
-        specifier: ^9.3.22
-        version: 9.3.22
-      marked:
-        specifier: 17.0.6
-        version: 17.0.6
-      mermaid:
-        specifier: 11.17.2
-        version: 11.17.2
-      monaco-editor:
-        specifier: ^0.55.1
-        version: 0.55.1
-      ms:
-        specifier: ^2.1.3
-        version: 2.1.3
-      node-forge:
-        specifier: 1.4.1
-        version: 1.4.1
-      numfmt:
-        specifier: ^3.2.6
-        version: 3.2.6
-      officecrypto-tool:
-        specifier: ^0.0.19
-        version: 0.0.19
-      opentype.js:
-        specifier: 2.0.0
-        version: 2.0.0
-      parse5:
-        specifier: ^8.1.1
-        version: 8.1.1
-      pdf-lib:
-        specifier: ^1.17.1
-        version: 1.17.1
-      pdfjs-dist:
-        specifier: ^6.5.438
-        version: 6.5.438
-      pngjs:
-        specifier: ^7.0.0
-        version: 7.0.0
-      ppt-to-text:
-        specifier: ^1.0.1
-        version: 1.0.1
-      qrcode:
-        specifier: 1.5.4
-        version: 1.5.4
-      react-konva:
-        specifier: 19.2.7
-        version: 19.2.7(@types/react@19.2.14)(konva@9.3.22)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
-      rxjs:
-        specifier: ^7.8.2
-        version: 7.8.2
-      ssh2:
-        specifier: ^1.17.0
-        version: 1.17.0
-      tar:
-        specifier: ^6.2.1
-        version: 6.2.1
-      three:
-        specifier: ^0.186.1
-        version: 0.186.1
-      undici:
-        specifier: 7.24.7
-        version: 7.24.7
-      utif2:
-        specifier: ^4.1.0
-        version: 4.1.0
-      wavedrom:
-        specifier: 3.7.0
-        version: 3.7.0
-      word-extractor:
-        specifier: ^1.0.4
-        version: 1.0.4
-      ws:
-        specifier: ^8.19.0
-        version: 8.19.0
-      xlsx:
-        specifier: ^0.18.5
-        version: 0.18.5
-      yaml:
-        specifier: ^2.9.0
-        version: 2.9.0
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
-    devDependencies:
-      '@aws-sdk/client-bedrock':
-        specifier: 3.1020.0
-        version: 3.1020.0
-      '@eslint/js':
-        specifier: ^10.0.1
-        version: 10.0.1(eslint@10.0.0(jiti@1.21.7))
-      '@larksuite/openclaw-lark':
-        specifier: workspace:@hotwvpyym/openclaw-lark@*
-        version: link:packages/openclaw-lark
-      '@noble/hashes':
-        specifier: 1.8.0
-        version: 1.8.0
-      '@openclaw/kimi-provider':
-        specifier: 2026.9.3
-        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
-      '@openclaw/opencode-provider':
-        specifier: 2026.9.3
-        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
-      '@openclaw/qianfan-provider':
-        specifier: 2026.9.3
-        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
-      '@openclaw/qqbot':
-        specifier: 2026.7.1
-        version: 2026.7.1(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
-      '@openclaw/qwen-provider':
-        specifier: 2026.9.3
-        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
-      '@openclaw/searxng-plugin':
-        specifier: 2026.9.3
-        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
-      '@openclaw/stepfun-provider':
-        specifier: 2026.9.3
-        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
-      '@openclaw/tencent-provider':
-        specifier: 2026.9.3
-        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
-      '@openclaw/volcengine-provider':
-        specifier: 2026.9.3
-        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
-      '@openclaw/xiaomi-provider':
-        specifier: 2026.9.3
-        version: 2026.9.3(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
-      '@playwright/test':
-        specifier: ^1.58.2
-        version: 1.59.1
-      '@radix-ui/react-dialog':
-        specifier: ^1.1.15
-        version: 1.1.15(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
-      '@radix-ui/react-dropdown-menu':
-        specifier: ^2.1.16
-        version: 2.1.16(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
-      '@radix-ui/react-label':
-        specifier: ^2.1.8
-        version: 2.1.8(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
-      '@radix-ui/react-popover':
-        specifier: ^1.1.15
-        version: 1.1.15(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
-      '@radix-ui/react-progress':
-        specifier: ^1.1.8
-        version: 1.1.8(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
-      '@radix-ui/react-radio-group':
-        specifier: ^1.3.8
-        version: 1.3.8(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
-      '@radix-ui/react-select':
-        specifier: ^2.2.6
-        version: 2.2.6(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
-      '@radix-ui/react-separator':
-        specifier: ^1.1.8
-        version: 1.1.8(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
-      '@radix-ui/react-slot':
-        specifier: ^1.2.4
-        version: 1.2.4(@types/react@19.2.14)(react@19.2.4)
-      '@radix-ui/react-switch':
-        specifier: ^1.2.6
-        version: 1.2.6(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
-      '@radix-ui/react-tabs':
-        specifier: ^1.1.13
-        version: 1.1.13(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
-      '@radix-ui/react-toast':
-        specifier: ^1.2.15
-        version: 1.2.15(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
-      '@radix-ui/react-tooltip':
-        specifier: ^1.2.8
-        version: 1.2.8(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
-      '@sinclair/typebox':
-        specifier: ^0.34.48
-        version: 0.34.48
-      '@slack/web-api':
-        specifier: ^7.15.0
-        version: 7.15.0
-      '@soimy/dingtalk':
-        specifier: 3.8.1
-        version: 3.8.1(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
-      '@tencent-weixin/openclaw-weixin':
-        specifier: 2.4.10
-        version: 2.4.10(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
-      '@testing-library/jest-dom':
-        specifier: ^6.9.1
-        version: 6.9.1
-      '@testing-library/react':
-        specifier: ^16.3.2
-        version: 16.3.2(@testing-library/dom@10.4.1)(@types/react-dom@19.2.3(@types/react@19.2.14))(@types/react@19.2.14)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
-      '@types/jsdom':
-        specifier: ^30.0.0
-        version: 30.0.0
-      '@types/markdown-it':
-        specifier: ^14.1.2
-        version: 14.1.2
-      '@types/node':
-        specifier: ^25.3.0
-        version: 25.3.0
-      '@types/node-forge':
-        specifier: ^1.3.14
-        version: 1.3.14
-      '@types/react':
-        specifier: ^19.2.14
-        version: 19.2.14
-      '@types/react-dom':
-        specifier: ^19.2.3
-        version: 19.2.3(@types/react@19.2.14)
-      '@types/ssh2':
-        specifier: ^1.15.5
-        version: 1.15.5
-      '@types/ws':
-        specifier: ^8.18.1
-        version: 8.18.1
-      '@typescript-eslint/eslint-plugin':
-        specifier: ^8.56.0
-        version: 8.56.0(@typescript-eslint/parser@8.56.0(eslint@10.0.0(jiti@1.21.7))(typescript@5.9.3))(eslint@10.0.0(jiti@1.21.7))(typescript@5.9.3)
-      '@typescript-eslint/parser':
-        specifier: ^8.56.0
-        version: 8.56.0(eslint@10.0.0(jiti@1.21.7))(typescript@5.9.3)
       '@vitejs/plugin-react':
         specifier: ^5.1.4
         version: 5.1.4(vite@7.3.1(@types/node@25.3.0)(jiti@1.21.7)(tsx@4.22.1)(yaml@2.9.0))
       '@wecom/wecom-openclaw-plugin':
         specifier: 2026.9.15
         version: 2026.9.15(openclaw@2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13))
+      acorn:
+        specifier: ^8.18.0
+        version: 8.18.0
       acpx:
         specifier: 0.5.3
         version: 0.5.3
@@ -537,12 +459,21 @@ importers:
       autoprefixer:
         specifier: ^10.4.24
         version: 10.4.24(postcss@8.5.6)
+      bidi-js:
+        specifier: ^1.1.0
+        version: 1.1.0
+      cfb:
+        specifier: ^1.2.2
+        version: 1.2.2
       class-variance-authority:
         specifier: ^0.7.1
         version: 0.7.1
       clsx:
         specifier: ^2.1.1
         version: 2.1.1
+      docx:
+        specifier: 9.7.1
+        version: 9.7.1
       electron:
         specifier: 44.10.0
         version: 44.10.0
@@ -564,36 +495,84 @@ importers:
       eslint-plugin-react-refresh:
         specifier: ^0.5.0
         version: 0.5.0(eslint@10.0.0(jiti@1.21.7))
+      fast-xml-parser:
+        specifier: 5.12.0
+        version: 5.12.0
       framer-motion:
         specifier: ^12.34.2
         version: 12.34.2(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+      genoffice-katex:
+        specifier: npm:katex@0.18.2
+        version: katex@0.18.2
       globals:
         specifier: ^17.3.0
         version: 17.3.0
+      harfbuzzjs:
+        specifier: ^1.6.4
+        version: 1.6.4
       i18next:
         specifier: ^25.8.11
         version: 25.8.11(typescript@5.9.3)
       jsdom:
         specifier: ^28.1.0
         version: 28.1.0(@noble/hashes@1.8.0)
+      json5:
+        specifier: 2.2.3
+        version: 2.2.3
+      jszip:
+        specifier: 3.10.1
+        version: 3.10.1
+      konva:
+        specifier: ^9.3.22
+        version: 9.3.22
       lucide-react:
         specifier: ^0.563.0
         version: 0.563.0(react@19.2.4)
       markdown-it:
         specifier: ^14.1.1
         version: 14.1.1
+      marked:
+        specifier: 17.0.6
+        version: 17.0.6
+      mermaid:
+        specifier: 11.17.2
+        version: 11.17.2
+      node-forge:
+        specifier: 1.4.1
+        version: 1.4.1
+      numfmt:
+        specifier: ^3.2.6
+        version: 3.2.6
+      officecrypto-tool:
+        specifier: ^0.0.19
+        version: 0.0.19
       openclaw:
         specifier: 2026.9.3
         version: 2026.9.3(@aws-sdk/credential-provider-node@3.972.51)(@smithy/signature-v4@5.4.6)(encoding@0.1.13)
+      opentype.js:
+        specifier: 2.0.0
+        version: 2.0.0
+      parse5:
+        specifier: ^8.1.1
+        version: 8.1.1
+      pdf-lib:
+        specifier: ^1.17.1
+        version: 1.17.1
       playwright-core:
         specifier: 1.59.1
         version: 1.59.1
       png2icons:
         specifier: ^2.0.1
         version: 2.0.1
+      pngjs:
+        specifier: ^7.0.0
+        version: 7.0.0
       postcss:
         specifier: ^8.5.6
         version: 8.5.6
+      ppt-to-text:
+        specifier: ^1.0.1
+        version: 1.0.1
       react:
         specifier: ^19.2.4
         version: 19.2.4
@@ -603,9 +582,15 @@ importers:
       react-i18next:
         specifier: ^16.5.4
         version: 16.5.4(i18next@25.8.11(typescript@5.9.3))(react-dom@19.2.4(react@19.2.4))(react@19.2.4)(typescript@5.9.3)
+      react-konva:
+        specifier: 19.2.7
+        version: 19.2.7(@types/react@19.2.14)(konva@9.3.22)(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
       react-router-dom:
         specifier: ^7.13.0
         version: 7.13.0(react-dom@19.2.4(react@19.2.4))(react@19.2.4)
+      rxjs:
+        specifier: ^7.8.2
+        version: 7.8.2
       sharp:
         specifier: ^0.34.5
         version: 0.34.5
@@ -621,9 +606,15 @@ importers:
       tailwindcss-animate:
         specifier: ^1.0.7
         version: 1.0.7(tailwindcss@3.4.19(tsx@4.22.1)(yaml@2.9.0))
+      three:
+        specifier: ^0.186.1
+        version: 0.186.1
       typescript:
         specifier: ^5.9.3
         version: 5.9.3
+      utif2:
+        specifier: ^4.1.0
+        version: 4.1.0
       vite:
         specifier: ^7.3.1
         version: 7.3.1(@types/node@25.3.0)(jiti@1.21.7)(tsx@4.22.1)(yaml@2.9.0)
@@ -636,6 +627,15 @@ importers:
       vitest:
         specifier: ^4.0.18
         version: 4.0.18(@types/node@25.3.0)(jiti@1.21.7)(jsdom@28.1.0(@noble/hashes@1.8.0))(tsx@4.22.1)(yaml@2.9.0)
+      wavedrom:
+        specifier: 3.7.0
+        version: 3.7.0
+      word-extractor:
+        specifier: ^1.0.4
+        version: 1.0.4
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
       zustand:
         specifier: ^5.0.11
         version: 5.0.11(@types/react@19.2.14)(react@19.2.4)(use-sync-external-store@1.6.0(react@19.2.4))

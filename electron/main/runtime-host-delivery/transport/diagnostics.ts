@@ -1,8 +1,10 @@
 import type { CallReceipt } from '../../../../src/types/call-log';
 import type { RuntimeHostDeliveryIssuer } from '../issuer';
 import {
+  decisionHeaders,
   hasExactKeys,
   isRecord,
+  loopbackUrl,
   sendLoopbackJson,
 } from './client';
 
@@ -14,7 +16,8 @@ const NOT_FOUND = {
   success: false,
   error: 'Diagnostics archive was not found',
 } as const;
-const MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024;
+const ARCHIVE_ID_HEADER = 'x-diagnostics-archive-id';
 
 export type DiagnosticsArchiveTransportResponse = Readonly<{
   status: 202 | 503;
@@ -23,7 +26,7 @@ export type DiagnosticsArchiveTransportResponse = Readonly<{
 
 export type DiagnosticsArchiveDownloadResponse = Readonly<{
   status: 200 | 404 | 503;
-  body: Uint8Array | typeof NOT_FOUND | typeof UNAVAILABLE;
+  body: Uint8Array<ArrayBuffer> | typeof NOT_FOUND | typeof UNAVAILABLE;
 }>;
 
 export interface DiagnosticsArchiveTransport {
@@ -61,27 +64,33 @@ export function createDiagnosticsArchiveTransport(
     },
     async download(archiveId: string, signal?: AbortSignal): Promise<DiagnosticsArchiveDownloadResponse> {
       if (!isArchiveId(archiveId)) return { status: 404, body: NOT_FOUND };
-      const response = await sendLoopbackJson({
-        port: runtimeHostTransportPort,
-        path: '/api/diagnostics/archive/download',
-        issuer,
-        decision: {
-          endpoint: '/api/diagnostics/archive/download',
-          scope: 'diagnostics:read',
-          capability: 'diagnostics.archive.download',
-          subject: 'host-diagnostics',
-        },
-        method: 'POST',
-        fetcher,
-        body: { archiveId },
-        signal,
-      });
-      if (response?.status === 404) return { status: 404, body: NOT_FOUND };
-      if (response?.status === 200) {
-        const data = decodeDownload(response.body, archiveId);
-        if (data) return { status: 200, body: data };
+      try {
+        const response = await fetcher(
+          loopbackUrl(runtimeHostTransportPort, '/api/diagnostics/archive/download'),
+          {
+            method: 'POST',
+            headers: {
+              ...decisionHeaders(issuer, {
+                endpoint: '/api/diagnostics/archive/download',
+                scope: 'diagnostics:read',
+                capability: 'diagnostics.archive.download',
+                subject: 'host-diagnostics',
+              }),
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ archiveId }),
+            signal,
+          },
+        );
+        if (response.status === 404) return { status: 404, body: NOT_FOUND };
+        if (response.status === 200) {
+          const data = await decodeBinaryDownload(response, archiveId);
+          if (data) return { status: 200, body: data };
+        }
+        return { status: 503, body: UNAVAILABLE };
+      } catch {
+        return { status: 503, body: UNAVAILABLE };
       }
-      return { status: 503, body: UNAVAILABLE };
     },
   };
 }
@@ -92,31 +101,72 @@ function decodeAdmission(value: unknown): CallReceipt | null {
   return { callId: value.callId, accepted: true };
 }
 
-function decodeDownload(value: unknown, archiveId: string): Uint8Array | null {
-  if (!isRecord(value) || !hasExactKeys(value, ['archiveId', 'data']) || value.archiveId !== archiveId
-    || typeof value.data !== 'string') {
-    return null;
+async function decodeBinaryDownload(
+  response: Response,
+  archiveId: string,
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  const headers = response.headers;
+  const contentType = headers?.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase();
+  if (contentType !== 'application/zip') return null;
+  if (headers?.get(ARCHIVE_ID_HEADER)?.trim() !== archiveId) return null;
+
+  const declaredLength = parseBoundedContentLength(headers?.get('content-length'));
+  if (declaredLength === 'invalid') return null;
+
+  const data = await readBoundedBytes(response, declaredLength);
+  if (!data) return null;
+  if (declaredLength !== null && data.byteLength !== declaredLength) return null;
+  return data.byteLength >= 2 && data[0] === 0x50 && data[1] === 0x4b ? data : null;
+}
+
+function parseBoundedContentLength(raw: string | null | undefined): number | null | 'invalid' {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (!/^[0-9]+$/.test(trimmed)) return 'invalid';
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > MAX_DOWNLOAD_BYTES) {
+    return 'invalid';
   }
-  const decodedBytes = canonicalBase64DecodedBytes(value.data);
-  if (decodedBytes === null || decodedBytes > MAX_DOWNLOAD_BYTES) return null;
-  const data = Buffer.from(value.data, 'base64');
-  return data.length === decodedBytes && data[0] === 0x50 && data[1] === 0x4b ? data : null;
+  return parsed;
 }
 
-function canonicalBase64DecodedBytes(value: string): number | null {
-  if (!value || value.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(value)) return null;
-  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0;
-  const terminal = value.charCodeAt(value.length - padding - 1);
-  if ((padding === 1 && base64Value(terminal) % 4 !== 0)
-    || (padding === 2 && base64Value(terminal) % 16 !== 0)) return null;
-  return (value.length / 4) * 3 - padding;
-}
+async function readBoundedBytes(
+  response: Response,
+  declaredLength: number | null,
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!ArrayBuffer.isView(value) || value.byteLength === 0) continue;
+        const view = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+        total += view.byteLength;
+        if (total > MAX_DOWNLOAD_BYTES || (declaredLength !== null && total > declaredLength)) {
+          await reader.cancel().catch(() => undefined);
+          return null;
+        }
+        chunks.push(view);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const output = new Uint8Array(new ArrayBuffer(total));
+    let offset = 0;
+    for (const chunk of chunks) {
+      output.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return output;
+  }
 
-function base64Value(codePoint: number): number {
-  if (codePoint >= 65 && codePoint <= 90) return codePoint - 65;
-  if (codePoint >= 97 && codePoint <= 122) return codePoint - 97 + 26;
-  if (codePoint >= 48 && codePoint <= 57) return codePoint - 48 + 52;
-  return codePoint === 43 ? 62 : 63;
+  if (typeof response.arrayBuffer !== 'function') return null;
+  const buffer = await response.arrayBuffer();
+  if (buffer.byteLength > MAX_DOWNLOAD_BYTES) return null;
+  return new Uint8Array(buffer);
 }
 
 function isArchiveId(value: unknown): value is string {

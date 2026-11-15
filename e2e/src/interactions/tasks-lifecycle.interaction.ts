@@ -14,6 +14,21 @@ export const BindLifecycleSession = () => Interaction.where('#actor binds one ex
   await actor.abilityTo(TasksLifecycle).selectExistingSession();
 });
 
+export const BindMatchaLifecycleSession = () => Interaction.where('#actor binds the fixed real Matcha identity from the public baseline without fallback', async actor => {
+  await actor.abilityTo(TasksLifecycle).selectExistingMatchaSession();
+  await notes().set('matchaLifecycleBound', true).performAs(actor);
+});
+
+export const RunOwnedLifecycleTask = () => Interaction.where('#actor starts its exact task through the public seam absent from Task Center', async actor => {
+  await actor.abilityTo(TasksLifecycle).runOwnTask();
+});
+
+export const ObserveMatchaLifecycle = (phase: string) => Interaction.where(`#actor verifies ${phase} task UI against native ownership and original foreign tasks/todos`, async actor => {
+  const ui = await actor.answer(notes<{ matchaLifecycleUi: Parameters<TasksLifecycle['observeLifecycle']>[1] }>().get('matchaLifecycleUi'));
+  const detail = await actor.answer(notes<{ matchaLifecycleDetail: Parameters<TasksLifecycle['observeLifecycle']>[2] }>().get('matchaLifecycleDetail'));
+  await actor.abilityTo(TasksLifecycle).observeLifecycle(phase, ui, detail);
+});
+
 export const CreateOwnedLifecycleTask = () => Interaction.where('#actor submits public TaskCreate once because Task Center has no creation UI', async actor => {
   await notes().set('tasksLifecycleOwnedTask', await actor.abilityTo(TasksLifecycle).createOwnTask()).performAs(actor);
 });
@@ -31,7 +46,7 @@ export const ScrollTaskDirectory = (reset = false) => Interaction.where('#actor 
 });
 
 export const MarkLifecycleDelete = () => Interaction.where('#actor fences the single UI deletion submission', async actor => {
-  actor.abilityTo(TasksLifecycle).markDeleteSubmitted();
+  await actor.abilityTo(TasksLifecycle).markDeleteSubmitted();
 });
 
 export const ConfirmLifecycleDeletion = () => Interaction.where('#actor independently reads the UI-deleted task absence', async actor => {

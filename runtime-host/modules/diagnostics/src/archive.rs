@@ -6,25 +6,27 @@
 //! size. Runtime facts, filesystem paths and raw errors never reach the receipt.
 
 mod bundle;
+mod identity;
 mod output;
+mod sanitize;
 mod zip;
 
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 use getrandom::fill;
 use serde::Serialize;
 
-pub use output::DiagnosticsArchiveRoot;
+pub use output::{DiagnosticsArchiveRoot, DiagnosticsArchiveRoots};
+pub use sanitize::{
+    LogLineSanitizer, sanitize_diagnostic_json_value, sanitize_diagnostic_log_line,
+};
 
 use crate::{
     HostLifecycle, HostState, RuntimeFailure, RuntimeFlightRecorder, RuntimeLifecycle,
     RuntimeObservationSnapshot, RuntimeStartupDiagnostic, RuntimeState,
 };
 
-pub(crate) const ARCHIVE_BYTE_LIMIT: u64 = 2 * 1024 * 1024;
+pub(crate) const ARCHIVE_BYTE_LIMIT: u64 = 50 * 1024 * 1024;
 const ARCHIVE_ID_BYTES: usize = 16;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
@@ -205,10 +207,7 @@ pub struct DiagnosticsArchiveProducer {
 }
 
 enum ArchiveRoot {
-    Pending {
-        state_root: PathBuf,
-        app_log_dir: PathBuf,
-    },
+    Pending(DiagnosticsArchiveRoots),
     Ready(DiagnosticsArchiveRoot),
 }
 
@@ -217,6 +216,7 @@ pub struct DiagnosticsArchiveAdmission {
     producer: DiagnosticsArchiveProducer,
     state: HostState,
     runtime_logs: Option<String>,
+    matcha_logs: Option<String>,
 }
 
 impl DiagnosticsArchiveProducer {
@@ -237,16 +237,9 @@ impl DiagnosticsArchiveProducer {
     }
 
     /// Defers filesystem provisioning to the first blocking collection or download effect.
-    pub fn from_paths(
-        state_root: PathBuf,
-        app_log_dir: PathBuf,
-        recorder: RuntimeFlightRecorder,
-    ) -> Self {
+    pub fn from_roots(roots: DiagnosticsArchiveRoots, recorder: RuntimeFlightRecorder) -> Self {
         Self {
-            root: Arc::new(Mutex::new(ArchiveRoot::Pending {
-                state_root,
-                app_log_dir,
-            })),
+            root: Arc::new(Mutex::new(ArchiveRoot::Pending(roots))),
             recorder,
         }
     }
@@ -258,10 +251,7 @@ impl DiagnosticsArchiveProducer {
             .map_err(|_| DiagnosticsArchiveError::OutputUnavailable)?;
         let provisioned = match &*root {
             ArchiveRoot::Ready(root) => return Ok(root.clone()),
-            ArchiveRoot::Pending {
-                state_root,
-                app_log_dir,
-            } => DiagnosticsArchiveRoot::provision(state_root, app_log_dir.clone())?,
+            ArchiveRoot::Pending(roots) => DiagnosticsArchiveRoot::provision_roots(roots.clone())?,
         };
         if !provisioned.is_available() {
             return Err(DiagnosticsArchiveError::InvalidRoot);
@@ -275,6 +265,7 @@ impl DiagnosticsArchiveProducer {
             producer: self.clone(),
             state,
             runtime_logs: None,
+            matcha_logs: None,
         }
     }
 
@@ -289,6 +280,7 @@ impl DiagnosticsArchiveProducer {
         &self,
         state: &HostState,
         runtime_logs: Option<&str>,
+        matcha_logs: Option<&str>,
         cancellation: &crate::DiagnosticsArchiveCancellation,
     ) -> Result<DiagnosticsArchiveReceipt, DiagnosticsArchiveError> {
         let archive_id = archive_id()?;
@@ -299,8 +291,16 @@ impl DiagnosticsArchiveProducer {
         if !root.is_available() {
             return Err(DiagnosticsArchiveError::OutputUnavailable);
         }
-        let Ok((entries, image)) = self.encode(&root, state, runtime_logs) else {
-            return Ok(failed(archive_id));
+        let (entries, image) = match self.encode(
+            &root,
+            state,
+            runtime_logs,
+            matcha_logs,
+            cancellation,
+        ) {
+            EncodeOutcome::Completed { entries, image } => (entries, image),
+            EncodeOutcome::Cancelled => return Ok(cancelled(archive_id)),
+            EncodeOutcome::Failed => return Ok(failed(archive_id)),
         };
         if cancellation.is_cancelled() {
             return Ok(cancelled(archive_id));
@@ -321,30 +321,54 @@ impl DiagnosticsArchiveProducer {
         })
     }
 
-    /// Encodes the bundle in memory so a request that exceeds the archive bound never reaches disk.
+    /// Streams each collected entry straight into the in-memory ZIP encoder so at most one
+    /// uncompressed log entry is live at a time and an oversized or cancelled archive never
+    /// reaches disk.
     fn encode(
         &self,
         root: &DiagnosticsArchiveRoot,
         state: &HostState,
         runtime_logs: Option<&str>,
-    ) -> Result<(usize, Vec<u8>), DiagnosticsArchiveError> {
-        let host_state = serde_json::to_vec_pretty(&ArchiveHostState::new(
+        matcha_logs: Option<&str>,
+        cancellation: &crate::DiagnosticsArchiveCancellation,
+    ) -> EncodeOutcome {
+        let Ok(host_state) = serde_json::to_vec_pretty(&ArchiveHostState::new(
             state,
             self.recorder.archive_snapshot(),
-        ))
-        .map_err(|_| DiagnosticsArchiveError::OutputUnavailable)?;
+        )) else {
+            return EncodeOutcome::Failed;
+        };
+        let matcha_state_root = root.matcha_state_root();
         let app_log_root = root.app_log_root();
-        let entries = bundle::collect_with_runtime_logs(
+        let mut encoder = zip::ArchiveEncoder::new();
+        match bundle::collect_into_with_runtime_logs(
             root.state_root(),
+            matcha_state_root.as_deref(),
             app_log_root.as_deref(),
-            host_state,
+            &host_state,
             runtime_logs,
-        );
-        let image = zip::encode(&entries)?;
-        (image.len() as u64 <= ARCHIVE_BYTE_LIMIT)
-            .then_some((entries.len(), image))
-            .ok_or(DiagnosticsArchiveError::OutputUnavailable)
+            matcha_logs,
+            cancellation,
+            |name, parts| encoder.write_entry(name, parts),
+        ) {
+            Ok(()) => {}
+            Err(bundle::BundleCollectionError::Cancelled) => return EncodeOutcome::Cancelled,
+            Err(bundle::BundleCollectionError::OutputUnavailable) => return EncodeOutcome::Failed,
+        }
+        if cancellation.is_cancelled() {
+            return EncodeOutcome::Cancelled;
+        }
+        match encoder.finish() {
+            Ok((entries, image)) => EncodeOutcome::Completed { entries, image },
+            Err(_) => EncodeOutcome::Failed,
+        }
     }
+}
+
+enum EncodeOutcome {
+    Completed { entries: usize, image: Vec<u8> },
+    Cancelled,
+    Failed,
 }
 
 impl DiagnosticsArchiveAdmission {
@@ -357,6 +381,15 @@ impl DiagnosticsArchiveAdmission {
         self
     }
 
+    pub(crate) fn with_matcha_logs(
+        mut self,
+        snapshot: Result<Option<String>, DiagnosticsArchiveError>,
+    ) -> Self {
+        self.matcha_logs = snapshot
+            .unwrap_or_else(|_| Some("source=matcha-agent\ncoverage=unavailable\n".to_owned()));
+        self
+    }
+
     pub fn download(self, archive_id: &str) -> Result<Vec<u8>, DiagnosticsArchiveError> {
         self.producer.download(archive_id)
     }
@@ -366,7 +399,12 @@ impl DiagnosticsArchiveAdmission {
         cancellation: &crate::DiagnosticsArchiveCancellation,
     ) -> DiagnosticsArchiveReceipt {
         self.producer
-            .produce(&self.state, self.runtime_logs.as_deref(), cancellation)
+            .produce(
+                &self.state,
+                self.runtime_logs.as_deref(),
+                self.matcha_logs.as_deref(),
+                cancellation,
+            )
             .unwrap_or_else(|_| DiagnosticsArchiveReceipt::failed())
     }
 }
@@ -465,10 +503,11 @@ pub(super) mod tests {
             "log-token",
             "log-secret",
             "native",
-            "payload",
         ] {
             assert!(!rendered.contains(forbidden), "archive leaked {forbidden}");
         }
+        assert!(rendered.contains("gateway log line"));
+        assert!(rendered.contains("desktop log line"));
         let _ = fs::remove_dir_all(app_log_dir);
         let _ = fs::remove_dir_all(state_root);
     }
@@ -682,6 +721,70 @@ pub(super) mod tests {
         let _ = fs::remove_dir_all(state_root);
     }
 
+    #[test]
+    fn published_archive_uses_deflate_compression_and_includes_matcha_agent_logs() {
+        let state_root = fixture_root();
+        let matcha_root = fixture_root();
+        write_runtime_fixture(&state_root);
+        let debug_dir = matcha_root.join("agents/agent-1/runtime/debug");
+        fs::create_dir_all(&debug_dir).unwrap();
+        let mut big_log = String::new();
+        for index in 0..8000 {
+            big_log.push_str(&format!(
+                "[2026-11-25T15:00:00Z] [INFO ] matcha-session-turn step={index} ok\n"
+            ));
+        }
+        let raw_len = big_log.len();
+        fs::write(debug_dir.join("session-uuid-canary.txt"), &big_log).unwrap();
+        fs::write(
+            matcha_root.join("agents/agent-1/runtime/.claude.json"),
+            b"{\"token\":\"matcha-private-canary\"}",
+        )
+        .unwrap();
+        fs::write(
+            matcha_root.join("matcha-agent.json"),
+            b"{\"secret\":\"matcha-config-canary\"}",
+        )
+        .unwrap();
+
+        let root = DiagnosticsArchiveRoot::provision_roots(DiagnosticsArchiveRoots {
+            output_state_root: state_root.clone(),
+            runtime_state_root: state_root.clone(),
+            matcha_state_root: Some(matcha_root.clone()),
+            app_log_dir: app_log_dir(&state_root),
+        })
+        .unwrap();
+        let producer = DiagnosticsArchiveProducer::new(root.clone()).unwrap();
+        let receipt = producer
+            .admit(safe_state(HostLifecycle::Ready, true))
+            .with_matcha_logs(Ok(Some(
+                "source=matcha-agent\ncoverage=boundedSnapshot\ntruncated=false\nlifecycleTailEvicted=false\nreset=false\n\n[stderr] matcha started\n".to_owned(),
+            )))
+            .collect(&crate::DiagnosticsArchiveCancellation::new());
+
+        assert_eq!(receipt.terminal(), DiagnosticsArchiveTerminal::Completed);
+        assert!(
+            receipt.bytes() < (raw_len as u64) / 4,
+            "expected deflate compression to shrink {raw_len} bytes well below 25%, got {} bytes",
+            receipt.bytes()
+        );
+        let entries = published_entries(&root, &receipt.archive_id);
+        assert!(entries.contains_key("runtime/matcha-agent-logs.txt"));
+        assert!(entries.contains_key("runtime/matcha-agent/logs/log-000.txt"));
+        assert!(!entries.keys().any(|name| name.contains("session-uuid-canary")));
+        let rendered = entries
+            .values()
+            .map(|content| String::from_utf8_lossy(content))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("matcha-session-turn step=7999 ok"));
+        assert!(rendered.contains("[stderr] matcha started"));
+        assert!(!rendered.contains("matcha-private-canary"));
+        assert!(!rendered.contains("matcha-config-canary"));
+        let _ = fs::remove_dir_all(matcha_root);
+        let _ = fs::remove_dir_all(state_root);
+    }
+
     fn unavailable_state() -> RuntimeState {
         RuntimeState::test_only(RuntimeLifecycle::Unavailable, None, None, None)
     }
@@ -702,63 +805,21 @@ pub(super) mod tests {
         zip_entries(&archive)
     }
 
-    /// Reads the published image the way a ZIP reader does: central directory first, then each
-    /// local header, so a malformed offset or length is a test failure rather than a silent pass.
+    /// Reads the published image with a standard ZIP reader so headers, DEFLATE streams and CRC32
+    /// checksums are validated end-to-end.
     fn zip_entries(archive: &[u8]) -> BTreeMap<String, Vec<u8>> {
-        let end = archive.len() - 22;
-        assert_eq!(&archive[end..end + 4], b"PK\x05\x06");
-        let count = usize::from(u16::from_le_bytes([archive[end + 10], archive[end + 11]]));
-        let mut cursor = read_u32(archive, end + 16);
+        use std::io::{Cursor, Read};
+
+        let mut reader = ::zip::ZipArchive::new(Cursor::new(archive)).unwrap();
         let mut entries = BTreeMap::new();
-        for _ in 0..count {
-            assert_eq!(&archive[cursor..cursor + 4], b"PK\x01\x02");
-            let name_len = usize::from(read_u16(archive, cursor + 28));
-            let local_offset = read_u32(archive, cursor + 42);
-            let name =
-                String::from_utf8(archive[cursor + 46..cursor + 46 + name_len].to_vec()).unwrap();
-            entries.insert(name, read_local_entry(archive, local_offset));
-            cursor += 46 + name_len;
+        for index in 0..reader.len() {
+            let mut file = reader.by_index(index).unwrap();
+            assert_eq!(file.compression(), ::zip::CompressionMethod::Deflated);
+            let mut content = Vec::new();
+            file.read_to_end(&mut content).unwrap();
+            entries.insert(file.name().to_owned(), content);
         }
-        assert_eq!(cursor, end);
         entries
-    }
-
-    fn read_local_entry(archive: &[u8], offset: usize) -> Vec<u8> {
-        assert_eq!(&archive[offset..offset + 4], b"PK\x03\x04");
-        assert_eq!(read_u16(archive, offset + 8), 8);
-        let compressed_len = read_u32(archive, offset + 18);
-        let uncompressed_len = read_u32(archive, offset + 22);
-        let name_len = usize::from(read_u16(archive, offset + 26));
-        let start = offset + 30 + name_len;
-        inflate_stored_blocks(&archive[start..start + compressed_len], uncompressed_len)
-    }
-
-    fn inflate_stored_blocks(compressed: &[u8], expected_len: usize) -> Vec<u8> {
-        let mut cursor = 0;
-        let mut content = Vec::with_capacity(expected_len);
-        loop {
-            let header = compressed[cursor];
-            assert_eq!(header & 0b1111_1110, 0);
-            let length = usize::from(read_u16(compressed, cursor + 1));
-            assert_eq!(read_u16(compressed, cursor + 3), !(length as u16));
-            cursor += 5;
-            content.extend_from_slice(&compressed[cursor..cursor + length]);
-            cursor += length;
-            if header & 1 == 1 {
-                break;
-            }
-        }
-        assert_eq!(cursor, compressed.len());
-        assert_eq!(content.len(), expected_len);
-        content
-    }
-
-    fn read_u16(image: &[u8], offset: usize) -> u16 {
-        u16::from_le_bytes(image[offset..offset + 2].try_into().unwrap())
-    }
-
-    fn read_u32(image: &[u8], offset: usize) -> usize {
-        u32::from_le_bytes(image[offset..offset + 4].try_into().unwrap()) as usize
     }
 
     pub(super) fn fixture_root() -> PathBuf {

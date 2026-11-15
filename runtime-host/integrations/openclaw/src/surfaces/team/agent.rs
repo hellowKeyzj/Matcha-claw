@@ -172,10 +172,6 @@ impl TeamConfigAgent {
         )
     }
 
-    pub(crate) fn external(agent_id: &TeamOwnedAgentId, tools: &[String]) -> Self {
-        Self(wire::team::ConfigAgentPatch::external(agent_id.0.clone()).with_tools(tools.to_vec()))
-    }
-
     pub(super) fn into_wire(self) -> wire::team::ConfigAgentPatch {
         self.0
     }

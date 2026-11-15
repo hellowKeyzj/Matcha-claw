@@ -9,7 +9,7 @@ import { toNonEmptyString } from '../shared/params.js'
 import { parseTaskCreateInput, parseTaskUpdateInput } from './task-inputs.js'
 import { asTaskDetailPayload } from './task-payloads.js'
 import { getStore, getTodoStore, resolveTaskScope, resolveTodoScopeKey } from './task-store-context.js'
-import { parseTodoWriteInput } from './todo-inputs.js'
+import { parseTodoItems } from './todo-inputs.js'
 
 type ToolParams = Record<string, unknown>
 type ToolContext = {
@@ -153,8 +153,8 @@ async function executeTaskGet(api: OpenClawPluginApi, toolCtx: ToolContext, para
 
 async function executeTodoWrite(api: OpenClawPluginApi, toolCtx: ToolContext, params: ToolParams) {
   const scopeKey = resolveTodoScopeKey({ params, sessionKey: toolCtx.sessionKey })
-  const input = parseTodoWriteInput(params)
-  const result = await getTodoStore({ api, workspaceDir: toolCtx.workspaceDir }).save(scopeKey, input.newTodos)
+  const todos = parseTodoItems(params.todos, 'todos')
+  const result = await getTodoStore({ api, workspaceDir: toolCtx.workspaceDir }).save(scopeKey, todos)
   logTaskPipeline(api, 'tool.TodoWrite', result.todos.length)
   const payload = { todos: result.todos, updatedAt: result.updatedAt }
   return {
@@ -217,7 +217,7 @@ export function registerTaskTools(api: OpenClawPluginApi): void {
   api.registerTool((toolCtx: ToolContext) => ({
     name: 'TodoWrite',
     label: 'Todo Write',
-    description: 'Create and manage the current session todo list for multi-step work. Requires oldTodos and newTodos; newTodos is the full replacement list. Use newTodos: [] to clear completed temporary todos.',
+    description: 'Create and manage the current session todo list for multi-step work. Pass the complete updated list in todos, or todos: [] to clear it.',
     parameters: todoWriteParameters,
     async execute(_toolCallId: string, params: ToolParams) {
       return await executeTodoWrite(api, toolCtx, params)

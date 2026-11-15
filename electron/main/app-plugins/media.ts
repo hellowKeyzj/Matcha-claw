@@ -62,6 +62,7 @@ export async function generatePluginMedia(
   request: AppModelRequest,
   signal: AbortSignal,
 ): Promise<AppModelResult> {
+  validateMediaRequest(request);
   return mediaOutput(await requestPluginMedia(issuer, port, 'generate', request, signal));
 }
 
@@ -103,10 +104,14 @@ export async function listPluginMediaModels(
       if (!isRecord(model) || !hasExactKeys(model, ['selectionId', 'name', 'capabilities']) || !isSelectionId(model.selectionId)
         || typeof model.name !== 'string' || !model.name.length || !isRecord(model.capabilities)) return false;
       const capabilities = model.capabilities;
-      return Object.keys(capabilities).every((key) => ['maxImages', 'maxCount', 'mask', 'pixelSize', 'pixelSizeLimits', 'sizes', 'durationsSeconds', 'storyboard'].includes(key))
+      return Object.keys(capabilities).every((key) => ['maxImages', 'imageInputs', 'maxCount', 'mask', 'endpointValidatesOptions', 'pixelSize', 'pixelSizeLimits', 'sizes', 'durationsSeconds', 'storyboard'].includes(key))
         && Number.isSafeInteger(capabilities.maxImages) && (capabilities.maxImages as number) >= 0 && (capabilities.maxImages as number) <= 16
+        && (capabilities.imageInputs === undefined || request.kind === 'video' && Array.isArray(capabilities.imageInputs)
+          && capabilities.imageInputs.length > 0 && capabilities.imageInputs.every(isVideoImageInput)
+          && new Set(capabilities.imageInputs).size === capabilities.imageInputs.length && (capabilities.maxImages as number) > 0)
         && Number.isSafeInteger(capabilities.maxCount) && (capabilities.maxCount as number) >= 1 && (capabilities.maxCount as number) <= 10
-        && typeof capabilities.mask === 'boolean' && typeof capabilities.pixelSize === 'boolean' && capabilities.storyboard === false
+        && typeof capabilities.mask === 'boolean' && typeof capabilities.endpointValidatesOptions === 'boolean'
+        && typeof capabilities.pixelSize === 'boolean' && capabilities.storyboard === false
         && (capabilities.pixelSize ? isPixelSizeLimits(capabilities.pixelSizeLimits) : capabilities.pixelSizeLimits === undefined)
         && (capabilities.sizes === undefined || (Array.isArray(capabilities.sizes) && capabilities.sizes.every((size) => typeof size === 'string' && size.length > 0 && size.length <= 128)))
         && (capabilities.durationsSeconds === undefined || (Array.isArray(capabilities.durationsSeconds) && capabilities.durationsSeconds.every((duration) => Number.isSafeInteger(duration) && duration > 0)));
@@ -121,7 +126,8 @@ export async function submitPluginVideo(
   request: AppModelRequest & { readonly kind: 'video' },
   signal: AbortSignal,
 ): Promise<AppVideoTaskResult> {
-  if (!isRecord(request) || request.kind !== 'video') throw new Error('Video submission requires a video request.');
+  validateMediaRequest(request);
+  if (request.kind !== 'video') throw Object.assign(new Error('Video submission requires a video request.'), { code: 'invalid-request' });
   return videoTaskOutput(await requestPluginMedia(issuer, port, 'submitVideo', request, signal));
 }
 
@@ -179,6 +185,19 @@ async function requestPluginMedia(
     && typeof result.error === 'string' && result.error.length > 0 && result.error.length <= 2000) throw Object.assign(new Error(result.error), { code: result.code });
   if (status !== 200) throw new Error('Model generation failed. Check the configured model and provider account.');
   return result;
+}
+
+function validateMediaRequest(request: AppModelRequest): void {
+  if (!isRecord(request) || Object.keys(request).some((key) => !['kind', 'prompt', 'selectionId', 'images', 'imageInput', 'mask', 'size', 'durationSeconds', 'count'].includes(key))
+    || !['image', 'video'].includes(request.kind) || typeof request.prompt !== 'string'
+    || (request.imageInput !== undefined && (request.kind !== 'video' || !isVideoImageInput(request.imageInput)
+      || !Array.isArray(request.images) || request.images.length === 0
+      || request.imageInput === 'first-frame' && request.images.length !== 1
+      || request.imageInput === 'first-last-frame' && request.images.length !== 2))) throw Object.assign(new Error('Invalid media generation request.'), { code: 'invalid-request' });
+}
+
+function isVideoImageInput(value: unknown): boolean {
+  return value === 'reference' || value === 'first-frame' || value === 'first-last-frame';
 }
 
 function isPixelSizeLimits(value: unknown): boolean {

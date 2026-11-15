@@ -1,8 +1,8 @@
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { extname, relative, sep } from 'node:path';
 import { parse as parseYaml } from 'yaml';
+import { SKILL_BUNDLE_MAX_FILES } from '../../../src/types/skill';
 
-const SKILL_IMPORT_MAX_FILES = 256;
 const SKILL_IMPORT_MAX_BYTES = 5 * 1024 * 1024;
 const SKILL_IMPORT_MAX_DEPTH = 8;
 const SKILL_IMPORT_MAX_KEY_BYTES = 96;
@@ -85,7 +85,7 @@ async function readBoundedText(filePath: string): Promise<string> {
 }
 
 async function collectSkillFiles(root: string, current: string, files: Array<{ path: string; content: string }>, depth: number, total = { value: 0 }): Promise<void> {
-  if (depth > SKILL_IMPORT_MAX_DEPTH || files.length >= SKILL_IMPORT_MAX_FILES) throw new Error('invalid');
+  if (depth > SKILL_IMPORT_MAX_DEPTH) throw new Error('invalid');
   for (const entry of await readdir(current, { withFileTypes: true })) {
     if (entry.name === '.git' || entry.name === 'node_modules' || entry.name.startsWith('.')) continue;
     const absolute = `${current}${sep}${entry.name}`;
@@ -94,6 +94,7 @@ async function collectSkillFiles(root: string, current: string, files: Array<{ p
       continue;
     }
     if (!entry.isFile()) continue;
+    if (files.length >= SKILL_BUNDLE_MAX_FILES) throw new Error('invalid');
     const relativePath = relative(root, absolute).split(sep).join('/');
     if (!relativePath || relativePath.includes('..')) throw new Error('invalid');
     const content = await readBoundedText(absolute);

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::OpenClawGateway;
@@ -16,6 +17,10 @@ pub async fn await_cron_execution(
 }
 
 impl OpenClawGateway {
+    pub fn set_cron_change_sink(&self, sink: Option<watch::Sender<()>>) {
+        self.client.set_cron_change_sink(sink);
+    }
+
     pub async fn admit_cron_execution(
         &self,
         job_id: String,

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
 import { request } from 'https';
 import path from 'path';
 import { logger } from '../../utils/logger';
-import { getOpenClawConfigDir } from '../../utils/paths';
+import { getStorageLayout } from '../storage';
 
 const UV_PYTHON_INSTALL_MIRROR_URL = 'https://registry.npmmirror.com/-/binary/python-build-standalone/';
 const UV_INDEX_URL = 'https://pypi.tuna.tsinghua.edu.cn/simple/';
@@ -28,7 +28,7 @@ function buildMatchaClawUvConfigToml(): string {
 }
 
 export function getMatchaClawUvConfigFilePath(): string {
-  return path.join(getOpenClawConfigDir(), 'matchaclaw', 'uv.toml');
+  return path.join(getStorageLayout().tools, 'uv.toml');
 }
 
 function ensureMatchaClawUvConfigFile(): string | null {

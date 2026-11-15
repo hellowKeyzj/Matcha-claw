@@ -6,8 +6,7 @@ import type { AppPluginManifest } from './manifest.js';
 import { MAX_APP_PLUGIN_ZIP_BYTES, MAX_APP_PLUGIN_CONTENT_BYTES, MAX_APP_PLUGIN_FILE_BYTES, MAX_APP_PLUGIN_FILES } from './limits.js';
 
 export { MAX_APP_PLUGIN_ZIP_BYTES, MAX_APP_PLUGIN_CONTENT_BYTES, MAX_APP_PLUGIN_FILE_BYTES, MAX_APP_PLUGIN_FILES } from './limits.js';
-const MAX_MANIFEST_BYTES = 64 * 1024;
-const MAX_SCHEMA_BYTES = 16 * 1024;
+const MAX_CONTRIBUTIONS_PER_KIND = 256;
 const utf8 = new TextDecoder('utf-8', { fatal: true });
 
 export class AppPluginError extends Error {
@@ -52,11 +51,8 @@ function requirePackagePath(value: unknown): asserts value is string {
     && !part.endsWith('.') && !/^(con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i.test(part)), 'Package path contains an alias or reserved name.');
 }
 
-function requireBoundedObject(value: unknown, label: string): Record<string, unknown> {
+function requireToolObject(value: unknown, label: string): Record<string, unknown> {
   requireValid(!!value && typeof value === 'object' && !Array.isArray(value), `${label} must be an object.`);
-  let json: string;
-  try { json = JSON.stringify(value); } catch { throw new AppPluginError('invalid_package', `${label} must be JSON serializable.`); }
-  requireValid(Buffer.byteLength(json, 'utf8') <= MAX_SCHEMA_BYTES, `${label} must be at most ${MAX_SCHEMA_BYTES} bytes.`);
   return value as Record<string, unknown>;
 }
 
@@ -90,7 +86,7 @@ export function validateAppPluginManifest(value: unknown): AppPluginManifest {
   requireValid(manifest.background === undefined || (manifest.background === true && (manifest.main !== undefined || manifest.backend !== undefined)), 'Background activation requires a declared backend and background: true.');
   const contributes = requireObject(manifest.contributes, ['readers', 'connectors', 'applications', 'chat', 'tools']);
   for (const key of ['readers', 'connectors', 'applications', 'tools'] as const) {
-    requireValid(contributes[key] === undefined || (Array.isArray(contributes[key]) && contributes[key].length <= 32), `At most 32 ${key} are supported.`);
+    requireValid(contributes[key] === undefined || (Array.isArray(contributes[key]) && contributes[key].length <= MAX_CONTRIBUTIONS_PER_KIND), `At most ${MAX_CONTRIBUTIONS_PER_KIND} ${key} are supported.`);
   }
   const readers = (contributes.readers ?? []) as unknown[];
   const connectors = (contributes.connectors ?? []) as unknown[];
@@ -188,11 +184,13 @@ export function validateAppPluginManifest(value: unknown): AppPluginManifest {
     requireValid(!toolNames.has(tool.name), 'Duplicate tool name.');
     toolNames.add(tool.name);
     requireText(tool.description, 2000, 'tool description');
-    requireValid(requireBoundedObject(tool.inputSchema, 'Tool input schema').type === 'object', 'Tool input schema must have type object.');
-    if (tool.outputSchema !== undefined) requireValid(requireBoundedObject(tool.outputSchema, 'Tool output schema').type === 'object', 'Tool output schema must have type object.');
-    if (tool._meta !== undefined) requireBoundedObject(tool._meta, 'Tool metadata');
+    requireValid(requireToolObject(tool.inputSchema, 'Tool input schema').type === 'object', 'Tool input schema must have type object.');
+    if (tool.outputSchema !== undefined) requireValid(requireToolObject(tool.outputSchema, 'Tool output schema').type === 'object', 'Tool output schema must have type object.');
+    if (tool._meta !== undefined) requireToolObject(tool._meta, 'Tool metadata');
   }
-  requireValid(Buffer.byteLength(JSON.stringify(manifest), 'utf8') <= MAX_MANIFEST_BYTES, 'Plugin manifest is too large.');
+  let json: string;
+  try { json = JSON.stringify(manifest); } catch { throw new AppPluginError('invalid_package', 'Plugin manifest must be JSON serializable.'); }
+  requireValid(Buffer.byteLength(json, 'utf8') <= MAX_APP_PLUGIN_FILE_BYTES, `A package file must be at most ${MAX_APP_PLUGIN_FILE_BYTES / 1024 / 1024} MiB.`);
   return structuredClone(manifest) as unknown as AppPluginManifest;
 }
 
@@ -210,7 +208,8 @@ function decodeText(bytes: Uint8Array): string {
 function validatePackageFiles(files: ReadonlyMap<string, Uint8Array>): AppPluginManifest {
   requireValid(files.size > 0 && files.size <= MAX_APP_PLUGIN_FILES, `Package must contain 1 to ${MAX_APP_PLUGIN_FILES} files.`);
   const manifestBytes = files.get('manifest.json');
-  requireValid(manifestBytes && manifestBytes.length <= MAX_MANIFEST_BYTES, 'Package must contain a bounded root manifest.json.');
+  requireValid(manifestBytes, 'Package must contain a root manifest.json.');
+  requireValid(manifestBytes.length <= MAX_APP_PLUGIN_FILE_BYTES, `A package file must be at most ${MAX_APP_PLUGIN_FILE_BYTES / 1024 / 1024} MiB.`);
   let manifestValue: unknown;
   try { manifestValue = JSON.parse(decodeText(manifestBytes)); } catch { throw new AppPluginError('invalid_package', 'Package manifest JSON is invalid.'); }
   const manifest = validateAppPluginManifest(manifestValue);
@@ -321,7 +320,7 @@ function readZipDirectory(bytes: Buffer): ZipEntry[] {
     requirePackagePath(name);
     requireValid(!aliases.has(name.toLowerCase()), 'Duplicate or aliased ZIP entry.');
     aliases.add(name.toLowerCase());
-    requireValid(size <= MAX_APP_PLUGIN_FILE_BYTES && (name !== 'manifest.json' || size <= MAX_MANIFEST_BYTES), `ZIP entries must be at most ${MAX_APP_PLUGIN_FILE_BYTES / 1024 / 1024} MiB and manifest.json at most ${MAX_MANIFEST_BYTES / 1024} KiB.`);
+    requireValid(size <= MAX_APP_PLUGIN_FILE_BYTES, `ZIP entries must be at most ${MAX_APP_PLUGIN_FILE_BYTES / 1024 / 1024} MiB.`);
     total += size;
     requireValid(total <= MAX_APP_PLUGIN_CONTENT_BYTES, `Unpacked ZIP must be at most ${MAX_APP_PLUGIN_CONTENT_BYTES / 1024 / 1024} MiB.`);
     validateExtra(bytes, cursor + 46 + nameLength, cursor + 46 + nameLength + extraLength);

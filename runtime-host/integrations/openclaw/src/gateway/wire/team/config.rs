@@ -209,6 +209,7 @@ impl ConfigAgentPatch {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn external(agent_id: String) -> Self {
         Self {
             agent_id,
@@ -230,36 +231,30 @@ impl ConfigAgentPatch {
             return Err(WireError::InvalidConfigSetRequest);
         }
         let prior_entry = entries.get(&self.agent_id).cloned();
+        if self.managed.is_none() && prior_entry.is_none() {
+            return Err(WireError::InvalidConfigSetRequest);
+        }
         let mut entry = match &prior_entry {
             Some(Value::Object(entry)) => entry.clone(),
             None => Default::default(),
             _ => return Err(WireError::InvalidConfigSetRequest),
         };
         let external = self.managed.is_none();
-        // Native redaction cannot reconstruct secrets after their subtree is replaced.
-        if external
-            && ["tools", "sandbox"]
-                .iter()
-                .filter_map(|key| entry.get(*key))
-                .any(contains_redacted_value)
-        {
-            return Err(WireError::InvalidConfigSetRequest);
-        }
         if let Some((name, workspace)) = self.managed {
             if !valid_string(&name) || !valid_string(&workspace) {
                 return Err(WireError::InvalidConfigSetRequest);
             }
             entry.insert("name".into(), Value::String(name));
             entry.insert("workspace".into(), Value::String(workspace));
+            let mut tools = serde_json::json!({
+                "profile": "full", "deny": ["sessions_spawn", "sessions_yield", "subagents"]
+            });
+            if !self.tools.is_empty() {
+                tools["alsoAllow"] = serde_json::json!(self.tools);
+            }
+            entry.insert("tools".into(), tools);
+            entry.insert("sandbox".into(), serde_json::json!({"mode": "off"}));
         }
-        let mut tools = serde_json::json!({
-            "profile": "full", "deny": ["sessions_spawn", "sessions_yield", "subagents"]
-        });
-        if !self.tools.is_empty() {
-            tools["alsoAllow"] = serde_json::json!(self.tools);
-        }
-        entry.insert("tools".into(), tools);
-        entry.insert("sandbox".into(), serde_json::json!({"mode": "off"}));
         let expected_entry = Value::Object(entry);
         entries.insert(self.agent_id.clone(), expected_entry.clone());
         Ok(ConfigRestoreFact {
@@ -268,15 +263,6 @@ impl ConfigAgentPatch {
             prior_entry,
             external,
         })
-    }
-}
-
-fn contains_redacted_value(value: &Value) -> bool {
-    match value {
-        Value::String(value) => value == "__OPENCLAW_REDACTED__",
-        Value::Array(values) => values.iter().any(contains_redacted_value),
-        Value::Object(values) => values.values().any(contains_redacted_value),
-        _ => false,
     }
 }
 
@@ -309,6 +295,36 @@ struct ConfigRestoreFact {
 }
 
 impl ConfigRestoreFacts {
+    pub(crate) fn relocate_storage(
+        value: &mut Value,
+        rebase: &mut impl FnMut(&str) -> Result<Option<String>, ()>,
+    ) -> Result<(), ()> {
+        let facts = Self::from_private_value(value.clone()).map_err(|_| ())?;
+        for (stored, mut fact) in value.as_array_mut().ok_or(())?.iter_mut().zip(facts.0) {
+            for entry in std::iter::once(&mut fact.expected_entry).chain(fact.prior_entry.iter_mut()) {
+                for pointer in [
+                    "/workspace", "/cwd", "/agentDir", "/runtime/acp/cwd",
+                    "/sandbox/workspaceRoot", "/memorySearch/local/modelPath",
+                ] {
+                    if let Some(path) = entry.pointer_mut(pointer) {
+                        let replacement = rebase(path.as_str().ok_or(())?)?;
+                        if let Some(replacement) = replacement { *path = Value::String(replacement); }
+                    }
+                }
+                if let Some(paths) = entry.pointer_mut("/memorySearch/extraPaths") {
+                    for path in paths.as_array_mut().ok_or(())? {
+                        let path = if path.is_string() { path } else { path.get_mut("path").ok_or(())? };
+                        let replacement = rebase(path.as_str().ok_or(())?)?;
+                        if let Some(replacement) = replacement { *path = Value::String(replacement); }
+                    }
+                }
+            }
+            stored["expected_entry"] = fact.expected_entry;
+            stored["prior_entry"] = serde_json::to_value(fact.prior_entry).map_err(|_| ())?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn to_private_value(&self) -> Result<Value, WireError> {
         serde_json::to_value(&self.0).map_err(|_| WireError::InvalidConfigSetRequest)
     }

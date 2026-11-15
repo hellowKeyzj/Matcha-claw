@@ -17,7 +17,8 @@ use crate::{
 };
 
 const MAX_RESULTS: usize = 16;
-const MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
+// Leave bounded headroom above one worst-case bundle export.
+const MAX_RESULT_BYTES: usize = BUNDLE_RESULT_BUDGET.next_power_of_two();
 const RESULT_TTL: Duration = Duration::from_secs(10 * 60);
 // 64 KiB request strings retained in at most three lists, escaping <=6x.
 pub(crate) const SMALL_RESULT_BUDGET: usize = 2 * 1024 * 1024;
@@ -216,6 +217,18 @@ impl Results {
     }
 
     pub async fn complete(&self, call_id: &CallId, result: SkillResult) {
+        let bundle_budget = match &result {
+            SkillResult::BundleExport { skill_bundles, .. } => {
+                let text_bytes = skill_bundles
+                    .iter()
+                    .flatten()
+                    .flat_map(Bundle::files)
+                    .map(|file| file.path().len() + file.content().len())
+                    .sum();
+                Some(crate::bundle::json_budget(text_bytes))
+            }
+            _ => None,
+        };
         if let Some(entry) = self
             .0
             .lock()
@@ -223,6 +236,9 @@ impl Results {
             .iter_mut()
             .find(|entry| &entry.call_id == call_id)
         {
+            if let Some(budget) = bundle_budget {
+                entry.budget = budget;
+            }
             entry.result = Some(Arc::new(result));
             entry.completed = Some(Instant::now());
         }

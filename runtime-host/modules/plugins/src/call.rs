@@ -7,6 +7,8 @@ use crate::{ConfigurationOutcome, Operation, OperationOutcome};
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Outcome {
     Configured,
+    #[serde(rename = "defaultsUnconfirmed")]
+    DefaultsUnconfirmed,
     Rejected,
     Unknown,
 }
@@ -15,6 +17,7 @@ impl From<ConfigurationOutcome> for Outcome {
     fn from(outcome: ConfigurationOutcome) -> Self {
         match outcome {
             ConfigurationOutcome::Configured => Self::Configured,
+            ConfigurationOutcome::DefaultsUnconfirmed => Self::DefaultsUnconfirmed,
             ConfigurationOutcome::Rejected => Self::Rejected,
             ConfigurationOutcome::Unknown => Self::Unknown,
         }

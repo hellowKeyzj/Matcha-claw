@@ -552,7 +552,12 @@ impl SealedAgentStore {
             SEALED_AGENT_PACKAGE_EXTENSION,
         )?;
         let installed_path = self.install_receipt_locked(&workspace, &receipt, &file_name)?;
-        self.remove_other_packages_locked(package.agent_key(), &workspace, &installed_path)?;
+        self.remove_other_packages_locked(
+            package.agent_key(),
+            &workspace,
+            &installed_path,
+            receipt.package_sha256(),
+        )?;
         Ok(SealedAgentPackageExport {
             agent_key,
             file_name,
@@ -856,12 +861,11 @@ impl SealedAgentStore {
                 Ok(_) => {}
                 Err(SealedResourceError::AlreadyExists) => {
                     let expected_path = workspace.join(receipt.package_file_name());
-                    match self
-                        .find_sealed_package_in_workspace_locked(package.agent_key(), &workspace)?
-                    {
-                        Some((path, _)) if path == expected_path => {}
-                        _ => return Err(SealedResourceError::AlreadyExists),
+                    if !install_file_matches(&expected_path, receipt.package_bytes())? {
+                        return Err(SealedResourceError::AlreadyExists);
                     }
+                    self.matching_package_sha256_locked(&expected_path, package.agent_key())?
+                        .ok_or(SealedResourceError::AlreadyExists)?;
                 }
                 Err(error) => return Err(error),
             }
@@ -880,6 +884,7 @@ impl SealedAgentStore {
             package.agent_key(),
             &workspace,
             &workspace.join(receipt.package_file_name()),
+            receipt.package_sha256(),
         )
         .map_err(|error| SealedAgentInstallError::Committed {
             entry: entry.clone(),
@@ -971,13 +976,13 @@ impl SealedAgentStore {
             if !metadata.is_file() || !is_sealed_package_path(&path) {
                 continue;
             }
-            let (key, target, package_sha256) = self.package_identity_path_locked(&path)?;
-            if target == self.root.target() && &key == agent_key {
-                if found.is_some() {
-                    return Err(SealedResourceError::Rejected);
-                }
-                found = Some((path, package_sha256));
+            let Some(package_sha256) = self.matching_package_sha256_locked(&path, agent_key)? else {
+                continue;
+            };
+            if found.is_some() {
+                return Err(SealedResourceError::Rejected);
             }
+            found = Some((path, package_sha256));
         }
         Ok(found)
     }
@@ -1020,27 +1025,23 @@ impl SealedAgentStore {
         })
     }
 
-    fn package_identity_path_locked(
+    fn matching_package_sha256_locked(
         &self,
         path: &Path,
-    ) -> Result<(AgentKey, SealedAgentTarget, String), SealedResourceError> {
+        agent_key: &AgentKey,
+    ) -> Result<Option<String>, SealedResourceError> {
         let bytes = read_package_file(path, SealedResourceError::Unknown)?;
+        let manifest = SealedAgentPackage::open_manifest(&bytes)?;
+        if manifest.target() != self.root.target() || manifest.agent_key() != agent_key {
+            return Ok(None);
+        }
         let package_sha256 = hex_digest(&bytes);
         if let Some(metadata) = self.cloud_metadata(&package_sha256)? {
             metadata.ensure_matches(SealedCloudPackageType::Agent, &package_sha256)?;
-            let manifest = SealedAgentPackage::open_manifest(&bytes)?;
-            return Ok((
-                manifest.agent_key().clone(),
-                manifest.target(),
-                package_sha256,
-            ));
+        } else {
+            self.open_package_bytes_locked(&bytes)?;
         }
-        let package = self.open_package_bytes_locked(&bytes)?;
-        Ok((
-            package.agent_key().clone(),
-            package.target(),
-            package_sha256,
-        ))
+        Ok(Some(package_sha256))
     }
 
     fn remove_package_path_locked(
@@ -1145,6 +1146,7 @@ impl SealedAgentStore {
         agent_key: &AgentKey,
         workspace: &Path,
         keep_path: &Path,
+        keep_sha256: &str,
     ) -> Result<(), SealedResourceError> {
         for entry in fs::read_dir(workspace).map_err(|_| SealedResourceError::Unknown)? {
             let entry = entry.map_err(|_| SealedResourceError::Unknown)?;
@@ -1159,9 +1161,18 @@ impl SealedAgentStore {
             if !metadata.is_file() || !is_sealed_package_path(&path) {
                 continue;
             }
-            let (key, target, package_sha256) = self.package_identity_path_locked(&path)?;
-            if target == self.root.target() && &key == agent_key {
-                self.remove_package_path_locked(&path, &package_sha256)?;
+            // Replacement needs the old package's identity, not its decrypted contents.
+            let bytes = read_package_file(&path, SealedResourceError::Unknown)?;
+            let manifest = SealedAgentPackage::open_manifest(&bytes)?;
+            if manifest.target() == self.root.target() && manifest.agent_key() == agent_key {
+                let package_sha256 = hex_digest(&bytes);
+                if let Some(metadata) = self.cloud_metadata(&package_sha256)? {
+                    metadata.ensure_matches(SealedCloudPackageType::Agent, &package_sha256)?;
+                }
+                fs::remove_file(&path).map_err(|_| SealedResourceError::Unknown)?;
+                if package_sha256 != keep_sha256 {
+                    self.remove_package_binding_locked(&package_sha256)?;
+                }
             }
         }
         Ok(())

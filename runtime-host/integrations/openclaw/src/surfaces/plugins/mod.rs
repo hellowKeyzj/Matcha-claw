@@ -1,6 +1,8 @@
 pub mod gateway;
 
-use std::{future::Future, sync::Arc};
+use std::sync::Arc;
+
+use foundation::process::supervision::SupervisorPhase;
 
 use plugins_module::{
     Catalog, CatalogEntry, ConfigurationOutcome, Execution, Operation, OperationOutcome,
@@ -14,7 +16,8 @@ pub trait OpenClawPluginsAdmissionPort: Send + Sync {
     fn admit_openclaw_plugins_request(&self) -> bool;
 }
 
-pub trait OpenClawPluginsRestartPort: Send + Sync {
+pub trait OpenClawPluginsLifecyclePort: Send + Sync {
+    fn start_openclaw_runtime<'a>(&'a self) -> PluginsFuture<'a, bool>;
     /// Called only within an admitted plugin mutation, including its shutdown drain.
     fn restart_openclaw_runtime<'a>(&'a self) -> PluginsFuture<'a, bool>;
 }
@@ -23,29 +26,77 @@ pub trait OpenClawPluginsRestartPort: Send + Sync {
 pub struct OpenClawPluginsPort {
     admission: Arc<dyn OpenClawPluginsAdmissionPort>,
     driver: Arc<OpenClawDriver>,
-    restart: Arc<dyn OpenClawPluginsRestartPort>,
+    lifecycle: Arc<dyn OpenClawPluginsLifecyclePort>,
 }
 
 impl OpenClawPluginsPort {
     pub fn new(
         admission: Arc<dyn OpenClawPluginsAdmissionPort>,
         driver: Arc<OpenClawDriver>,
-        restart: Arc<dyn OpenClawPluginsRestartPort>,
+        lifecycle: Arc<dyn OpenClawPluginsLifecyclePort>,
     ) -> Self {
         Self {
             admission,
             driver,
-            restart,
+            lifecycle,
         }
     }
 
     fn open_claw_is_running(&self) -> bool {
         self.driver.as_ref().readiness()
     }
-}
 
-async fn restart_open_claw_runtime(restart: Arc<dyn OpenClawPluginsRestartPort>) -> bool {
-    restart.restart_openclaw_runtime().await
+    async fn configure_plugin(&self, plugin_id: &str, enabled: bool) -> ConfigurationOutcome {
+        let phase = self.driver.snapshot().phase();
+        if !matches!(phase, SupervisorPhase::Idle | SupervisorPhase::Running) {
+            return ConfigurationOutcome::Unknown;
+        }
+        let plugins = self.driver.plugins();
+        let toggle = match plugins.prepare_toggle(plugin_id, enabled) {
+            Ok(toggle) => toggle,
+            Err(outcome) => return map_configuration_outcome(outcome),
+        };
+        // A running Gateway keeps its startup inventory. Only changed code needs a new one.
+        let ready = match phase {
+            SupervisorPhase::Idle => self.lifecycle.start_openclaw_runtime().await,
+            SupervisorPhase::Running if toggle.artifact_changed => {
+                self.lifecycle.restart_openclaw_runtime().await
+            }
+            _ => true,
+        };
+        if !ready {
+            return ConfigurationOutcome::Unknown;
+        }
+        let client = self.driver.gateway.client();
+        let switch = match gateway::configuration::set_enabled(
+            &client, &toggle, &plugins, &self.driver.openclaw_dir,
+        ).await {
+            Ok(switch) => switch,
+            Err(outcome) => return outcome,
+        };
+        if matches!(switch, gateway::configuration::SwitchRestart::HostRequired)
+            && !self.lifecycle.restart_openclaw_runtime().await
+        {
+            return ConfigurationOutcome::Unknown;
+        }
+        let Ok(defaults) = gateway::configuration::apply_defaults(&client, &toggle, &switch).await
+        else {
+            return ConfigurationOutcome::DefaultsUnconfirmed;
+        };
+        let effects = plugins.finish_toggle(&toggle, &client).await;
+        let prompt_ready = match defaults {
+            gateway::configuration::DefaultsApplication::Applied => true,
+            gateway::configuration::DefaultsApplication::RestartForPrompt => {
+                self.lifecycle.restart_openclaw_runtime().await
+            }
+            gateway::configuration::DefaultsApplication::PromptUnconfirmed => false,
+        };
+        if effects.is_ok() && prompt_ready {
+            ConfigurationOutcome::Configured
+        } else {
+            ConfigurationOutcome::DefaultsUnconfirmed
+        }
+    }
 }
 
 impl plugins_module::ports::PluginsPort for OpenClawPluginsPort {
@@ -58,16 +109,7 @@ impl plugins_module::ports::PluginsPort for OpenClawPluginsPort {
         plugin_id: String,
         enabled: bool,
     ) -> PluginsFuture<'a, Result<ConfigurationOutcome, ()>> {
-        Box::pin(async move {
-            let restart = Arc::clone(&self.restart);
-            Ok(self
-                .driver
-                .plugin_provider()
-                .set_enabled_with_restart(&plugin_id, enabled, move || {
-                    restart_open_claw_runtime(restart)
-                })
-                .await)
-        })
+        Box::pin(async move { Ok(self.configure_plugin(&plugin_id, enabled).await) })
     }
 
     fn operation_admitted<'a>(
@@ -79,14 +121,19 @@ impl plugins_module::ports::PluginsPort for OpenClawPluginsPort {
             if !self.open_claw_is_running() {
                 return Ok(OperationOutcome::Unknown);
             }
-            let restart = Arc::clone(&self.restart);
-            Ok(self
-                .driver
-                .plugin_provider()
-                .operation_with_restart(operation, &plugin_id, move || {
-                    restart_open_claw_runtime(restart)
-                })
-                .await)
+            let provider = self.driver.plugin_provider();
+            let outcome = provider.operation(operation, &plugin_id);
+            if outcome != OperationOutcome::Configured {
+                return Ok(outcome);
+            }
+            if !self.lifecycle.restart_openclaw_runtime().await {
+                return Ok(OperationOutcome::Unknown);
+            }
+            Ok(if operation == Operation::Uninstall {
+                provider.finalize_uninstall(&plugin_id)
+            } else {
+                outcome
+            })
         })
     }
 
@@ -161,31 +208,6 @@ impl OpenClawPluginProvider {
             .map_err(|_| PluginError::Config)
     }
 
-    pub fn set_enabled(&self, plugin_id: &str, enabled: bool) -> ConfigurationOutcome {
-        map_configuration_outcome(self.projection.set_enabled(plugin_id, enabled))
-    }
-
-    pub async fn set_enabled_with_restart<R, Restart>(
-        &self,
-        plugin_id: &str,
-        enabled: bool,
-        restart: R,
-    ) -> ConfigurationOutcome
-    where
-        R: FnOnce() -> Restart,
-        Restart: Future<Output = bool>,
-    {
-        let outcome = self.set_enabled(plugin_id, enabled);
-        if outcome != ConfigurationOutcome::Configured {
-            return outcome;
-        }
-        if restart().await {
-            outcome
-        } else {
-            ConfigurationOutcome::Unknown
-        }
-    }
-
     pub fn operation(&self, operation: Operation, plugin_id: &str) -> OperationOutcome {
         map_operation_outcome(self.projection.operation(
             match operation {
@@ -199,30 +221,6 @@ impl OpenClawPluginProvider {
 
     pub fn finalize_uninstall(&self, plugin_id: &str) -> OperationOutcome {
         map_operation_outcome(self.projection.finalize_uninstall(plugin_id))
-    }
-
-    pub async fn operation_with_restart<R, Restart>(
-        &self,
-        operation: Operation,
-        plugin_id: &str,
-        restart: R,
-    ) -> OperationOutcome
-    where
-        R: FnOnce() -> Restart,
-        Restart: Future<Output = bool>,
-    {
-        let outcome = self.operation(operation, plugin_id);
-        if outcome != OperationOutcome::Configured {
-            return outcome;
-        }
-        if !restart().await {
-            return OperationOutcome::Unknown;
-        }
-        if operation == Operation::Uninstall {
-            self.finalize_uninstall(plugin_id)
-        } else {
-            OperationOutcome::Configured
-        }
     }
 }
 

@@ -1,0 +1,20 @@
+import { notes } from '@serenity-js/core';
+import { Attribute, CssClasses, Text, Value } from '@serenity-js/web';
+import { AdvancedSettingsPage } from '../pages/advanced-settings.page.js';
+
+type AdvancedSettingsNotes = { advancedSettingsOriginalMode: string; advancedSettingsRuntime: unknown; advancedSettingsUnchanged: boolean };
+export const AdvancedSettingsOriginalMode = () => notes<AdvancedSettingsNotes>().get('advancedSettingsOriginalMode');
+export const AdvancedSettingsBaselineWasSaved = () => notes<AdvancedSettingsNotes>().has('advancedSettingsOriginalMode');
+export const AdvancedSettingsUnchanged = () => notes<AdvancedSettingsNotes>().get('advancedSettingsUnchanged');
+export const DeveloperMode = () => Attribute.called('data-state').of(AdvancedSettingsPage.toggle);
+export const TelemetryHistoryOnly = () => Attribute.called('data-state').of(AdvancedSettingsPage.historyOnly);
+export const TelemetrySample = () => Value.of(AdvancedSettingsPage.sample);
+export const TelemetryDirectionIsAscending = () => Text.of(AdvancedSettingsPage.direction).as(text => /^(升序|asc|昇順)$/.test(text));
+export const TelemetryAllTimeIsSelected = () => CssClasses.of(AdvancedSettingsPage.allTime).as(classes => classes.includes('bg-[hsl(var(--shell-icon-active))]'));
+export const TelemetryFiveMinutesIsSelected = () => CssClasses.of(AdvancedSettingsPage.fiveMinutes).as(classes => classes.includes('bg-[hsl(var(--shell-icon-active))]'));
+export const TelemetryFifteenMinutesIsSelected = () => CssClasses.of(AdvancedSettingsPage.fifteenMinutes).as(classes => classes.includes('bg-[hsl(var(--shell-icon-active))]'));
+export const TelemetrySixtyMinutesIsSelected = () => CssClasses.of(AdvancedSettingsPage.sixtyMinutes).as(classes => classes.includes('bg-[hsl(var(--shell-icon-active))]'));
+export const TelemetryCountIsSelected = () => CssClasses.of(AdvancedSettingsPage.sortCount).as(classes => classes.includes('bg-[hsl(var(--shell-icon-active))]'));
+export const TelemetryAverageIsSelected = () => CssClasses.of(AdvancedSettingsPage.sortAverage).as(classes => classes.includes('bg-[hsl(var(--shell-icon-active))]'));
+export const TelemetryP95IsSelected = () => CssClasses.of(AdvancedSettingsPage.sortP95).as(classes => classes.includes('bg-[hsl(var(--shell-icon-active))]'));
+export const TelemetryP99IsSelected = () => CssClasses.of(AdvancedSettingsPage.sortP99).as(classes => classes.includes('bg-[hsl(var(--shell-icon-active))]'));

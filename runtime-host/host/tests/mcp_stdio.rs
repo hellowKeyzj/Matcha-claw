@@ -707,6 +707,8 @@ fn run_with_host(home: &Home, input: &[u8]) -> std::process::Output {
         .unwrap(),
         organization_store: organization::open_organization_store(&home.0.join("state")).unwrap(),
         runtime_state_dir: home.0.join("state"),
+        product_state_dir: home.0.join("openclaw-state"),
+        runtime_local_dir: home.0.join("runtime-local"),
         world_postgres: None,
         world_storage_targets: Vec::new(),
         world_source_access: None,
@@ -868,16 +870,16 @@ fn prepare_evidence_run(home: &Home) {
                 .manual_team_materialize(
                     team_id.clone(),
                     "Team One".into(),
-                    RuntimeEndpointReference::try_new(
-                        runtime_directory::RuntimeDriverIdentity::open_claw()
-                            .runtime_endpoint_reference(),
-                    )
-                    .unwrap(),
                     vec![
                         organization::ManualTeamRoleBinding::try_new(
                             RoleId::try_new("leader").unwrap(),
                             "Leader",
                             organization::ManagedAgentReference::try_new("leader").unwrap(),
+                            RuntimeEndpointReference::try_new(
+                                runtime_directory::RuntimeDriverIdentity::open_claw()
+                                    .runtime_endpoint_reference(),
+                            )
+                            .unwrap(),
                             true,
                         )
                         .unwrap(),

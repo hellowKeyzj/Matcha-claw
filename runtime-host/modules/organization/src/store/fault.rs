@@ -37,6 +37,31 @@ pub enum RuntimeGraphError {
     EmptyPrompt(crate::NodeId),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SchemaUpgradeStage {
+    Preflight,
+    Backup,
+    Write,
+    Verification,
+}
+
+impl SchemaUpgradeStage {
+    pub(super) fn failure(self, cause: StoreFault) -> StoreFault {
+        StoreFault::SchemaUpgrade { stage: self, cause: Box::new(cause) }
+    }
+}
+
+impl fmt::Display for SchemaUpgradeStage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Preflight => "preflight",
+            Self::Backup => "backup",
+            Self::Write => "write",
+            Self::Verification => "verification",
+        })
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StoreFault {
     WriterBusy,
@@ -47,6 +72,10 @@ pub enum StoreFault {
     CommitOutcomeUnknown(io::ErrorKind),
     RecoveryRequired,
     MigrationRequired,
+    SchemaUpgrade {
+        stage: SchemaUpgradeStage,
+        cause: Box<StoreFault>,
+    },
     RecordTooLarge,
     LogFull,
     EpochOverflow,
@@ -78,23 +107,28 @@ impl fmt::Display for StoreFault {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::WriterBusy => formatter.write_str("organization durable facts writer is busy"),
-            Self::Lock(_) => {
-                formatter.write_str("organization durable facts writer lock could not be acquired")
+            Self::Lock(kind) => {
+                write!(formatter, "organization durable facts writer lock could not be acquired ({kind:?})")
             }
-            Self::Read(_) => formatter.write_str("organization durable facts could not be read"),
-            Self::Recovery(_) => {
-                formatter.write_str("organization durable facts recovery could not complete")
+            Self::Read(kind) => write!(formatter, "organization durable facts could not be read ({kind:?})"),
+            Self::Recovery(kind) => {
+                write!(formatter, "organization durable facts recovery could not complete ({kind:?})")
             }
-            Self::Commit(_) => {
-                formatter.write_str("organization durable facts could not be committed")
+            Self::Commit(kind) => {
+                write!(formatter, "organization durable facts could not be committed ({kind:?})")
             }
-            Self::CommitOutcomeUnknown(_) => formatter.write_str(
-                "organization durable facts commit outcome is unknown; reopen before retrying",
+            Self::CommitOutcomeUnknown(kind) => write!(
+                formatter,
+                "organization durable facts commit outcome is unknown ({kind:?}); reopen before retrying",
             ),
             Self::RecoveryRequired => formatter
                 .write_str("organization durable facts require reopening before another mutation"),
             Self::MigrationRequired => formatter
                 .write_str("organization state requires explicit offline migration before startup"),
+            Self::SchemaUpgrade { stage, cause } => write!(
+                formatter,
+                "organization schema 2 -> 3 upgrade failed at {stage}: {cause}",
+            ),
             Self::RecordTooLarge => {
                 formatter.write_str("organization durable facts record exceeds the durable limit")
             }
@@ -161,4 +195,11 @@ impl fmt::Display for StoreFault {
     }
 }
 
-impl std::error::Error for StoreFault {}
+impl std::error::Error for StoreFault {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::SchemaUpgrade { cause, .. } => Some(cause.as_ref()),
+            _ => None,
+        }
+    }
+}

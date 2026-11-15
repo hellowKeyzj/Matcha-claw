@@ -70,6 +70,10 @@ pub fn project_control_configured_result() -> Value {
     json!({ "result": { "outcome": "configured" } })
 }
 
+pub(crate) fn project_control_defaults_unconfirmed() -> Value {
+    json!({ "outcome": crate::call::Outcome::DefaultsUnconfirmed })
+}
+
 pub fn project_control_unknown_outcome() -> Value {
     json!({ "outcome": "unknown" })
 }

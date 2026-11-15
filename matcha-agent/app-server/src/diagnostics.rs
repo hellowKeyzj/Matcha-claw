@@ -198,7 +198,7 @@ impl Diagnostics {
 
     pub async fn retention_status(&self) -> rpc::Result<Value> {
         self.database
-            .call(|connection| {
+            .read(|connection| {
                 let (count, oldest_at_ms, newest_at_ms) = connection
                     .query_row(
                         "SELECT COUNT(*), MIN(at_ms), MAX(at_ms) FROM diagnostics_records",
@@ -229,8 +229,6 @@ impl Diagnostics {
             return Err(rpc::Error::method(method));
         }
         let query: Query = rpc::params(params)?;
-        let after_id = i64::try_from(query.after_id)
-            .map_err(|_| rpc::Error::invalid("afterId exceeds SQLite's integer range"))?;
         let limit = i64::try_from(query.limit)
             .ok()
             .filter(|limit| *limit > 0)
@@ -240,11 +238,55 @@ impl Diagnostics {
                 "nativeRequestId requires its instanceId scope",
             ));
         }
-        let mut sql = String::from(
-            "SELECT id, at_ms, owner, operation, kind, context
-             FROM diagnostics_records WHERE id > ?",
-        );
-        let mut bindings = vec![rusqlite::types::Value::Integer(after_id)];
+        let (mut sql, mut bindings, cursor) = match query.order {
+            QueryOrder::Asc => {
+                if query.before_id.is_some() {
+                    return Err(rpc::Error::invalid("beforeId requires order \"desc\""));
+                }
+                let after_id = i64::try_from(query.after_id)
+                    .map_err(|_| rpc::Error::invalid("afterId exceeds SQLite's integer range"))?;
+                (
+                    String::from(
+                        "SELECT id, at_ms, owner, operation, kind, context
+                         FROM diagnostics_records WHERE id > ?",
+                    ),
+                    vec![rusqlite::types::Value::Integer(after_id)],
+                    QueryCursor::Asc(after_id),
+                )
+            }
+            QueryOrder::Desc => {
+                if query.after_id > 0 {
+                    return Err(rpc::Error::invalid(
+                        "afterId cannot be combined with order \"desc\"",
+                    ));
+                }
+                let before_id = query
+                    .before_id
+                    .map(|id| {
+                        i64::try_from(id).map_err(|_| {
+                            rpc::Error::invalid("beforeId exceeds SQLite's integer range")
+                        })
+                    })
+                    .transpose()?;
+                let (sql, bindings) = match before_id {
+                    Some(before_id) => (
+                        String::from(
+                            "SELECT id, at_ms, owner, operation, kind, context
+                             FROM diagnostics_records WHERE id < ?",
+                        ),
+                        vec![rusqlite::types::Value::Integer(before_id)],
+                    ),
+                    None => (
+                        String::from(
+                            "SELECT id, at_ms, owner, operation, kind, context
+                             FROM diagnostics_records WHERE 1 = 1",
+                        ),
+                        Vec::new(),
+                    ),
+                };
+                (sql, bindings, QueryCursor::Desc)
+            }
+        };
         for (column, field, value) in [
             ("owner", "owner", query.owner),
             ("operation", "operation", query.operation),
@@ -273,11 +315,14 @@ impl Diagnostics {
                 bindings.push(value.into());
             }
         }
-        sql.push_str(" ORDER BY id ASC LIMIT ?");
+        sql.push_str(match cursor {
+            QueryCursor::Asc(_) => " ORDER BY id ASC LIMIT ?",
+            QueryCursor::Desc => " ORDER BY id DESC LIMIT ?",
+        });
         bindings.push(limit.into());
         let mut response = self
             .database
-            .call(move |connection| {
+            .read(move |connection| {
                 let mut statement = connection
                     .prepare(&sql)
                     .map_err(|error| storage_error("diagnostics_query", error))?;
@@ -294,7 +339,7 @@ impl Diagnostics {
                     })
                     .map_err(|error| storage_error("diagnostics_query", error))?;
                 let mut items = Vec::new();
-                let mut next_after_id = after_id;
+                let mut last_id: Option<i64> = None;
                 for row in rows {
                     let (id, at_ms, owner, operation, kind, encoded) =
                         row.map_err(|error| storage_error("diagnostics_query", error))?;
@@ -323,9 +368,18 @@ impl Diagnostics {
                         "kind": kind,
                         "context": limit_context(project_context(context)),
                     }));
-                    next_after_id = id;
+                    last_id = Some(id);
                 }
-                Ok(json!({ "items": items, "nextAfterId": next_after_id }))
+                Ok(match cursor {
+                    QueryCursor::Asc(after_id) => json!({
+                        "items": items,
+                        "nextAfterId": last_id.unwrap_or(after_id),
+                    }),
+                    QueryCursor::Desc => json!({
+                        "items": items,
+                        "nextBeforeId": last_id,
+                    }),
+                })
             })
             .await?;
         response["writeFailuresSinceOpen"] = self.write_failures.load(Ordering::Relaxed).into();
@@ -333,13 +387,30 @@ impl Diagnostics {
     }
 }
 
-/// Exact-match AND filters; ascending durable ID cursor, not timestamp order.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum QueryOrder {
+    #[default]
+    Asc,
+    Desc,
+}
+
+#[derive(Clone, Copy)]
+enum QueryCursor {
+    Asc(i64),
+    Desc,
+}
+
+/// Exact-match AND filters; durable ID cursor (ascending by default, or descending for tail reads).
 /// A page defaults to 100 rows; callers may choose any positive SQLite limit.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Query {
     #[serde(default)]
     after_id: u64,
+    before_id: Option<u64>,
+    #[serde(default)]
+    order: QueryOrder,
     #[serde(default = "default_limit")]
     limit: u64,
     owner: Option<String>,

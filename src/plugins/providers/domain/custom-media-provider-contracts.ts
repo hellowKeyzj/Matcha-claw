@@ -6,7 +6,7 @@ import type {
 export type CustomMediaContract = {
   readonly id: CustomMediaApiProtocol;
   readonly label: string;
-  readonly runtimeApiProtocol: 'openai-responses' | 'google-generative-ai' | 'openai-completions';
+  readonly runtimeApiProtocol?: 'openai-responses' | 'google-generative-ai' | 'openai-completions';
   readonly capabilities: readonly CustomMediaCapability[];
   readonly defaultBaseUrl?: string;
   readonly defaultModelByCapability: Partial<Record<CustomMediaCapability, string>>;
@@ -63,6 +63,13 @@ export const CUSTOM_MEDIA_CONTRACTS: readonly CustomMediaContract[] = [
     runtimeApiProtocol: 'openai-completions',
     capabilities: ['imageGenerate', 'videoGenerate'],
     defaultBaseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    defaultModelByCapability: {},
+  },
+  {
+    id: 'kling',
+    label: 'aiProviders.protocols.kling',
+    capabilities: ['videoGenerate'],
+    defaultBaseUrl: 'https://api-singapore.klingai.com',
     defaultModelByCapability: {},
   },
 ] as const;

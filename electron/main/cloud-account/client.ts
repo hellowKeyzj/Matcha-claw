@@ -29,6 +29,8 @@ import type {
   CloudPackageListQuery,
   CloudPackageLocalDownload,
   CloudPackageVersion,
+  CloudFeedbackSubmission,
+  CloudFeedbackSubmissionResult,
   CloudUser,
   CreatePaymentOrderRequest,
   CreatePaymentOrderResult,
@@ -108,6 +110,7 @@ export type CloudAccountClient = Readonly<{
   publishPackage(token: string, packageVersionId: string): Promise<CloudPackageVersion>;
   authorizePackage(token: string, request: CloudPackageAuthorizationRequest): Promise<CloudPackageAuthorization>;
   downloadPackage(token: string, request: CloudPackageDownloadRequest): Promise<CloudPackageLocalDownload>;
+  submitFeedbackIssue(token: string, submission: CloudFeedbackSubmission): Promise<CloudFeedbackSubmissionResult>;
 }>;
 
 export function createCloudAccountClient(): CloudAccountClient {
@@ -172,6 +175,71 @@ export function createCloudAccountClient(): CloudAccountClient {
       body: toPackageAuthorizationPayload(request),
     }).then(toCloudPackageAuthorization),
     downloadPackage: (token, request) => downloadCloudPackage(token, request),
+    submitFeedbackIssue: (token, submission) => uploadFeedbackIssue(token, submission).then(toCloudFeedbackSubmissionResult),
+  };
+}
+
+const FEEDBACK_UPLOAD_TIMEOUT_MS = 120_000;
+
+async function uploadFeedbackIssue(token: string, submission: CloudFeedbackSubmission): Promise<unknown> {
+  const form = new FormData();
+  form.set('title', submission.title);
+  form.set('description', submission.description);
+  form.set('kind', submission.kind);
+  form.set('severity', submission.severity);
+  form.set('app_version', submission.appVersion);
+  form.set('client_os', submission.clientOs);
+  form.set('client_arch', submission.clientArch);
+  form.set('client_route', submission.clientRoute);
+  form.set('client_locale', submission.clientLocale);
+  if (submission.clientMeta && Object.keys(submission.clientMeta).length > 0) {
+    form.set('client_meta', JSON.stringify(submission.clientMeta));
+  }
+  for (const attachment of submission.attachments ?? []) {
+    form.append('attachments', attachment.body, attachment.fileName);
+  }
+  if (submission.diagnostics) {
+    form.set('diagnostics', submission.diagnostics.body, submission.diagnostics.fileName);
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), FEEDBACK_UPLOAD_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${cloudBaseUrl()}/feedback/issues`, {
+      method: 'POST',
+      signal: controller.signal,
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: form,
+    });
+    const payload = await readEnvelope<unknown>(response);
+    if (!response.ok || payload.code !== 0) {
+      throw new CloudAccountClientError(
+        response.status,
+        payload.code ?? response.status,
+        payload.message || `Feedback submission failed with HTTP ${response.status}`,
+        payload.reason,
+      );
+    }
+    return payload.data;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function toCloudFeedbackSubmissionResult(value: unknown): CloudFeedbackSubmissionResult {
+  const record = requireRecord(value, 'Feedback submission response is invalid');
+  return {
+    id: requireNumber(record.id, 'Feedback issue id is invalid'),
+    title: requireString(record.title, 'Feedback issue title is invalid'),
+    status: typeof record.status === 'string' ? record.status : 'open',
+    kind: typeof record.kind === 'string' ? record.kind : 'bug',
+    severity: typeof record.severity === 'string' ? record.severity : 'major',
+    attachmentCount: typeof record.attachment_count === 'number' ? record.attachment_count : 0,
+    hasDiagnostics: record.has_diagnostics === true,
+    createdAt: typeof record.created_at === 'string' ? record.created_at : new Date().toISOString(),
   };
 }
 

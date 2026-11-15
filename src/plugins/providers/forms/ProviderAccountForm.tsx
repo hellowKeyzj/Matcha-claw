@@ -117,6 +117,7 @@ function ProviderAccountForm(props: FormProps) {
   const disabled = saving || unknown || flowing || oauth?.outcome === 'unknown' || Boolean(oauth?.outcome === 'confirmed' && !savedAccount);
   const isMedia = account.providerKind === 'media';
   const mediaContract = getCustomMediaContract(account.mediaApiProtocol);
+  const isKling = isMedia && mediaContract?.id === 'kling';
   const effectiveAccount: ProviderCredential = {
     ...account,
     label: account.label.trim(),
@@ -220,7 +221,7 @@ function ProviderAccountForm(props: FormProps) {
             }
           }}>
             {!isMedia && typeInfo.id !== 'custom' && !typeInfo.apiProtocol ? <option value="">{t('aiProviders.dialog.vendorProtocol')}</option> : null}
-            {isMedia ? CUSTOM_MEDIA_CONTRACTS.map((contract) => <option key={contract.id} value={contract.id}>{contract.label}</option>)
+            {isMedia ? CUSTOM_MEDIA_CONTRACTS.map((contract) => <option key={contract.id} value={contract.id}>{t(contract.label, { defaultValue: contract.label })}</option>)
               : CHAT_PROTOCOLS.map((protocol) => <option key={protocol.id} value={protocol.id}>{t(protocol.label)}</option>)}
           </Select>
         </div>
@@ -256,7 +257,7 @@ function ProviderAccountForm(props: FormProps) {
               <Input id="provider-secret" type={showKey ? 'text' : 'password'} value={key} autoComplete="off" spellCheck={false} onChange={(event) => setKey(event.target.value)} placeholder={savedAccount ? t('aiProviders.dialog.keepCredential') : typeInfo.placeholder} className="pr-11" />
               <Button type="button" variant="ghost" size="icon" onClick={() => setShowKey(!showKey)} aria-label={t(showKey ? 'aiProviders.dialog.hideKey' : 'aiProviders.dialog.showKey')} className="absolute right-0 top-0 h-full w-11">{showKey ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}</Button>
             </div>
-            <p className="text-xs text-muted-foreground">{t(savedAccount ? 'aiProviders.dialog.replaceApiKeyHelp' : method.input === 'token' ? 'aiProviders.dialog.tokenHelp' : 'aiProviders.dialog.apiKeyStored')}</p>
+            <p className="text-xs text-muted-foreground">{t(isKling ? 'aiProviders.dialog.klingApiKeyHelp' : savedAccount ? 'aiProviders.dialog.replaceApiKeyHelp' : method.input === 'token' ? 'aiProviders.dialog.tokenHelp' : 'aiProviders.dialog.apiKeyStored')}</p>
           </div>
         ) : <p className="text-xs text-muted-foreground sm:col-span-2">{t(method?.flow === 'cli-reuse' ? 'aiProviders.dialog.cliReuseHelp' : savedAccount ? 'aiProviders.dialog.authenticated' : 'aiProviders.dialog.noSecretRequired')}</p>}
       </fieldset> : null}

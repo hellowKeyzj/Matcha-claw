@@ -79,6 +79,7 @@ pub enum ProviderMediaApiProtocol {
     OpenRouter,
     DashScope,
     Ark,
+    Kling,
 }
 
 #[derive(Clone, Eq, PartialEq)]

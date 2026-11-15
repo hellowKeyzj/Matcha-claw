@@ -124,6 +124,25 @@ export default defineConfig(({ command, mode }) => ({
                 define: { 'process.env.NODE_ENV': JSON.stringify(command === 'serve' ? 'development' : 'production') },
               });
             },
+          }, {
+            name: 'storage-setup-assets',
+            buildStart() {
+              this.addWatchFile(resolve(__dirname, 'src/assets/logo.svg'));
+              for (const file of ['index.html', 'setup.css', 'setup.ts']) {
+                this.addWatchFile(resolve(__dirname, 'electron/main/storage/setup-ui', file));
+              }
+            },
+            async writeBundle() {
+              const output = resolve(__dirname, mode === 'e2e' ? 'e2e/.cache/app/dist-electron/main/storage/setup' : 'dist-electron/main/storage/setup');
+              await mkdir(output, { recursive: true });
+              await Promise.all(['index.html', 'setup.css'].map((file) => copyFile(resolve(__dirname, 'electron/main/storage/setup-ui', file), resolve(output, file))));
+              await copyFile(resolve(__dirname, 'src/assets/logo.svg'), resolve(output, 'logo.svg'));
+              await buildOverlay({
+                entryPoints: [resolve(__dirname, 'electron/main/storage/setup-ui/setup.ts')],
+                outfile: resolve(output, 'setup.js'), bundle: true, platform: 'browser', format: 'iife',
+                target: 'chrome152', minify: command !== 'serve',
+              });
+            },
           }],
           resolve: {
             alias: {
@@ -137,8 +156,10 @@ export default defineConfig(({ command, mode }) => ({
           },
           build: {
             outDir: mode === 'e2e' ? 'e2e/.cache/app/dist-electron/main' : 'dist-electron/main',
+            emptyOutDir: command === 'build',
             watch: command === 'serve' ? {} : undefined,
             rollupOptions: {
+              output: { chunkFileNames: '[name]-[hash].js' },
               external: [
                 'electron-store',
                 'electron-updater',
@@ -147,6 +168,42 @@ export default defineConfig(({ command, mode }) => ({
                 ...qrTerminalExternal,
               ],
             },
+          },
+        },
+      },
+      {
+        entry: 'electron/main/storage/relocate.ts',
+        vite: {
+          build: {
+            outDir: mode === 'e2e' ? 'e2e/.cache/app/dist-electron/storage' : 'dist-electron/storage',
+            emptyOutDir: command === 'build',
+            watch: command === 'serve' ? {} : undefined,
+            rollupOptions: {
+              external: ['bun:sqlite'],
+              output: { entryFileNames: 'relocate.cjs', format: 'cjs', inlineDynamicImports: true },
+            },
+          },
+        },
+      },
+      {
+        entry: 'electron/main/storage/openclaw-cli.ts',
+        vite: {
+          build: {
+            outDir: mode === 'e2e' ? 'e2e/.cache/app/dist-electron/storage' : 'dist-electron/storage',
+            emptyOutDir: false,
+            watch: command === 'serve' ? {} : undefined,
+            rollupOptions: { output: { entryFileNames: 'openclaw-cli.cjs', format: 'cjs', inlineDynamicImports: true } },
+          },
+        },
+      },
+      {
+        entry: 'electron/main/storage/setup-cli.ts',
+        vite: {
+          build: {
+            outDir: mode === 'e2e' ? 'e2e/.cache/app/dist-electron/storage' : 'dist-electron/storage',
+            emptyOutDir: false,
+            watch: command === 'serve' ? {} : undefined,
+            rollupOptions: { output: { entryFileNames: 'setup.cjs', format: 'cjs', inlineDynamicImports: true } },
           },
         },
       },
@@ -188,9 +245,20 @@ export default defineConfig(({ command, mode }) => ({
         vite: {
           build: {
             outDir: mode === 'e2e' ? 'e2e/.cache/app/dist-electron/preload' : 'dist-electron/preload',
-            emptyOutDir: false,
+            emptyOutDir: command === 'build',
             watch: command === 'serve' ? {} : undefined,
             rollupOptions: { external: ['electron'], output: { entryFileNames: 'iab-overlay.js', format: 'cjs' } },
+          },
+        },
+      },
+      {
+        entry: 'electron/preload/storage-setup.ts',
+        vite: {
+          build: {
+            outDir: mode === 'e2e' ? 'e2e/.cache/app/dist-electron/preload' : 'dist-electron/preload',
+            emptyOutDir: false,
+            watch: command === 'serve' ? {} : undefined,
+            rollupOptions: { external: ['electron'], output: { entryFileNames: 'storage-setup.js', format: 'cjs' } },
           },
         },
       },

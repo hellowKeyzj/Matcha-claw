@@ -686,7 +686,7 @@ pub(crate) fn decode_channel_config_patch(
     }
 }
 
-fn config_patch_requires_restart(payload: &Map<String, Value>) -> bool {
+pub(crate) fn config_patch_requires_restart(payload: &Map<String, Value>) -> bool {
     payload.get("stats").is_some_and(stats_requires_restart)
         || payload
             .get("sentinel")

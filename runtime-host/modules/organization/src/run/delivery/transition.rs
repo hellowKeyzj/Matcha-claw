@@ -283,15 +283,16 @@ pub(crate) fn observe_native_terminal(
         TerminalObservationResolution::NodeCancelled => {
             TerminalObservationOutcome::RecordedNodeCancelled
         }
-        TerminalObservationResolution::GraphResolved(_) => {
-            unreachable!("a newly recorded terminal observation cannot already be graph-resolved")
+        TerminalObservationResolution::NeedsHuman { .. }
+        | TerminalObservationResolution::GraphResolved(_) => {
+            unreachable!("a newly recorded terminal observation cannot already be resolved")
         }
     };
     delivery.mark_terminal_observed(observation);
     Ok(outcome)
 }
 
-fn terminal_observation_matches_graph(
+pub(crate) fn terminal_observation_matches_graph(
     graph: &GraphState,
     observation: &TerminalObservation,
 ) -> bool {
@@ -317,6 +318,11 @@ fn terminal_observation_matches_graph(
                     )))
                 && attempt.output_port().is_none()
         }
+        TerminalObservationResolution::NeedsHuman { reason, resolved_at } => {
+            matches!(attempt.node_kind(), crate::NodeKind::Work | crate::NodeKind::Review)
+                && *resolved_at >= observation.observed_at()
+                && super::model::needs_human_content_is_valid(observation.output(), reason.as_deref())
+        }
         TerminalObservationResolution::NodeCancelled => {
             attempt.status() == crate::AttemptStatus::Cancelled && attempt.output_port().is_none()
         }
@@ -328,6 +334,68 @@ fn terminal_observation_matches_graph(
                 && graph_matches_resolution(attempt, resolution)
         }
     }
+}
+
+pub(crate) fn resolve_needs_human(
+    delivery: &mut Delivery,
+    graph: &mut GraphState,
+    output: Option<TeamNodeOutput>,
+    reason: Option<String>,
+    resolved_at: u64,
+) -> Result<AuthorizedGraphResolutionOutcome, AuthorizedGraphResolutionError> {
+    let observation = match delivery.phase() {
+        DeliveryPhase::TerminalObserved { observation } => observation,
+        _ => return Err(AuthorizedGraphResolutionError::DeliveryNotAwaitingAuthorizedResolution),
+    };
+    if graph.definition().run_id().as_str() != observation.graph_run_id() {
+        return Err(AuthorizedGraphResolutionError::RunMismatch);
+    }
+    let node_id = NodeId::new(observation.node_id());
+    let history = graph.executions().get(&node_id)
+        .ok_or(AuthorizedGraphResolutionError::NodeMismatch)?;
+    match observation.resolution() {
+        TerminalObservationResolution::NeedsHuman { reason: existing_reason, resolved_at: existing_at } => {
+            if observation.output() != output.as_ref() || existing_reason != &reason || *existing_at != resolved_at {
+                return Err(AuthorizedGraphResolutionError::ConflictingResolution);
+            }
+            return terminal_observation_matches_graph(graph, observation)
+                .then_some(AuthorizedGraphResolutionOutcome::Replayed)
+                .ok_or(AuthorizedGraphResolutionError::GraphStateMismatch);
+        }
+        TerminalObservationResolution::AwaitingAuthorizedGraphResolution => {}
+        TerminalObservationResolution::GraphResolved(_) | TerminalObservationResolution::NodeCancelled => {
+            return Err(AuthorizedGraphResolutionError::DeliveryNotAwaitingAuthorizedResolution);
+        }
+    }
+    let attempt = history.attempts().iter()
+        .find(|attempt| attempt.fence() == observation.fence())
+        .ok_or(AuthorizedGraphResolutionError::StaleFence)?;
+    let superseded = history.current().fence() != observation.fence();
+    if !matches!(attempt.node_kind(), crate::NodeKind::Work | crate::NodeKind::Review)
+        || !(attempt.status() == crate::AttemptStatus::Waiting
+            || (superseded && attempt.status().accepts_outcome()))
+        || attempt.output_port().is_some()
+        || observation.native_terminal() == NativeTerminalStatus::Cancelled
+        || resolved_at < observation.observed_at()
+        || !super::model::needs_human_content_is_valid(output.as_ref(), reason.as_deref())
+    {
+        return Err(AuthorizedGraphResolutionError::GraphStateMismatch);
+    }
+    if superseded {
+        graph.settle_superseded(crate::GraphEvent::NodeWaiting {
+            node_id,
+            fence: observation.fence().clone(),
+            waiting_at: resolved_at,
+        }).map_err(|error| match error {
+            crate::ReduceError::StaleFence { .. } => AuthorizedGraphResolutionError::StaleFence,
+            _ => AuthorizedGraphResolutionError::GraphStateMismatch,
+        })?;
+    }
+    let DeliveryPhase::TerminalObserved { observation } = &mut delivery.phase else {
+        unreachable!("delivery phase was matched before resolution")
+    };
+    observation.resolve_needs_human(output, reason, resolved_at);
+    Ok(AuthorizedGraphResolutionOutcome::Recorded)
 }
 
 pub(crate) fn resolve_native_run_output(
@@ -354,6 +422,10 @@ pub(crate) fn resolve_native_run_output(
             return Err(NativeRunOutputResolutionError::NativeTerminalNotResolvable);
         }
     };
+    if output.decision() == "needs_human" {
+        return resolve_needs_human(delivery, graph, Some(output), None, resolved_at)
+            .map_err(NativeRunOutputResolutionError::AuthorizedResolution);
+    }
     let resolution = AuthorizedGraphResolution::new(
         receipt,
         observation.delivery_id().clone(),
@@ -434,7 +506,7 @@ fn resolve_authorized_graph_outcome_with_output(
                 .ok_or(AuthorizedGraphResolutionError::GraphStateMismatch);
         }
         TerminalObservationResolution::AwaitingAuthorizedGraphResolution => {}
-        TerminalObservationResolution::NodeCancelled => {
+        TerminalObservationResolution::NeedsHuman { .. } | TerminalObservationResolution::NodeCancelled => {
             return Err(AuthorizedGraphResolutionError::DeliveryNotAwaitingAuthorizedResolution);
         }
     }

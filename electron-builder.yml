@@ -17,9 +17,17 @@ files:
   - package.json
 
 extraResources:
+  - from: dist-electron/storage/relocate.cjs
+    to: storage/relocate.cjs
+  - from: dist-electron/storage/openclaw-cli.cjs
+    to: storage/openclaw-cli.cjs
+  - from: dist-electron/storage/setup.cjs
+    to: storage/setup.cjs
+  - from: scripts/storage/migrate.ps1
+    to: storage/migrate.ps1
   - from: build/iab-guard-extension/
     to: iab-guard-extension/
-  - from: sdk/app-plugins/matcha-app-plugins-sdk-1.5.0.tgz
+  - from: sdk/app-plugins/matcha-app-plugins-sdk-1.8.0.tgz
     to: app-plugins/sdk.tgz
   - from: resources/
     to: resources/

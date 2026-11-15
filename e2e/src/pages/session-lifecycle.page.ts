@@ -1,23 +1,21 @@
 import type { Answerable } from '@serenity-js/core';
 import { By, PageElement } from '@serenity-js/web';
-import { ChatPage } from './chat.page.js';
+import { ChatModelPage } from './chat-model.page.js';
 
-const row = (selector: Answerable<string>) => ChatPage.session(selector).element(By.xpath('..'));
-const deleteDialog = PageElement.located(By.role('dialog', { name: /^(删除 |Delete )/ }));
+const agent = ChatModelPage.agent('OpenClaw', 'main');
+const section = agent.element(By.xpath('ancestor::section[1]'));
+const session = (selector: Answerable<string>) => section.element(By.css(selector));
+const composer = PageElement.located(By.css('[data-testid="chat-composer"]'));
+const messages = PageElement.located(By.css('[data-testid="chat-message-stack"]'));
 
 export const SessionLifecyclePage = {
-  title: (selector: Answerable<string>) => ChatPage.session(selector).element(By.css('span.block.truncate:first-child')),
-  rename: (selector: Answerable<string>) => row(selector).element(By.role('button', { name: /^(重命名会话 |Rename session )/ })),
-  renameInput: ChatPage.sessionDirectory.element(By.role('textbox', { name: /^(重命名会话 |Rename session )/ })),
-  saveRename: ChatPage.sessionDirectory.element(By.role('button', { name: /^(保存会话标题 |Save session title )/ })),
-  cancelRename: ChatPage.sessionDirectory.element(By.role('button', { name: /^(取消重命名会话 |Cancel renaming session )/ })),
-  delete: (selector: Answerable<string>) => row(selector).element(By.role('button', { name: /^(删除会话 |Delete session )/ })),
-  deleteDialog,
-  confirmDelete: deleteDialog.element(By.role('button', { name: /^(确认删除|Confirm Delete)$/ })),
-  closeDelete: deleteDialog.element(By.role('button', { name: /^(关闭|Close)$/ })),
-  send: PageElement.located(By.role('button', { name: /^(发送|Send)$/ })),
-  stop: PageElement.located(By.role('button', { name: /^(停止|Stop)$/ })),
-  expandedBucket: (label: Answerable<string>) => ChatPage.sessionDirectory.element(By.cssContainingText('button:has(> svg.lucide-chevron-down)', label)),
-  assistant: (marker: Answerable<string>) => PageElement.located(By.cssContainingText('[data-testid="chat-message-stack"] [data-chat-item-kind="assistant-turn"]', marker)),
-  user: (prompt: Answerable<string>) => PageElement.located(By.cssContainingText('[data-testid="chat-message-stack"] [data-chat-item-kind="user-message"]', prompt)),
+  agent,
+  session,
+  renamed: (title: Answerable<string>) => section.elements(By.role('button', { name: title, exact: true })),
+  actions: (selector: Answerable<string>) => session(selector).element(By.xpath('parent::div')).element(By.css('button[aria-haspopup="menu"]')),
+  send: composer.element(By.role('button', { name: /^(发送|Send|送信|Отправить)$/ })),
+  stop: composer.element(By.role('button', { name: /^(停止|Stop|停止する|Остановить)$/ })),
+  stops: composer.elements(By.role('button', { name: /^(停止|Stop|停止する|Остановить)$/ })),
+  assistant: (marker: Answerable<string>) => messages.element(By.cssContainingText('[data-chat-item-kind="assistant-turn"] [data-chat-body-mode="settled"]', marker)),
+  user: (prompt: Answerable<string>) => messages.element(By.cssContainingText('[data-chat-item-kind="user-message"] p.whitespace-pre-wrap', prompt)),
 };

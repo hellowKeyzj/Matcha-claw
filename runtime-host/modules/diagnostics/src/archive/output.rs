@@ -7,19 +7,30 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
-use super::{ARCHIVE_BYTE_LIMIT, DiagnosticsArchiveError};
+use super::{ARCHIVE_BYTE_LIMIT, DiagnosticsArchiveError, identity::FileIdentity};
 
 const OUTPUT_DIRECTORY: &str = "host-diagnostics";
 const ARCHIVE_PREFIX: &str = "host-diagnostics-";
 const ARCHIVE_SUFFIX: &str = ".zip";
 const STAGING_PREFIX: &str = ".host-diagnostics-";
 const STAGING_SUFFIX: &str = ".tmp";
+const MAX_RETAINED_ARCHIVES: usize = 5;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiagnosticsArchiveRoots {
+    pub output_state_root: PathBuf,
+    pub runtime_state_root: PathBuf,
+    pub matcha_state_root: Option<PathBuf>,
+    pub app_log_dir: PathBuf,
+}
 
 #[derive(Clone)]
 pub struct DiagnosticsArchiveRoot {
     state_root: PathBuf,
+    matcha_state_root: Option<PathBuf>,
     output_root: PathBuf,
     output_identity: FileIdentity,
     app_log_dir: PathBuf,
@@ -30,25 +41,47 @@ impl DiagnosticsArchiveRoot {
         state_root: impl AsRef<Path>,
         app_log_dir: impl Into<PathBuf>,
     ) -> Result<Self, DiagnosticsArchiveError> {
-        let state_root = canonical_directory(state_root.as_ref())?;
-        let output_root = state_root.join(OUTPUT_DIRECTORY);
+        let state_root = state_root.as_ref().to_path_buf();
+        Self::provision_roots(DiagnosticsArchiveRoots {
+            output_state_root: state_root.clone(),
+            runtime_state_root: state_root,
+            matcha_state_root: None,
+            app_log_dir: app_log_dir.into(),
+        })
+    }
+
+    pub fn provision_roots(
+        roots: DiagnosticsArchiveRoots,
+    ) -> Result<Self, DiagnosticsArchiveError> {
+        let state_root = canonical_directory(&roots.runtime_state_root)?;
+        let output_root = canonical_directory(&roots.output_state_root)?.join(OUTPUT_DIRECTORY);
         match fs::create_dir(&output_root) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(_) => return Err(DiagnosticsArchiveError::InvalidRoot),
         }
         let output_root = canonical_directory(&output_root)?;
-        let output_identity = FileIdentity::from_path(&output_root)?;
+        let output_identity = FileIdentity::from_directory_path(&output_root)
+            .map_err(|_| DiagnosticsArchiveError::InvalidRoot)?;
         Ok(Self {
             output_root,
             output_identity,
             state_root,
-            app_log_dir: app_log_dir.into(),
+            matcha_state_root: roots.matcha_state_root,
+            app_log_dir: roots.app_log_dir,
         })
     }
 
     pub(super) fn state_root(&self) -> &Path {
         &self.state_root
+    }
+
+    /// Resolved per collection rather than at provision time so a fresh or missing Matcha Agent
+    /// state directory degrades gracefully and a later symlink swap is rejected.
+    pub(super) fn matcha_state_root(&self) -> Option<PathBuf> {
+        self.matcha_state_root
+            .as_deref()
+            .and_then(|path| canonical_directory(path).ok())
     }
 
     /// Resolved per collection rather than at provision time: the desktop shell creates its log
@@ -71,9 +104,49 @@ impl DiagnosticsArchiveRoot {
     ) -> Result<(), DiagnosticsArchiveError> {
         let staged = archive_name(STAGING_PREFIX, archive_id, STAGING_SUFFIX)?;
         let published = archive_name(ARCHIVE_PREFIX, archive_id, ARCHIVE_SUFFIX)?;
-        self.open_output_directory()?
+        let directory = self.open_output_directory()?;
+        directory
             .publish(&staged, &published, image)
-            .map_err(|_| DiagnosticsArchiveError::OutputUnavailable)
+            .map_err(|_| DiagnosticsArchiveError::OutputUnavailable)?;
+        self.prune_stale_archives(&directory, &published);
+        Ok(())
+    }
+
+    /// Best-effort bounded retention so published archives cannot accumulate indefinitely on disk.
+    /// Removals always execute relative to the verified output-directory handle and only touch
+    /// exact `host-diagnostics-<32hex>.zip` archive filenames.
+    fn prune_stale_archives(&self, directory: &OutputDirectory, keep_name: &str) {
+        let Ok(entries) = fs::read_dir(&self.output_root) else {
+            return;
+        };
+        let mut retained = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() || !kind.is_file() {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if name == keep_name || !is_published_archive_name(&name) {
+                continue;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            retained.push((modified, name));
+        }
+        let keep_others = MAX_RETAINED_ARCHIVES.saturating_sub(1);
+        if retained.len() <= keep_others {
+            return;
+        }
+        retained.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
+        for (_, stale_name) in retained.into_iter().skip(keep_others) {
+            let _ = directory.remove(&stale_name);
+        }
     }
 
     pub(super) fn discard(&self, archive_id: &str) -> Result<(), DiagnosticsArchiveError> {
@@ -142,7 +215,7 @@ impl OutputDirectory {
         let metadata = directory
             .metadata()
             .map_err(|_| DiagnosticsArchiveError::OutputUnavailable)?;
-        if !metadata.is_dir() || !identity.matches(&metadata) {
+        if !metadata.is_dir() || !identity.matches_file(&directory) {
             return Err(DiagnosticsArchiveError::OutputUnavailable);
         }
         Ok(Self { directory })
@@ -495,10 +568,10 @@ struct OutputDirectory {
 
 #[cfg(not(any(unix, windows)))]
 impl OutputDirectory {
-    fn open(path: &Path, identity: FileIdentity) -> Result<Self, DiagnosticsArchiveError> {
+    fn open(path: &Path, _identity: FileIdentity) -> Result<Self, DiagnosticsArchiveError> {
         let metadata =
             fs::metadata(path).map_err(|_| DiagnosticsArchiveError::OutputUnavailable)?;
-        if !metadata.is_dir() || !identity.matches(&metadata) {
+        if !metadata.is_dir() {
             return Err(DiagnosticsArchiveError::OutputUnavailable);
         }
         Ok(Self {
@@ -544,98 +617,6 @@ impl OutputDirectory {
     }
 }
 
-#[cfg(unix)]
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct FileIdentity {
-    device: u64,
-    inode: u64,
-}
-
-#[cfg(unix)]
-impl FileIdentity {
-    fn from_path(path: &Path) -> Result<Self, DiagnosticsArchiveError> {
-        let metadata = fs::metadata(path).map_err(|_| DiagnosticsArchiveError::InvalidRoot)?;
-        Self::from_metadata(&metadata).ok_or(DiagnosticsArchiveError::InvalidRoot)
-    }
-
-    fn from_metadata(metadata: &fs::Metadata) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
-
-        Some(Self {
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        })
-    }
-
-    fn matches(self, metadata: &fs::Metadata) -> bool {
-        Self::from_metadata(metadata) == Some(self)
-    }
-}
-
-#[cfg(windows)]
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct FileIdentity {
-    volume: u64,
-    file: [u8; 16],
-}
-
-#[cfg(windows)]
-impl FileIdentity {
-    fn from_path(path: &Path) -> Result<Self, DiagnosticsArchiveError> {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-            FILE_SHARE_WRITE,
-        };
-
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .map_err(|_| DiagnosticsArchiveError::InvalidRoot)?;
-        Self::from_file(&file).ok_or(DiagnosticsArchiveError::InvalidRoot)
-    }
-
-    fn from_file(file: &File) -> Option<Self> {
-        use std::{mem::size_of, os::windows::io::AsRawHandle};
-        use windows_sys::Win32::{Foundation as F, Storage::FileSystem as FS};
-
-        let mut identity = FS::FILE_ID_INFO::default();
-        (unsafe {
-            FS::GetFileInformationByHandleEx(
-                file.as_raw_handle() as F::HANDLE,
-                FS::FileIdInfo,
-                (&mut identity as *mut FS::FILE_ID_INFO).cast(),
-                size_of::<FS::FILE_ID_INFO>() as u32,
-            )
-        } != 0)
-            .then_some(Self {
-                volume: identity.VolumeSerialNumber,
-                file: identity.FileId.Identifier,
-            })
-    }
-
-    fn matches_file(self, file: &File) -> bool {
-        Self::from_file(file) == Some(self)
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-#[derive(Clone, Copy, Eq, PartialEq)]
-struct FileIdentity;
-
-#[cfg(not(any(unix, windows)))]
-impl FileIdentity {
-    fn from_path(_path: &Path) -> Result<Self, DiagnosticsArchiveError> {
-        Ok(Self)
-    }
-
-    fn matches(self, _metadata: &fs::Metadata) -> bool {
-        true
-    }
-}
-
 fn canonical_directory(path: &Path) -> Result<PathBuf, DiagnosticsArchiveError> {
     if fs::symlink_metadata(path)
         .map_err(|_| DiagnosticsArchiveError::InvalidRoot)?
@@ -665,6 +646,12 @@ pub(super) fn is_archive_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_published_archive_name(name: &str) -> bool {
+    name.strip_prefix(ARCHIVE_PREFIX)
+        .and_then(|rest| rest.strip_suffix(ARCHIVE_SUFFIX))
+        .is_some_and(is_archive_id)
 }
 
 #[cfg(test)]
@@ -829,6 +816,53 @@ mod tests {
 
             assert!(root.app_log_root().is_none());
             assert!(root.is_available());
+        }
+        let _ = fs::remove_dir_all(state_root);
+    }
+
+    #[test]
+    fn publication_prunes_oldest_archives_beyond_retention_without_touching_unrelated_files() {
+        let state_root = fixture_root();
+        let root = provisioned(&state_root);
+        let unrelated = root.output_root().join("unrelated.zip");
+        fs::write(&unrelated, b"keep-me").unwrap();
+
+        let ids: Vec<String> = (0..MAX_RETAINED_ARCHIVES + 2)
+            .map(|index| format!("{index:032x}"))
+            .collect();
+        for (index, id) in ids.iter().enumerate() {
+            root.publish(id, b"archive image").unwrap();
+            let published = root
+                .output_root()
+                .join(format!("{ARCHIVE_PREFIX}{id}{ARCHIVE_SUFFIX}"));
+            let timestamp =
+                SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + index as u64 * 10);
+            fs::File::options()
+                .write(true)
+                .open(&published)
+                .unwrap()
+                .set_modified(timestamp)
+                .unwrap();
+        }
+
+        let latest = format!("{:032x}", MAX_RETAINED_ARCHIVES + 2);
+        root.publish(&latest, b"latest archive").unwrap();
+
+        assert!(unrelated.exists());
+        assert_eq!(root.read(&latest), Ok(b"latest archive".to_vec()));
+        for stale in &ids[..3] {
+            assert_eq!(
+                root.read(stale),
+                Err(DiagnosticsArchiveError::ArchiveNotFound),
+                "stale archive {stale} should have been pruned"
+            );
+        }
+        for retained in &ids[3..] {
+            assert_eq!(
+                root.read(retained),
+                Ok(b"archive image".to_vec()),
+                "recent archive {retained} should be retained"
+            );
         }
         let _ = fs::remove_dir_all(state_root);
     }

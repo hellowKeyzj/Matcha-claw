@@ -11,6 +11,7 @@ import { app } from 'electron';
 import { join } from 'path';
 import { existsSync, mkdirSync, appendFileSync } from 'fs';
 import { appendFile, readFile, readdir, stat } from 'fs/promises';
+import { getStorageLayout } from '../main/storage';
 
 /**
  * Log levels
@@ -99,7 +100,7 @@ export function initLogger(): void {
       currentLevel = LogLevel.INFO;
     }
 
-    logDir = join(app.getPath('userData'), 'logs');
+    logDir = getStorageLayout().logs;
 
     if (!existsSync(logDir)) {
       mkdirSync(logDir, { recursive: true });

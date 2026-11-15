@@ -1,7 +1,10 @@
 import i18next from 'i18next';
 import type { ChatRenderItem } from '@/plugins/message-rendering/chat-render-item-model';
-import type { MessageContextTag } from '@/plugins/message-rendering/extensions';
+import type { MessageContextTag, MessageTagRenderer } from '@/plugins/message-rendering/extensions';
 import { readTaggedMessage } from '@/plugins/message-rendering/tagged-context';
+import { presentMessageTagChunks, presentMessageTags } from '@/plugins/message-rendering/message-tags';
+import type { SessionIdentity } from '@/types/desktop/runtime-address';
+import type { SessionOwnership } from '@/types/desktop/session-ownership';
 import type {
   SessionRenderAttachedFile,
   SessionRenderImage,
@@ -14,6 +17,9 @@ export interface ChatSessionMarkdownExportInput {
   agentName?: string | null;
   items: ReadonlyArray<ChatRenderItem>;
   contextTags?: readonly MessageContextTag[];
+  tagRenderers?: readonly MessageTagRenderer[];
+  ownership?: SessionOwnership | null;
+  sessionIdentity?: SessionIdentity;
   exportedAt: Date;
 }
 
@@ -196,10 +202,14 @@ function renderToolCardMarkdown(tool: SessionRenderToolCard): string[] {
   return lines;
 }
 
-function renderUserItemMarkdown(item: Extract<ChatRenderItem, { kind: 'user-message' }>, contextTags: readonly MessageContextTag[]): string[] {
-  const message = readTaggedMessage(item.text, contextTags, !item.largeText || item.largeText.loadedBytes === item.largeText.totalBytes);
+function renderUserItemMarkdown(item: Extract<ChatRenderItem, { kind: 'user-message' }>, input: ChatSessionMarkdownExportInput): string[] {
+  const complete = !item.largeText || item.largeText.loadedBytes === item.largeText.totalBytes;
+  const message = readTaggedMessage(item.text, input.contextTags ?? [], complete);
+  const view = presentMessageTags(message.text, input.tagRenderers ?? [], {
+    role: 'user', sessionIdentity: input.sessionIdentity, ownership: input.ownership,
+  }, complete);
   const contentLines: string[] = [];
-  appendText(contentLines, message.text);
+  appendText(contentLines, view.text);
   for (const context of message.contexts) {
     if (contentLines.length > 0) contentLines.push('');
     contentLines.push(context.name);
@@ -220,12 +230,17 @@ function renderUserItemMarkdown(item: Extract<ChatRenderItem, { kind: 'user-mess
   ];
 }
 
-function renderAssistantItemMarkdown(item: Extract<ChatRenderItem, { kind: 'assistant-turn' }>): string[] {
+function renderAssistantItemMarkdown(item: Extract<ChatRenderItem, { kind: 'assistant-turn' }>, input: ChatSessionMarkdownExportInput): string[] {
   const agentName = item.assistantPresentation?.agentName?.trim();
+  const messageViews = presentMessageTagChunks(item.segments.flatMap((segment) => segment.kind === 'message' ? [{
+    key: segment.key, text: segment.text, complete: !segment.largeText || segment.largeText.loadedBytes === segment.largeText.totalBytes,
+  }] : []), input.tagRenderers ?? [], {
+    role: 'assistant', sessionIdentity: input.sessionIdentity, ownership: input.ownership,
+  }, item.status === 'streaming' || item.status === 'waiting_tool');
   const contentLines: string[] = [];
   for (const segment of item.segments) {
     if (segment.kind === 'message') {
-      appendText(contentLines, segment.text);
+      appendText(contentLines, messageViews.get(segment.key)?.text ?? segment.text);
       continue;
     }
     if (segment.kind === 'media') {
@@ -267,12 +282,12 @@ function renderSystemItemMarkdown(item: Extract<ChatRenderItem, { kind: 'system'
   ];
 }
 
-function renderChatItemMarkdown(item: ChatRenderItem, contextTags: readonly MessageContextTag[]): string[] | null {
+function renderChatItemMarkdown(item: ChatRenderItem, input: ChatSessionMarkdownExportInput): string[] | null {
   if (item.kind === 'user-message') {
-    return renderUserItemMarkdown(item, contextTags);
+    return renderUserItemMarkdown(item, input);
   }
   if (item.kind === 'assistant-turn') {
-    return renderAssistantItemMarkdown(item);
+    return renderAssistantItemMarkdown(item, input);
   }
   if (item.kind === 'system') {
     return renderSystemItemMarkdown(item);
@@ -286,7 +301,7 @@ export function buildChatSessionMarkdownExport(input: ChatSessionMarkdownExportI
   const fileTimestamp = formatTimestampForFile(input.exportedAt);
   const fileName = sanitizeMarkdownDownloadFileName(fileTimestamp ? `${title}-${fileTimestamp}` : title);
   const itemSections = input.items.flatMap((item) => {
-    const section = renderChatItemMarkdown(item, input.contextTags ?? []);
+    const section = renderChatItemMarkdown(item, input);
     return section ? [section] : [];
   });
   const lines = [

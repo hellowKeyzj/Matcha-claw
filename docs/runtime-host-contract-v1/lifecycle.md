@@ -22,6 +22,8 @@ The old TS child wrapper and IPC shutdown message are legacy evidence, not the a
 
 Current Rust delivery passes the Host-owned loopback server port, parent callback material, state roots, provider private resolver and peer inputs in the private bootstrap frame rather than reconstructing them from legacy child env. The exact fields are bootstrap-internal and must not become Renderer API.
 
+Electron 在加载应用装配之前读取固定 bootstrap 目录的 `storage.json`，再生成私有 bootstrap：`runtimeHostStateDir` 指向 Host 状态，`productStateDir` 指向产品事实，`runtimeLocalDir` 指向 sealed runtime 投影，`appLogDir` 指向桌面日志；OpenClaw 与 Matcha Agent 仍各自接收 native 根目录。新统一布局的产品事实位于 `data/host`；已有安装的产品事实继续留在原 OpenClaw 根，只有显式离线迁移成功才改变位置。这些目录参数不改变数据格式、owner 或公开 Host DTO。[VERIFY: electron/main/index.ts:1-3] [VERIFY: electron/main/storage/layout.ts:28-54] [VERIFY: electron/main/runtime-host-delivery/bootstrap.ts:34-37] [VERIFY: runtime-host/host/src/bootstrap/config.rs:114-116]
+
 Legacy TS env variables remain migration evidence only:
 
 | env | Meaning |

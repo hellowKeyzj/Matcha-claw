@@ -326,6 +326,7 @@ interface ProviderCardProps {
 function ProviderCard({ item, models, providerSnapshot, isMutating, isDeleting, onEdit, onDelete }: ProviderCardProps) {
   const { t } = useTranslation('settings');
   const { account, vendor, status } = item;
+  const mediaContract = getCustomMediaContract(account.mediaApiProtocol);
   const authMethods = useContributions(providerAuthMethods).flatMap(({ methods }) => methods);
   const authMethod = authMethods.find(({ id }) => id === account.authMode);
   return (
@@ -335,7 +336,7 @@ function ProviderCard({ item, models, providerSnapshot, isMutating, isDeleting, 
         <div className="min-w-0 space-y-1.5">
           <div className="flex flex-wrap items-center gap-2">
             <h3 className="truncate text-sm font-semibold">{resolveAccountLabel(account, t('aiProviders.custom'))}</h3>
-            <Badge variant="secondary">{account.providerKind === 'media' ? getCustomMediaContract(account.mediaApiProtocol)?.label : vendor?.name ?? account.vendorId}</Badge>
+            <Badge variant="secondary">{account.providerKind === 'media' ? mediaContract && t(mediaContract.label, { defaultValue: mediaContract.label }) : vendor?.name ?? account.vendorId}</Badge>
           </div>
           <p className="text-xs text-muted-foreground">{authMethod ? t(authMethod.label) : account.authMode} · {t('providerModels.group.subtitle', { count: models.length })}</p>
           {account.id !== 'matcha-cloud' && account.baseUrl ? <p className="truncate text-xs text-muted-foreground">{account.baseUrl}</p> : null}

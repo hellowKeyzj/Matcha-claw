@@ -36,7 +36,9 @@ const EFFECTS: &[EffectKind] = &[
 
 pub use archive::{
     DiagnosticsArchiveAdmission, DiagnosticsArchiveError, DiagnosticsArchiveProducer,
-    DiagnosticsArchiveReceipt, DiagnosticsArchiveRoot, DiagnosticsArchiveTerminal,
+    DiagnosticsArchiveReceipt, DiagnosticsArchiveRoot, DiagnosticsArchiveRoots,
+    DiagnosticsArchiveTerminal, LogLineSanitizer, sanitize_diagnostic_json_value,
+    sanitize_diagnostic_log_line,
 };
 pub use domain::model::{
     self, HostLifecycle, HostState, RuntimeFailure, RuntimeLifecycle, RuntimeStartupDiagnostic,

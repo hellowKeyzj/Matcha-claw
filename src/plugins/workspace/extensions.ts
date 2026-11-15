@@ -6,7 +6,6 @@ import type { SessionIdentity } from '@/types/desktop/runtime-address';
 export interface WorkspaceLayout {
   readonly position: 'left' | 'right' | 'top' | 'full';
   readonly fullscreen: boolean;
-  readonly composer?: 'dock';
 }
 
 export type WorkspaceCloseHandler = (signal: AbortSignal) => boolean | Promise<boolean>;
@@ -36,6 +35,7 @@ export interface WorkspacePage {
   readonly title: string;
   readonly icon?: ComponentType<{ className?: string; 'aria-hidden'?: boolean }>;
   readonly badge?: 'preview';
+  readonly initialPane?: WorkspacePane;
   readonly render: (props: WorkspacePageProps) => ReactNode;
   readonly mount?: 'active';
   readonly lifetime?: 'workspace';
@@ -47,6 +47,7 @@ export interface WorkspacePage {
 }
 
 export type WorkspacePane = 'main' | 'side';
+export type WorkspacePageTarget = WorkspacePane | 'same' | 'opposite';
 
 export interface WorkspaceController {
   readonly scopeKey: string;
@@ -58,9 +59,10 @@ export interface WorkspaceController {
   readonly pagePlacements: Readonly<Record<string, WorkspacePane>>;
   readonly open: boolean;
   readonly layout: WorkspaceLayout;
-  openPage(page: WorkspacePage, options?: { activate?: boolean }): void;
+  /** Relative targets use the caller's pane, not the last active page. */
+  openPage(page: WorkspacePage, options?: { activate?: boolean; target?: WorkspacePageTarget }): void;
   syncPages(providerId: string, pages: readonly WorkspacePage[]): void;
-  activatePage(id: string, options?: { reveal?: boolean }): void;
+  activatePage(id: string, options?: { reveal?: boolean; target?: WorkspacePageTarget }): void;
   movePage(id: string, pane: WorkspacePane): void;
   showChat(): void;
   removePage(id: string): void;

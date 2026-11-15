@@ -55,7 +55,6 @@ pub fn update_request(
     if !valid_string(&request_id)
         || !valid_string(&job_id)
         || !valid_optional_string(&expected_config_revision)
-        || !patch.is_valid()
     {
         return Err(WireError::InvalidCronUpdateRequest);
     }
@@ -685,11 +684,7 @@ impl Serialize for CronDelivery {
     }
 }
 
-pub enum CronJobPatch {
-    Update(CronJobUpdate),
-}
-
-pub struct CronJobUpdate {
+pub struct CronJobPatch {
     name: Option<String>,
     agent_id: Option<String>,
     message: Option<String>,
@@ -699,42 +694,8 @@ pub struct CronJobUpdate {
     enabled: Option<bool>,
 }
 
-impl CronJobUpdate {
-    pub fn new(
-        name: Option<String>,
-        agent_id: Option<String>,
-        message: Option<String>,
-        model: Option<Option<String>>,
-        schedule: Option<CronSchedule>,
-        enabled: Option<bool>,
-    ) -> Result<Self, WireError> {
-        Self::build(name, agent_id, message, model, schedule, None, enabled)
-    }
-
-    pub fn with_no_delivery(mut self) -> Result<Self, WireError> {
-        self.delivery = Some(CronDelivery::None);
-        self.validate()?;
-        Ok(self)
-    }
-
-    pub fn with_announcement_delivery(
-        mut self,
-        channel: String,
-        to: String,
-        account_id: String,
-    ) -> Result<Self, WireError> {
-        self.delivery = Some(CronDelivery::announce(channel, to, account_id)?);
-        self.validate()?;
-        Ok(self)
-    }
-
-    pub fn with_webhook_delivery(mut self, to: String) -> Result<Self, WireError> {
-        self.delivery = Some(CronDelivery::webhook(to)?);
-        self.validate()?;
-        Ok(self)
-    }
-
-    fn build(
+impl CronJobPatch {
+    pub(crate) fn new(
         name: Option<String>,
         agent_id: Option<String>,
         message: Option<String>,
@@ -743,7 +704,25 @@ impl CronJobUpdate {
         delivery: Option<CronDelivery>,
         enabled: Option<bool>,
     ) -> Result<Self, WireError> {
-        let update = Self {
+        if !valid_optional_string(&name)
+            || !valid_optional_string(&agent_id)
+            || !valid_optional_string(&message)
+            || model
+                .as_ref()
+                .is_some_and(|value| !valid_optional_string(value))
+            || schedule.as_ref().is_some_and(|value| !value.is_valid())
+            || delivery.as_ref().is_some_and(|value| !value.is_valid())
+            || (name.is_none()
+                && agent_id.is_none()
+                && message.is_none()
+                && model.is_none()
+                && schedule.is_none()
+                && delivery.is_none()
+                && enabled.is_none())
+        {
+            return Err(WireError::InvalidCronUpdateRequest);
+        }
+        Ok(Self {
             name,
             agent_id,
             message,
@@ -751,76 +730,7 @@ impl CronJobUpdate {
             schedule,
             delivery,
             enabled,
-        };
-        update.validate()?;
-        Ok(update)
-    }
-
-    fn validate(&self) -> Result<(), WireError> {
-        if self.name.as_ref().is_some_and(|value| !valid_string(value))
-            || self
-                .agent_id
-                .as_ref()
-                .is_some_and(|value| !valid_string(value))
-            || self
-                .message
-                .as_ref()
-                .is_some_and(|value| !valid_string(value))
-            || self
-                .model
-                .as_ref()
-                .is_some_and(|value| !valid_optional_string(value))
-            || self
-                .schedule
-                .as_ref()
-                .is_some_and(|value| !value.is_valid())
-            || self
-                .delivery
-                .as_ref()
-                .is_some_and(|value| !value.is_valid())
-            || (self.name.is_none()
-                && self.agent_id.is_none()
-                && self.message.is_none()
-                && self.model.is_none()
-                && self.schedule.is_none()
-                && self.delivery.is_none()
-                && self.enabled.is_none())
-        {
-            return Err(WireError::InvalidCronUpdateRequest);
-        }
-        Ok(())
-    }
-}
-
-impl CronJobPatch {
-    pub fn update(update: CronJobUpdate) -> Self {
-        Self::Update(update)
-    }
-
-    fn is_valid(&self) -> bool {
-        match self {
-            Self::Update(update) => {
-                update.name.as_ref().is_none_or(|value| valid_string(value))
-                    && update
-                        .agent_id
-                        .as_ref()
-                        .is_none_or(|value| valid_string(value))
-                    && update
-                        .message
-                        .as_ref()
-                        .is_none_or(|value| valid_string(value))
-                    && update.model.as_ref().is_none_or(valid_optional_string)
-                    && update.schedule.as_ref().is_none_or(CronSchedule::is_valid)
-                    && update.delivery.as_ref().is_none_or(CronDelivery::is_valid)
-                    && (update.name.is_some()
-                        || update.agent_id.is_some()
-                        || update.message.is_some()
-                        || update.model.is_some()
-                        || update.schedule.is_some()
-                        || update.delivery.is_some()
-                        || update.enabled.is_some())
-            }
-        }
+        })
     }
 }
 
@@ -835,49 +745,43 @@ impl Serialize for CronJobPatch {
     where
         S: serde::Serializer,
     {
-        match self {
-            Self::Update(update) => {
-                #[derive(Serialize)]
-                #[serde(rename_all = "camelCase")]
-                struct Update<'a> {
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    name: &'a Option<String>,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    agent_id: &'a Option<String>,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    payload: Option<UpdatePayload<'a>>,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    schedule: &'a Option<CronSchedule>,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    delivery: &'a Option<CronDelivery>,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    enabled: &'a Option<bool>,
-                }
-                #[derive(Serialize)]
-                struct UpdatePayload<'a> {
-                    kind: &'static str,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    message: &'a Option<String>,
-                    #[serde(skip_serializing_if = "Option::is_none")]
-                    model: &'a Option<Option<String>>,
-                }
-                Update {
-                    name: &update.name,
-                    agent_id: &update.agent_id,
-                    payload: (update.message.is_some() || update.model.is_some()).then_some(
-                        UpdatePayload {
-                            kind: "agentTurn",
-                            message: &update.message,
-                            model: &update.model,
-                        },
-                    ),
-                    schedule: &update.schedule,
-                    delivery: &update.delivery,
-                    enabled: &update.enabled,
-                }
-                .serialize(serializer)
-            }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Update<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            name: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            agent_id: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            payload: Option<UpdatePayload<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            schedule: &'a Option<CronSchedule>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            delivery: &'a Option<CronDelivery>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            enabled: &'a Option<bool>,
         }
+        #[derive(Serialize)]
+        struct UpdatePayload<'a> {
+            kind: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            message: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            model: &'a Option<Option<String>>,
+        }
+        Update {
+            name: &self.name,
+            agent_id: &self.agent_id,
+            payload: (self.message.is_some() || self.model.is_some()).then_some(UpdatePayload {
+                kind: "agentTurn",
+                message: &self.message,
+                model: &self.model,
+            }),
+            schedule: &self.schedule,
+            delivery: &self.delivery,
+            enabled: &self.enabled,
+        }
+        .serialize(serializer)
     }
 }
 
@@ -933,6 +837,10 @@ pub struct CronJob {
     pub id: String,
     pub name: String,
     pub agent_id: Option<String>,
+    pub effective_agent_id: Option<String>,
+    pub config_revision: Option<String>,
+    pub session_bound: bool,
+    pub form_read_only: bool,
     pub message: Option<String>,
     pub model: Option<String>,
     pub schedule: CronScheduleView,
@@ -941,8 +849,6 @@ pub struct CronJob {
     pub system_managed: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
-    pub(crate) session_target: CronSessionTargetWire,
-    pub(crate) payload_kind: CronPayloadKind,
     pub(crate) state: CronJobState,
 }
 
@@ -959,6 +865,12 @@ impl fmt::Debug for CronJob {
             .field("id", &"[REDACTED]")
             .field("name", &"[REDACTED]")
             .field("agent_id", &self.agent_id.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "effective_agent_id",
+                &self.effective_agent_id.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("session_bound", &self.session_bound)
+            .field("form_read_only", &self.form_read_only)
             .field("message", &self.message.as_ref().map(|_| "[REDACTED]"))
             .field("model", &self.model.as_ref().map(|_| "[REDACTED]"))
             .field("schedule", &self.schedule)
@@ -966,8 +878,6 @@ impl fmt::Debug for CronJob {
             .field("enabled", &self.enabled)
             .field("created_at_ms", &self.created_at_ms)
             .field("updated_at_ms", &self.updated_at_ms)
-            .field("session_target", &self.session_target)
-            .field("payload_kind", &self.payload_kind)
             .field("state", &self.state)
             .finish()
     }
@@ -986,30 +896,28 @@ pub enum CronScheduleView {
         expr: String,
         tz: Option<String>,
     },
+    OnExit,
+    Stream,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CronDeliveryView {
+    Default,
     None,
     Announce {
-        channel: String,
-        to: String,
-        account_id: String,
+        channel: Option<String>,
+        to: Option<String>,
+        account_id: Option<String>,
     },
+    Webhook,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CronSessionTargetWire {
+enum CronSessionTargetWire {
     Main,
     Isolated,
     Current,
     Named,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CronPayloadKind {
-    SystemEvent,
-    AgentTurn,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -1196,11 +1104,7 @@ pub fn decode_list(response: GatewayResponse) -> Result<CronJobs, WireError> {
         config_revision: _,
     } = payload;
     Ok(CronJobs {
-        jobs: jobs
-            .into_iter()
-            .filter(CronJobWire::is_ui_projection)
-            .map(CronJobWire::into_public)
-            .collect(),
+        jobs: jobs.into_iter().map(CronJobWire::into_public).collect(),
         total,
         offset,
         limit,
@@ -1210,28 +1114,23 @@ pub fn decode_list(response: GatewayResponse) -> Result<CronJobs, WireError> {
 }
 
 pub fn decode_add(response: GatewayResponse) -> Result<CronJob, WireError> {
-    let payload = success_payload(response, WireError::InvalidCronAdd)?;
-    let payload = decode_job_mutation_payload(payload, WireError::InvalidCronAdd)?;
-    (payload.is_valid() && payload.is_ui_projection())
-        .then(|| payload.into_public())
-        .ok_or(WireError::InvalidCronAdd)
+    decode_job_mutation(response, WireError::InvalidCronAdd)
 }
 
 pub fn decode_update(response: GatewayResponse) -> Result<CronJob, WireError> {
-    let payload = success_payload(response, WireError::InvalidCronUpdate)?;
-    let payload = decode_job_mutation_payload(payload, WireError::InvalidCronUpdate)?;
-    (payload.is_valid() && payload.is_ui_projection())
-        .then(|| payload.into_public())
-        .ok_or(WireError::InvalidCronUpdate)
+    decode_job_mutation(response, WireError::InvalidCronUpdate)
 }
 
-fn decode_job_mutation_payload(payload: Value, error: WireError) -> Result<CronJobWire, WireError> {
-    if payload.get("job").is_some() {
+fn decode_job_mutation(response: GatewayResponse, error: WireError) -> Result<CronJob, WireError> {
+    let payload = success_payload(response, error)?;
+    let job = if payload.get("job").is_some() {
         let wrapper: CronJobMutationWrapperWire =
             serde_json::from_value(payload).map_err(|_| error)?;
-        return wrapper.into_job().ok_or(error);
-    }
-    serde_json::from_value(payload).map_err(|_| error)
+        wrapper.into_job().ok_or(error)?
+    } else {
+        serde_json::from_value(payload).map_err(|_| error)?
+    };
+    job.is_valid().then(|| job.into_public()).ok_or(error)
 }
 
 pub fn decode_remove(response: GatewayResponse) -> Result<CronRemoved, WireError> {
@@ -1380,6 +1279,8 @@ struct CronJobWire {
     #[serde(default)]
     agent_id: Option<String>,
     #[serde(default)]
+    effective_agent_id: Option<String>,
+    #[serde(default)]
     session_key: Option<String>,
     name: String,
     #[serde(default)]
@@ -1468,6 +1369,10 @@ impl CronJobWire {
                 .as_ref()
                 .is_none_or(CronScheduledToolPolicyWire::is_valid)
             && valid_optional_string(&self.agent_id)
+            && self
+                .effective_agent_id
+                .as_deref()
+                .is_none_or(|id| !id.trim().is_empty() && !id.contains('\0'))
             && valid_optional_string(&self.session_key)
             && valid_optional_string(&self.description)
             && valid_optional_string(&self.config_revision)
@@ -1497,51 +1402,84 @@ impl CronJobWire {
                 .is_none_or(CronDeliveryPreviewWire::is_valid)
     }
 
-    fn is_ui_projection(&self) -> bool {
-        matches!(
-            cron_session_target(&self.session_target),
-            Some(CronSessionTargetWire::Isolated)
-        ) && self.agent_id.as_deref().is_some_and(valid_string)
-            && self.payload.agent_turn_message().is_some_and(valid_string)
-            && self.schedule.is_ui_projection()
-            && self
-                .delivery
-                .as_ref()
-                .map(CronDeliveryWire::is_ui_projection)
-                .unwrap_or(true)
-    }
-
     fn into_public(self) -> CronJob {
         let system_managed = self.declaration_key.as_deref().is_some_and(|key| {
             key.starts_with("heartbeat:") || key.starts_with("skill-collection-review:")
-        });
+        }) || matches!(
+            self.payload,
+            CronPayloadWire::Heartbeat | CronPayloadWire::SkillCollectionReview
+        );
         let session_target = cron_session_target(&self.session_target)
             .expect("validated cron session target must project");
-        let payload_kind = self.payload.kind();
-        let message = self.payload.agent_turn_message().map(ToOwned::to_owned);
-        let model = match self.payload {
-            CronPayloadWire::AgentTurn { model, .. } => model,
-            _ => None,
+        let owner = self.owner.as_ref();
+        let policy = self.scheduled_tool_policy.as_ref();
+        let has_source_key = |key: Option<&str>| key.is_some_and(|key| !key.trim().is_empty());
+        let session_bound = has_source_key(self.session_key.as_deref())
+            || has_source_key(owner.and_then(|owner| owner.session_key.as_deref()))
+            || matches!(
+                session_target,
+                CronSessionTargetWire::Current | CronSessionTargetWire::Named
+            );
+        let account_bound = owner.is_some_and(|owner| owner.account_id.is_some())
+            || policy.is_some_and(|policy| policy.mode == "account");
+        let executes_native_code = self.trigger.is_some()
+            || matches!(
+                self.payload,
+                CronPayloadWire::Command { .. } | CronPayloadWire::Script { .. }
+            )
+            || self.schedule.is_event_driven();
+        // Operator patches preserve the existing same-kind tool cap. This form
+        // still cannot safely retarget bound jobs or rewrite native behavior.
+        let form_read_only = system_managed
+            || !matches!(self.payload, CronPayloadWire::AgentTurn { .. })
+            || session_bound
+            || account_bound
+            || executes_native_code
+            || matches!(
+                self.payload,
+                CronPayloadWire::AgentTurn {
+                    allow_unsafe_external_content: Some(true),
+                    ..
+                }
+            )
+            || self.pacing.is_some()
+            || self
+                .delivery
+                .as_ref()
+                .is_some_and(CronDeliveryWire::requires_native_edit);
+        // Run errors can echo a private command, session key, authority or webhook URL.
+        let show_last_error = !session_bound
+            && !account_bound
+            && !executes_native_code
+            && !self
+                .delivery
+                .as_ref()
+                .is_some_and(CronDeliveryWire::has_webhook)
+            && !matches!(self.failure_alert, CronFailureAlertWire::Configured(ref alert) if alert.mode.as_deref() == Some("webhook"));
+        let (message, model) = match self.payload {
+            CronPayloadWire::AgentTurn { message, model, .. } => (Some(message), model),
+            CronPayloadWire::SystemEvent { text, .. } => (Some(text), None),
+            _ => (None, None),
         };
-        let delivery = self
-            .delivery
-            .and_then(CronDeliveryWire::into_view)
-            .unwrap_or(CronDeliveryView::None);
         CronJob {
             id: self.id,
             name: self.name,
             agent_id: self.agent_id,
+            effective_agent_id: self.effective_agent_id,
+            config_revision: self.config_revision,
+            session_bound,
+            form_read_only,
             message,
             model,
             schedule: self.schedule.into_view(),
-            delivery,
+            delivery: self
+                .delivery
+                .map_or(CronDeliveryView::Default, CronDeliveryWire::into_view),
             enabled: self.enabled,
             system_managed,
             created_at_ms: self.created_at_ms,
             updated_at_ms: self.updated_at_ms,
-            session_target,
-            payload_kind,
-            state: self.state.into_public(),
+            state: self.state.into_public(show_last_error),
         }
     }
 }
@@ -1630,11 +1568,8 @@ impl CronScheduleWire {
         }
     }
 
-    fn is_ui_projection(&self) -> bool {
-        matches!(
-            self,
-            Self::At { .. } | Self::Every { .. } | Self::Cron { .. }
-        )
+    fn is_event_driven(&self) -> bool {
+        matches!(self, Self::OnExit { .. } | Self::Stream { .. })
     }
 
     fn into_view(self) -> CronScheduleView {
@@ -1648,9 +1583,8 @@ impl CronScheduleWire {
                 anchor_ms,
             },
             Self::Cron { expr, tz, .. } => CronScheduleView::Cron { expr, tz },
-            Self::OnExit { .. } | Self::Stream { .. } => {
-                panic!("validated UI cron schedule must project")
-            }
+            Self::OnExit { .. } => CronScheduleView::OnExit,
+            Self::Stream { .. } => CronScheduleView::Stream,
         }
     }
 }
@@ -1739,13 +1673,6 @@ enum CronPayloadWire {
 }
 
 impl CronPayloadWire {
-    fn agent_turn_message(&self) -> Option<&str> {
-        match self {
-            Self::AgentTurn { message, .. } => Some(message),
-            _ => None,
-        }
-    }
-
     fn is_valid(&self) -> bool {
         match self {
             Self::SystemEvent {
@@ -1825,17 +1752,6 @@ impl CronPayloadWire {
                     && valid_optional_string_vec(tools_allow)
             }
             Self::Heartbeat | Self::SkillCollectionReview => true,
-        }
-    }
-
-    fn kind(&self) -> CronPayloadKind {
-        match self {
-            Self::SystemEvent { .. } => CronPayloadKind::SystemEvent,
-            Self::AgentTurn { .. } => CronPayloadKind::AgentTurn,
-            Self::Command { .. }
-            | Self::Script { .. }
-            | Self::Heartbeat
-            | Self::SkillCollectionReview => CronPayloadKind::SystemEvent,
         }
     }
 }
@@ -1952,29 +1868,44 @@ impl CronDeliveryWire {
                 .is_none_or(CronCompletionDestinationWire::is_valid)
     }
 
-    fn is_ui_projection(&self) -> bool {
-        self.mode == "none"
-            || (self.mode == "announce"
-                && self.channel.as_deref().is_some_and(valid_string)
-                && self.to.as_deref().is_some_and(valid_string)
-                && self.account_id.as_deref().is_some_and(valid_string))
+    fn requires_native_edit(&self) -> bool {
+        // A route change can reuse a stale thread ID; switching to none removes a completion webhook.
+        self.thread_id.is_some()
+            || self.completion_destination.is_some()
+            || match self.mode.as_str() {
+                "none" => self.channel.is_some() || self.to.is_some() || self.account_id.is_some(),
+                "announce" => {
+                    self.channel.as_deref().is_none_or(|channel| {
+                        channel.trim().eq_ignore_ascii_case("last") || channel.trim().is_empty()
+                    }) || self.to.as_deref().is_none_or(|to| to.trim().is_empty())
+                        || self
+                            .account_id
+                            .as_deref()
+                            .is_none_or(|id| id.trim().is_empty())
+                }
+                _ => true,
+            }
     }
 
-    fn into_view(self) -> Option<CronDeliveryView> {
-        match self {
-            Self { mode, .. } if mode == "none" => Some(CronDeliveryView::None),
-            Self {
-                mode,
-                channel: Some(channel),
-                to: Some(to),
-                account_id: Some(account_id),
-                ..
-            } if mode == "announce" => Some(CronDeliveryView::Announce {
-                channel,
-                to,
-                account_id,
-            }),
-            _ => None,
+    fn has_webhook(&self) -> bool {
+        self.mode == "webhook"
+            || self.completion_destination.is_some()
+            || self
+                .failure_destination
+                .as_ref()
+                .is_some_and(|destination| destination.mode.as_deref() == Some("webhook"))
+    }
+
+    fn into_view(self) -> CronDeliveryView {
+        match self.mode.as_str() {
+            "none" => CronDeliveryView::None,
+            "announce" => CronDeliveryView::Announce {
+                channel: self.channel,
+                to: self.to,
+                account_id: self.account_id,
+            },
+            "webhook" => CronDeliveryView::Webhook,
+            _ => unreachable!("validated cron delivery mode must project"),
         }
     }
 }
@@ -2214,7 +2145,7 @@ impl CronJobStateWire {
             && valid_optional_safe_integer(self.schedule_error_count)
     }
 
-    fn into_public(self) -> CronJobState {
+    fn into_public(self, show_last_error: bool) -> CronJobState {
         CronJobState {
             next_run_at_ms: self.next_run_at_ms,
             running_at_ms: self.running_at_ms,
@@ -2223,7 +2154,7 @@ impl CronJobStateWire {
                 .last_run_status
                 .or(self.last_status)
                 .map(CronRunStatusWire::into_public),
-            last_error: self.last_error,
+            last_error: self.last_error.filter(|_| show_last_error),
             last_duration_ms: self.last_duration_ms,
         }
     }
@@ -2761,17 +2692,16 @@ mod tests {
         );
 
         let patch = || {
-            CronJobPatch::update(
-                CronJobUpdate::new(
-                    Some("new-name".into()),
-                    Some("other-agent".into()),
-                    Some("new-message".into()),
-                    None,
-                    Some(CronSchedule::cron("30 8 * * *".into()).unwrap()),
-                    Some(true),
-                )
-                .unwrap(),
+            CronJobPatch::new(
+                Some("new-name".into()),
+                Some("other-agent".into()),
+                Some("new-message".into()),
+                None,
+                Some(CronSchedule::cron("30 8 * * *".into()).unwrap()),
+                None,
+                Some(true),
             )
+            .unwrap()
         };
         let request = update_request(
             "cron-update-ui-1".into(),
@@ -2829,22 +2759,20 @@ mod tests {
             json!({"kind": "agentTurn", "message": "wrapped"}),
             None,
         );
-        wrapper_job["agentId"] = json!("main");
         wrapper_job["configRevision"] = json!("config-1");
-        assert_eq!(
-            decode_add(response(
-                "cron-add-wrapper",
-                json!({
-                    "created": true,
-                    "job": wrapper_job,
-                    "deliveryPreview": {"label": "None", "detail": "No delivery"}
-                })
-            ))
-            .unwrap()
-            .message
-            .as_deref(),
-            Some("wrapped")
-        );
+        let wrapped = decode_add(response(
+            "cron-add-wrapper",
+            json!({
+                "created": true,
+                "job": wrapper_job,
+                "deliveryPreview": {"label": "None", "detail": "No delivery"}
+            }),
+        ))
+        .unwrap();
+        assert_eq!(wrapped.message.as_deref(), Some("wrapped"));
+        assert_eq!(wrapped.agent_id, None);
+        assert_eq!(wrapped.effective_agent_id, None);
+        assert_eq!(wrapped.config_revision.as_deref(), Some("config-1"));
 
         let mut job = cron_job(
             "cron-job-1",
@@ -2881,9 +2809,9 @@ mod tests {
         assert_eq!(
             job.delivery,
             CronDeliveryView::Announce {
-                channel: "telegram".into(),
-                to: "recipient".into(),
-                account_id: "account".into(),
+                channel: Some("telegram".into()),
+                to: Some("recipient".into()),
+                account_id: Some("account".into()),
             }
         );
         assert_eq!(job.state.running_at_ms, Some(3));
@@ -2892,7 +2820,7 @@ mod tests {
     }
 
     #[test]
-    fn cron_job_decoder_accepts_native_schedule_and_fails_closed_for_webhook_projection() {
+    fn cron_job_mutations_project_native_event_schedules_and_redact_webhook_delivery() {
         let mut at_job = cron_job(
             "cron-at",
             "isolated",
@@ -2913,10 +2841,9 @@ mod tests {
         );
         on_exit["agentId"] = json!("main");
         on_exit["schedule"] = json!({"kind": "on-exit", "command": "git status"});
-        assert!(matches!(
-            decode_add(response("cron-on-exit", on_exit)),
-            Err(WireError::InvalidCronAdd)
-        ));
+        let on_exit = decode_add(response("cron-on-exit", on_exit)).unwrap();
+        assert_eq!(on_exit.schedule, CronScheduleView::OnExit);
+        assert!(on_exit.form_read_only);
 
         let mut stream = cron_job(
             "cron-stream",
@@ -2926,10 +2853,11 @@ mod tests {
             None,
         );
         stream["schedule"] = json!({"kind": "stream", "command": ["node", "watch.js"]});
-        assert!(matches!(
-            decode_add(response("cron-stream", stream)),
-            Err(WireError::InvalidCronAdd)
-        ));
+        stream["state"]["lastError"] = json!("private execution detail");
+        let stream = decode_update(response("cron-stream", stream)).unwrap();
+        assert_eq!(stream.schedule, CronScheduleView::Stream);
+        assert!(stream.form_read_only);
+        assert_eq!(stream.state().last_error, None);
 
         let mut webhook_job = cron_job(
             "cron-webhook",
@@ -2939,14 +2867,13 @@ mod tests {
             Some(json!({"mode": "webhook", "to": "https://example.invalid/hook"})),
         );
         webhook_job["schedule"] = json!({"kind": "cron", "expr": "0 * * * *"});
-        assert!(matches!(
-            decode_add(response("cron-webhook", webhook_job)),
-            Err(WireError::InvalidCronAdd)
-        ));
+        let webhook = decode_add(response("cron-webhook", webhook_job)).unwrap();
+        assert_eq!(webhook.delivery, CronDeliveryView::Webhook);
+        assert!(webhook.form_read_only);
     }
 
     #[test]
-    fn cron_job_decoder_projects_missing_delivery_as_none_and_rejects_non_ui_delivery() {
+    fn cron_job_decoder_projects_default_and_incomplete_announce_without_inventing_routes() {
         let mut add_job_preview = cron_job(
             "cron-job-preview",
             "isolated",
@@ -2966,36 +2893,42 @@ mod tests {
             None,
         );
         without_delivery["agentId"] = json!("main");
-        assert_eq!(
-            decode_add(response("cron-add-1", without_delivery))
-                .unwrap()
-                .delivery,
-            CronDeliveryView::None
-        );
+        let default_delivery = decode_add(response("cron-add-1", without_delivery)).unwrap();
+        assert_eq!(default_delivery.delivery, CronDeliveryView::Default);
+        assert!(!default_delivery.form_read_only);
 
-        let webhook = cron_job(
+        let announce = cron_job(
             "cron-job-1",
             "isolated",
             "next-heartbeat",
             json!({"kind": "agentTurn", "message": "scheduled message"}),
-            Some(json!({"mode": "webhook", "to": "https://example.invalid/hook"})),
+            Some(json!({"mode": "announce", "channel": "last"})),
         );
-        assert!(matches!(
-            decode_add(response("cron-add-1", webhook)),
-            Err(WireError::InvalidCronAdd)
-        ));
+        let announce = decode_update(response("cron-update-1", announce)).unwrap();
+        assert_eq!(
+            announce.delivery,
+            CronDeliveryView::Announce {
+                channel: Some("last".into()),
+                to: None,
+                account_id: None,
+            }
+        );
+        assert!(announce.form_read_only);
     }
 
     #[test]
-    fn cron_list_projects_only_ui_crud_subset_and_accepts_page_revisions() {
+    fn cron_list_projects_all_valid_native_jobs_and_accepts_page_revisions() {
         let mut isolated_agent_turn = cron_job(
             "cron-job-1",
             "isolated",
             "next-heartbeat",
             json!({"kind": "agentTurn", "message": "scheduled message"}),
-            None,
+            Some(json!({"mode": "none"})),
         );
-        isolated_agent_turn["agentId"] = json!("main");
+        isolated_agent_turn["effectiveAgentId"] = json!("main");
+        isolated_agent_turn["configRevision"] = json!("job-config-1");
+        isolated_agent_turn["schedule"] =
+            json!({"kind": "cron", "expr": "0 * * * *", "staggerMs": 300_000});
         let mut main_system_event = cron_job(
             "cron-job-2",
             "main",
@@ -3043,8 +2976,19 @@ mod tests {
 
         let jobs = decode_list(response("cron-list-1", payload)).unwrap();
 
-        assert_eq!(jobs.jobs.len(), 1);
-        assert_eq!(jobs.jobs[0].id, "cron-job-1");
+        assert_eq!(jobs.jobs.len(), 5);
+        let job = &jobs.jobs[0];
+        assert_eq!(job.id, "cron-job-1");
+        assert_eq!(job.agent_id, None);
+        assert_eq!(job.effective_agent_id.as_deref(), Some("main"));
+        assert_eq!(job.config_revision.as_deref(), Some("job-config-1"));
+        assert!(!job.form_read_only);
+        assert!(!job.session_bound);
+        assert_eq!(jobs.jobs[1].message.as_deref(), Some("system event"));
+        assert_eq!(jobs.jobs[2].schedule, CronScheduleView::OnExit);
+        assert_eq!(jobs.jobs[3].schedule, CronScheduleView::Stream);
+        assert!(jobs.jobs[1..].iter().all(|job| job.form_read_only));
+        assert_eq!(jobs.jobs[4].message, None);
         assert_eq!(jobs.next_offset, None);
     }
 
@@ -3085,7 +3029,7 @@ mod tests {
     }
 
     #[test]
-    fn cron_decoders_accept_openclaw_8_2_additive_response_fields_without_projecting_them() {
+    fn cron_decoders_use_known_native_facts_without_projecting_private_fields() {
         let mut job = cron_job(
             "cron-job-8-2",
             "isolated",
@@ -3163,6 +3107,8 @@ mod tests {
         .unwrap();
         assert_eq!(updated.id, "cron-job-8-2");
         assert_eq!(updated.message.as_deref(), Some("scheduled message"));
+        assert!(updated.session_bound);
+        assert!(updated.form_read_only);
     }
 
     #[test]

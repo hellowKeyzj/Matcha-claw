@@ -70,6 +70,8 @@
   "errors": {
     "loadFailed": "加载插件中心数据失败",
     "togglePluginFailed": "切换插件启用状态失败",
+    "togglePluginUnconfirmed": "暂时无法确认插件开关状态",
+    "defaultsUnconfirmed": "插件开关状态已保存，但暂时无法确认相关设置是否生效",
     "restartFailed": "重启 Runtime Host 失败"
   }
 }

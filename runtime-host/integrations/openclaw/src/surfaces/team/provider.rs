@@ -40,6 +40,12 @@ pub(crate) struct TeamProvider {
     cancellation: tokio_util::sync::CancellationToken,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum RemovalAttempt {
+    Start,
+    Resume,
+}
+
 pub(crate) enum MutationOutcome<T> {
     Applied(T),
     Rejected,
@@ -183,7 +189,7 @@ impl TeamProvider {
         if (undo.is_removing() && !undo.is_removed() && !undo.is_compensated()) || !undo.matches_request(&request) {
             return unknown("undo-request-mismatch", CreationStage::ConfiguringTeam, FailureReason::StoreConflict, None).await;
         }
-        if (undo.compensation().is_some() || undo.config_not_written() || undo.is_provisioning())
+        if (undo.compensation().is_some() || (!undo.is_observed() && undo.config_not_written()) || undo.is_provisioning())
             && !undo.is_compensated() && !undo.is_removed()
         {
             let mut undo = undo;
@@ -222,7 +228,7 @@ impl TeamProvider {
                     ))
                     .await;
             }
-            for role in &roles {
+            for role in roles.iter().filter(|role| role.ownership() == RoleMaterializationOwnership::Managed) {
                 let Some(workspace) = role.native_workspace() else {
                     return unknown("receipt-workspace-missing", CreationStage::VerifyingTeam, FailureReason::WorkspaceMissing, None).await;
                 };
@@ -242,13 +248,9 @@ impl TeamProvider {
             );
             return MaterializationOperationOutcome::Rejected { rejection: undo.rejection() };
         }
-        let (facts, receipt) = (undo.facts(), undo.receipt());
-        session_trace(
-            "runtime.team.undo.decode",
-            || json!({"factsValid":facts.is_ok(),"receiptValid":receipt.is_ok()}),
-        );
-        let (Ok(facts), Ok(receipt)) = (facts, receipt) else {
-            return unknown("undo-decode", CreationStage::ConfiguringTeam, FailureReason::StoreInvalid, None).await;
+        let receipt = match undo.receipt() {
+            Ok(receipt) if !undo.is_removed() => receipt,
+            _ => return unknown("undo-receipt-decode", CreationStage::ConfiguringTeam, FailureReason::StoreInvalid, None).await,
         };
         if let Some(observer) = &observer {
             observer
@@ -257,12 +259,18 @@ impl TeamProvider {
                 ))
                 .await;
         }
-        let snapshot = match self.config_snapshot().await {
-            Ok(snapshot) => snapshot,
-            Err(failure) => return unknown("config-read", CreationStage::VerifyingTeam, read_failure_reason(failure), None).await,
-        };
-        if !snapshot.0.matches_agents(&facts) {
-            return unknown("config-mismatch", CreationStage::VerifyingTeam, FailureReason::NativeReadbackMismatch, None).await;
+        if !undo.is_observed() {
+            let facts = match undo.facts() {
+                Ok(facts) => facts,
+                Err(()) => return unknown("undo-decode", CreationStage::ConfiguringTeam, FailureReason::StoreInvalid, None).await,
+            };
+            let snapshot = match self.config_snapshot().await {
+                Ok(snapshot) => snapshot,
+                Err(failure) => return unknown("config-read", CreationStage::VerifyingTeam, read_failure_reason(failure), None).await,
+            };
+            if !snapshot.0.matches_agents(&facts) {
+                return unknown("config-mismatch", CreationStage::VerifyingTeam, FailureReason::NativeReadbackMismatch, None).await;
+            }
         }
         let recovery_request = TeamRecoveryRequest::try_new(
             receipt.team().as_str(),
@@ -273,7 +281,7 @@ impl TeamProvider {
                     super::recovery::TeamRecoveryRole::try_new(
                         role.role().as_str(),
                         role.agent().as_str(),
-                    )
+                    ).map(|native| native.with_ownership(role.ownership()))
                 })
                 .collect::<Result<_, _>>()
                 .expect("validated receipt roles"),
@@ -303,14 +311,20 @@ impl TeamProvider {
                 );
                 return unknown("native-workspace-mismatch", CreationStage::VerifyingTeam, FailureReason::NativeReadbackMismatch, None).await;
             }
+            if role.ownership() == RoleMaterializationOwnership::External
+                && crate::surfaces::workspace::workspace_resource_key(std::path::Path::new(workspace.as_str())).is_err()
+            {
+                return unknown("native-workspace-mismatch", CreationStage::VerifyingTeam, FailureReason::NativeReadbackMismatch, None).await;
+            }
             session_trace(
                 "runtime.team.recovery.workspace.end",
                 || json!({"index":index,"outcome":"Confirmed"}),
             );
         }
-        // Durable expected config and all native identities are verified above.
-        // Finish only missing markers after an interrupted materialization.
-        for (index, role) in receipt.roles().iter().enumerate() {
+        // Only managed agents retain long-term role instruction blocks.
+        for (index, role) in receipt.roles().iter().enumerate().filter(|(_, role)| {
+            role.ownership() == RoleMaterializationOwnership::Managed
+        }) {
             let marker_started = platform::trace::enabled().then(Instant::now);
             let role_hash = platform::trace::enabled().then(|| identifier_hash(role.role().as_str()));
             let agent_hash = platform::trace::enabled().then(|| identifier_hash(role.agent().as_str()));
@@ -556,7 +570,6 @@ impl TeamProvider {
                         "runtime.team.materialize.role.end",
                         || json!({"index":index,"outcome":"Resolved","workspacePresent":true}),
                     );
-                    config_agents.push(TeamConfigAgent::external(&agent_id, role.tools()));
                     verified_roles.push(VerifiedRole::external(
                         role.role().clone(),
                         agent_id,
@@ -698,6 +711,12 @@ impl TeamProvider {
                     .fail_materialization(&mut progress, permanent_rejection(), observer)
                     .await;
             }
+            if verified.ownership == RoleMaterializationOwnership::External
+                && crate::surfaces::workspace::workspace_resource_key(std::path::Path::new(verified.workspace.as_str())).is_err()
+            {
+                report_failure(observer, CreationStage::VerifyingTeam, FailureReason::WorkspaceMissing, None).await;
+                return self.fail_materialization(&mut progress, permanent_rejection(), observer).await;
+            }
             session_trace(
                 "runtime.team.materialize.native-readback.end",
                 || json!({"index":index,"outcome":"Confirmed","workspacePresent":true}),
@@ -718,18 +737,16 @@ impl TeamProvider {
                 Some(markdown) => receipt.with_agents_markdown(markdown),
                 None => receipt,
             });
-            progress.markers.push((
-                TeamBuddyMarker::new(
-                    request.intent().team().clone(),
-                    confirmed_roles
-                        .last()
-                        .expect("role was recorded")
-                        .role()
-                        .clone(),
-                )
-                .with_content(requested.agents_markdown().unwrap_or("")),
-                verified.workspace,
-            ));
+            if verified.ownership == RoleMaterializationOwnership::Managed {
+                progress.markers.push((
+                    TeamBuddyMarker::new(
+                        request.intent().team().clone(),
+                        confirmed_roles.last().expect("role was recorded").role().clone(),
+                    )
+                    .with_content(requested.agents_markdown().unwrap_or("")),
+                    verified.workspace,
+                ));
+            }
         }
         while progress.written_markers < progress.markers.len() {
             let index = progress.written_markers;
@@ -781,6 +798,16 @@ impl TeamProvider {
             confirmed_roles,
         )
         .expect("every confirmed role must form a native readback receipt");
+        if progress.config_restore.is_none() {
+            let undo = match ConfigUndo::prepare(&request, &receipt, None) {
+                Ok(undo) => undo,
+                Err(()) => return MaterializationOperationOutcome::OutcomeUnknown,
+            };
+            if undo.persist(&self.config.state_dir()).is_err() {
+                report_failure(observer, CreationStage::ConfiguringTeam, FailureReason::StoreWriteFailed, None).await;
+                return MaterializationOperationOutcome::OutcomeUnknown;
+            }
+        }
         MaterializationOperationOutcome::Confirmed { receipt }
     }
 
@@ -913,12 +940,17 @@ impl TeamProvider {
             Ok(None) => return unknown("undo-missing"),
             Err(()) => return unknown("undo-read"),
         };
-        if (undo.is_removing() && !undo.is_removed() && !undo.is_compensated()) || !undo.matches_request(&request) {
+        if (undo.is_removing() && !undo.is_removed() && !undo.is_compensated() && !undo.is_observed()) || !undo.matches_request(&request) {
             return unknown("undo-request-mismatch");
         }
         let Ok(receipt) = undo.receipt() else {
             return unknown("undo-receipt-decode");
         };
+        if undo.is_observed() {
+            return self.remove_request(TeamMaterializationRemoval::new(
+                receipt, request.idempotency_key().clone(),
+            ), RemovalAttempt::Start).await;
+        }
         if !undo.is_compensated() && !undo.is_removed() {
             return unknown("active-ownership-unproven");
         }
@@ -933,6 +965,12 @@ impl TeamProvider {
             };
             let workspace = std::path::Path::new(workspace.as_str());
             let marker = TeamBuddyMarker::new(receipt.team().clone(), role.role().clone());
+            if role.ownership() == RoleMaterializationOwnership::External {
+                if undo.has_external_config() && marker.remove_legacy(workspace).is_err() {
+                    return unknown("marker-remove");
+                }
+                continue;
+            }
             let removed = marker.remove(workspace);
             session_trace(
                 "runtime.team.unconfirmed-remove.marker.end",
@@ -974,11 +1012,14 @@ impl TeamProvider {
             Ok(Some(undo)) if undo.matches_receipt(receipt) => undo,
             _ => return MaterializationOperationOutcome::OutcomeUnknown,
         };
+        if undo.is_observed() {
+            return self.remove_request(removal, RemovalAttempt::Start).await;
+        }
         if !undo.removal_completed() && !undo.compensation_completed() {
             return MaterializationOperationOutcome::OutcomeUnknown;
         }
         if !undo.is_removed() && !undo.is_compensated() {
-            if undo.has_external_roles() {
+            if undo.has_external_config() {
                 let (Ok(snapshot), Ok(facts)) = (self.config_snapshot().await, undo.facts()) else {
                     return MaterializationOperationOutcome::OutcomeUnknown;
                 };
@@ -1005,9 +1046,12 @@ impl TeamProvider {
             {
                 return MaterializationOperationOutcome::OutcomeUnknown;
             }
-            if !matches!(TeamBuddyMarker::new(receipt.team().clone(), role.role().clone())
-                .has_marker(std::path::Path::new(workspace.as_str())), Ok(false))
-            {
+            let marker = TeamBuddyMarker::new(receipt.team().clone(), role.role().clone());
+            if role.ownership() == RoleMaterializationOwnership::External {
+                if undo.has_external_config() && marker.remove_legacy(std::path::Path::new(workspace.as_str())).is_err() {
+                    return MaterializationOperationOutcome::OutcomeUnknown;
+                }
+            } else if !matches!(marker.has_marker(std::path::Path::new(workspace.as_str())), Ok(false)) {
                 return MaterializationOperationOutcome::OutcomeUnknown;
             }
         }
@@ -1021,22 +1065,31 @@ impl TeamProvider {
         &self,
         removal: TeamMaterializationRemoval,
     ) -> MaterializationOperationOutcome {
+        self.remove_with_attempt(removal, RemovalAttempt::Start).await
+    }
+
+    pub(super) async fn remove_with_attempt(
+        &self,
+        removal: TeamMaterializationRemoval,
+        attempt: RemovalAttempt,
+    ) -> MaterializationOperationOutcome {
         let Some(_lifecycle) = self.gateway.team_lifecycle(
             removal.receipt().endpoint().as_str(), removal.receipt().team().as_str(), &self.cancellation,
         ).await else {
             return MaterializationOperationOutcome::OutcomeUnknown;
         };
-        self.remove_request(removal).await
+        self.remove_request(removal, attempt).await
     }
 
     async fn remove_request(
         &self,
         removal: TeamMaterializationRemoval,
+        attempt: RemovalAttempt,
     ) -> MaterializationOperationOutcome {
         let state_dir = self.config.state_dir();
         let mut undo = match ConfigUndo::load(&state_dir, removal.receipt().team()) {
             Ok(Some(undo)) if undo.matches_receipt(removal.receipt()) => undo,
-            Ok(None) => match ConfigUndo::for_removal(removal.receipt()) {
+            Ok(None) if attempt == RemovalAttempt::Start => match ConfigUndo::for_removal(removal.receipt()) {
                 Ok(undo) => undo,
                 Err(()) => return MaterializationOperationOutcome::OutcomeUnknown,
             },
@@ -1063,39 +1116,51 @@ impl TeamProvider {
             let Some(workspace) = role.native_workspace() else {
                 return MaterializationOperationOutcome::OutcomeUnknown;
             };
-            if TeamBuddyMarker::new(removal.receipt().team().clone(), role.role().clone())
-                .remove(std::path::Path::new(workspace.as_str()))
-                .is_err()
-            {
+            let marker = TeamBuddyMarker::new(removal.receipt().team().clone(), role.role().clone());
+            let agent = role.agent().as_str();
+            let managed = role.ownership() == RoleMaterializationOwnership::Managed;
+            if !managed || undo.is_compensated() {
+                let removed = if managed {
+                    marker.remove(std::path::Path::new(workspace.as_str()))
+                } else if undo.has_external_config() {
+                    marker.remove_legacy(std::path::Path::new(workspace.as_str()))
+                } else { Ok(()) };
+                if removed.is_err() { return MaterializationOperationOutcome::OutcomeUnknown; }
+                continue;
+            }
+            let journal_only = match undo.removal_agent(agent) {
+                Some(CompensationState::Deleted) => continue,
+                Some(CompensationState::Pending) => false,
+                Some(CompensationState::InFlight) if attempt == RemovalAttempt::Resume => true,
+                _ => return MaterializationOperationOutcome::OutcomeUnknown,
+            };
+            let Ok(request) = wire::team::removal_agent_delete_request(
+                next_request_id("agents-delete"), agent, workspace.as_str(), journal_only,
+            ) else { return MaterializationOperationOutcome::OutcomeUnknown; };
+            // InFlight already retired the marker. Never touch that workspace a second time.
+            if !journal_only && marker.remove(std::path::Path::new(workspace.as_str())).is_err() {
                 return MaterializationOperationOutcome::OutcomeUnknown;
             }
-            if role.ownership() == RoleMaterializationOwnership::Managed && !undo.is_compensated() {
-                let Some(_transaction) = self.config_transaction().await else {
-                    return MaterializationOperationOutcome::OutcomeUnknown;
-                };
-                match undo.removal_agent(role.agent().as_str()) {
-                    Some(CompensationState::Deleted) => continue,
-                    Some(CompensationState::Pending) => {}
-                    Some(CompensationState::InFlight) | None => return MaterializationOperationOutcome::OutcomeUnknown,
-                }
-                if undo.record_removal_agent(&state_dir, role.agent().as_str(), CompensationState::InFlight).is_err() {
-                    return MaterializationOperationOutcome::OutcomeUnknown;
-                }
-                let agent = TeamOwnedAgentId::try_new(role.agent().as_str())
-                    .expect("validated materialization receipt must have a managed agent");
-                match self.delete_agent(agent).await {
-                    MutationOutcome::Applied(()) => {
-                        if undo.record_removal_agent(&state_dir, role.agent().as_str(), CompensationState::Deleted).is_err() {
-                            return MaterializationOperationOutcome::OutcomeUnknown;
-                        }
-                    }
-                    MutationOutcome::NotWritten(_) => {
-                        let _ = undo.record_removal_agent(&state_dir, role.agent().as_str(), CompensationState::Pending);
+            let Some(_transaction) = self.config_transaction().await else {
+                return MaterializationOperationOutcome::OutcomeUnknown;
+            };
+            if !journal_only && undo.record_removal_agent(&state_dir, agent, CompensationState::InFlight).is_err() {
+                return MaterializationOperationOutcome::OutcomeUnknown;
+            }
+            match self.submit_agent_delete(request, agent).await {
+                MutationOutcome::Applied(()) => {
+                    if undo.record_removal_agent(&state_dir, agent, CompensationState::Deleted).is_err() {
                         return MaterializationOperationOutcome::OutcomeUnknown;
                     }
-                    MutationOutcome::Rejected | MutationOutcome::MayHaveReached(_) | MutationOutcome::OutcomeUnknown => {
-                        return MaterializationOperationOutcome::OutcomeUnknown;
+                }
+                MutationOutcome::NotWritten(_) => {
+                    if !journal_only {
+                        let _ = undo.record_removal_agent(&state_dir, agent, CompensationState::Pending);
                     }
+                    return MaterializationOperationOutcome::OutcomeUnknown;
+                }
+                MutationOutcome::Rejected | MutationOutcome::MayHaveReached(_) | MutationOutcome::OutcomeUnknown => {
+                    return MaterializationOperationOutcome::OutcomeUnknown;
                 }
             }
         }
@@ -1241,26 +1306,17 @@ impl TeamProvider {
     }
 
     pub(crate) async fn delete_agent(&self, agent_id: TeamOwnedAgentId) -> MutationOutcome<()> {
-        let expected_agent_id = agent_id.0.clone();
-        let request =
-            match wire::team::agents_delete_request(next_request_id("agents-delete"), agent_id.0) {
-                Ok(request) => request,
-                Err(_) => return MutationOutcome::Rejected,
-            };
-        let request_id = request.request_id().to_owned();
-        let encoded = match request.encode() {
-            Ok(encoded) => encoded,
-            Err(_) => return MutationOutcome::Rejected,
+        let Ok(request) = wire::team::agents_delete_request(next_request_id("agents-delete"), agent_id.0.clone()) else {
+            return MutationOutcome::Rejected;
         };
-        match self.gateway.rpc_encoded_mutation_cancellable(request_id, encoded, &self.cancellation).await {
-            MutationDelivery::Response(GatewayResponse::Failure { .. }) => MutationOutcome::Rejected,
-            MutationDelivery::Response(response) => match wire::team::decode_agents_delete(response) {
-                Ok(deleted) if deleted.agent_id == expected_agent_id => MutationOutcome::Applied(()),
-                Ok(_) | Err(_) => MutationOutcome::OutcomeUnknown,
-            },
-            MutationDelivery::NotWritten(error) => MutationOutcome::NotWritten(error),
-            MutationDelivery::MayHaveReached(error) => MutationOutcome::MayHaveReached(error),
-        }
+        self.submit_agent_delete(request, agent_id.as_str()).await
+    }
+
+    async fn submit_agent_delete(&self, request: wire::RpcRequest, agent: &str) -> MutationOutcome<()> {
+        self.write_request(request, |response| {
+            let deleted = wire::team::decode_agents_delete(response)?;
+            (deleted.agent_id == agent).then_some(()).ok_or(wire::WireError::InvalidAgentsDelete)
+        }).await
     }
 
     pub(crate) async fn config_snapshot(&self) -> Result<TeamConfigSnapshot, ReadFailure> {
@@ -1341,7 +1397,7 @@ impl TeamProvider {
             }
         };
         let (raw, base_hash, facts) = patch.into_parts();
-        let undo = match ConfigUndo::prepare(request, receipt, &facts) {
+        let undo = match ConfigUndo::prepare(request, receipt, Some(&facts)) {
             Ok(undo) => undo,
             Err(()) => {
                 session_trace(
@@ -1456,7 +1512,7 @@ impl TeamProvider {
     }
 
     async fn restore_config(&self, undo: &ConfigUndo) -> MutationOutcome<()> {
-        if !undo.has_external_roles() {
+        if !undo.has_external_config() {
             return MutationOutcome::Applied(());
         }
         let Some(_transaction) = self.config_transaction().await else {
@@ -1529,14 +1585,16 @@ impl TeamProvider {
                     {
                         return Err(());
                     }
-                    let workspace = role.native_workspace().ok_or(())?;
-                    let workspace = std::path::Path::new(workspace.as_str());
-                    let marker = TeamBuddyMarker::new(undo.team()?, role.role().clone())
-                        .with_content(role.agents_markdown().unwrap_or(""));
-                    if matches!(marker.has_marker(workspace), Ok(true))
-                        && !matches!(marker.recover(workspace), Ok(true))
-                    {
-                        return Err(());
+                    if role.ownership() == RoleMaterializationOwnership::Managed {
+                        let workspace = role.native_workspace().ok_or(())?;
+                        let workspace = std::path::Path::new(workspace.as_str());
+                        let marker = TeamBuddyMarker::new(undo.team()?, role.role().clone())
+                            .with_content(role.agents_markdown().unwrap_or(""));
+                        if matches!(marker.has_marker(workspace), Ok(true))
+                            && !matches!(marker.recover(workspace), Ok(true))
+                        {
+                            return Err(());
+                        }
                     }
                 }
                 None if resource.is_some() => absent.push(role.agent().as_str().to_owned()),
@@ -1553,7 +1611,7 @@ impl TeamProvider {
             return Err(());
         }
         if compensation.config == ConfigCompensation::Restored
-            && compensation.config_applied && undo.has_external_roles()
+            && compensation.config_applied && undo.has_external_config()
             && !matches!(snapshot.0.prepare_restore(facts), Ok(wire::team::ConfigRestorePreparation::Restored))
         {
             return Err(());
@@ -1676,6 +1734,12 @@ impl TeamProvider {
             let workspace = std::path::Path::new(workspace.as_str());
             let marker = TeamBuddyMarker::new(team.clone(), role.role().clone())
                 .with_content(role.agents_markdown().unwrap_or(""));
+            if role.ownership() == RoleMaterializationOwnership::External {
+                if undo.has_external_config() && marker.remove_legacy(workspace).is_err() {
+                    return false;
+                }
+                continue;
+            }
             if !matches!(marker.has_marker(workspace), Ok(false)) {
                 if !matches!(marker.recover(workspace), Ok(true)) || marker.remove(workspace).is_err() {
                     return false;

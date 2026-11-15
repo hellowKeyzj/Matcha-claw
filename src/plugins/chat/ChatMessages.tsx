@@ -4,7 +4,8 @@ import { useShallow } from 'zustand/react/shallow';
 import { useChatStore, type ApprovalItem, type ChatSessionRuntimeState } from '@/plugins/chat/store';
 import { buildPendingUserMessageItem, createSessionPending } from '@/plugins/chat/store/session-presentation';
 import { useContributions } from '@/plugin-host/react';
-import { messageContextTags } from '@/plugins/message-rendering/extensions';
+import { messageContextTags, messageTagRenderers } from '@/plugins/message-rendering/extensions';
+import { MessageTagProvider } from '@/plugins/message-rendering/message-tag-view';
 import { ABORT_STOPPING_TIMEOUT_ERROR, ABORT_UNKNOWN_ERROR, ABORT_REJECTED_ERROR, ABORT_REQUEST_FAILED_ERROR } from '@/plugins/chat/store/abort-handlers';
 import { isRunActive } from '@/plugins/chat/store/types';
 import { getPendingApprovals, getSessionApprovalStatus, getSessionProjectionWatermark, projectSessionViewItems } from '@/plugins/chat/store/store-state-helpers';
@@ -284,8 +285,11 @@ export const ChatMessages = memo(function ChatMessages({ isActive, renderInput, 
 }) {
   const { t } = useTranslation('chat');
   const contextTags = useContributions(messageContextTags);
+  const tagRenderers = useContributions(messageTagRenderers);
   const { currentConversation, currentSessionRecordKey, currentComposerDraftKey, currentWorkspaceIdentity, currentWorkspaceDraftId, connectorSessionIdentity, currentAgentId } = useChatStore(useShallow(selectChatSelection));
   const currentSession = useChatStore(selectChatSession);
+  const tagContext = useMemo(() => ({ sessionIdentity: currentSession.meta.sessionIdentity ?? undefined,
+    ownership: currentSession.meta.ownership }), [currentSession.meta.sessionIdentity, currentSession.meta.ownership]);
   const currentSessionConversation = currentConversation?.kind === 'session' ? currentConversation : null;
   const currentConversationEndpoint = currentConversation?.endpoint ?? null;
   const { agents, managementScope, currentAgent } = useChatAgent();
@@ -304,6 +308,8 @@ export const ChatMessages = memo(function ChatMessages({ isActive, renderInput, 
     jumpViewportToLatest: state.jumpViewportToLatest, clearError: state.clearError, resolveApproval: state.resolveApproval,
   })));
   const userAvatarDataUrl = useSettingsStore((state) => state.userAvatarDataUrl);
+  const developerMode = useSettingsStore((state) => state.devModeUnlocked);
+  const rawInputLabel = developerMode ? t('teams:messagePresentation.rawInput') : undefined;
   const composerInitialization = useComposerDraftStore((state) => currentComposerDraftKey ? state.initializations[currentComposerDraftKey] : undefined);
   const composerSubmission = useComposerDraftStore((state) => currentComposerDraftKey ? state.submissions[currentComposerDraftKey] : undefined);
   const [dismissedComposerInitialization, setDismissedComposerInitialization] = useState<typeof composerInitialization>();
@@ -369,7 +375,7 @@ export const ChatMessages = memo(function ChatMessages({ isActive, renderInput, 
     avatarStyle: currentAgent?.avatarStyle,
   }), [currentAgent?.avatarSeed, currentAgent?.avatarStyle, currentAgent?.name, currentAgentId]);
   const pendingRunProgressLabel = buildRunProgressPendingLabel(currentSession.runtime.runProgress, t);
-  const sessionPending = useMemo(() => createSessionPending(currentSession, currentSessionRecordKey), [currentSession, currentSessionRecordKey]);
+  const sessionPending = useMemo(() => createSessionPending(currentSession), [currentSession]);
   const renderItems = useMemo(() => {
     const runtimePlaceholder = sessionPending?.kind === 'assistant' ? {
       ...sessionPending.item,
@@ -472,6 +478,8 @@ export const ChatMessages = memo(function ChatMessages({ isActive, renderInput, 
     return () => window.clearTimeout(timeout);
   }, [currentSession.runtime, gatewayStatus.lastIssue, localizedRuntimeError]);
   const bannerError = composerConfigurationError ?? visibleRuntimeError;
+  const hasChatQuestion = chatQuestions.questions.length > 0 || !!chatQuestions.error;
+  const hasSessionQuestion = sessionQuestions.questions.length > 0 || sessionQuestions.loadFailed || sessionQuestions.submitIssue !== null;
   const topContent = useMemo(() => {
     const notice = bannerError ? <ChatErrorBanner
       error={bannerError}
@@ -485,8 +493,6 @@ export const ChatMessages = memo(function ChatMessages({ isActive, renderInput, 
       runtimeNotice={currentSession.runtime.runtimeNotice}
     /> : null;
     const awaitingApproval = approvalStatus === 'awaiting_approval';
-    const hasChatQuestion = chatQuestions.questions.length > 0 || !!chatQuestions.error;
-    const hasSessionQuestion = sessionQuestions.questions.length > 0 || !!sessionQuestions.error;
     if (!notice && !awaitingApproval && !hasChatQuestion && !hasSessionQuestion) return null;
     return <>
       {notice ? <div className="max-h-[min(20vh,8rem)] shrink-0 overflow-y-auto empty:hidden" data-chat-composer-wheel-local="true">{notice}</div> : null}
@@ -498,13 +504,13 @@ export const ChatMessages = memo(function ChatMessages({ isActive, renderInput, 
       {hasChatQuestion ? <ChatQuestionDock key={chatQuestions.scopeKey} questions={chatQuestions.questions} confirmed={chatQuestions.confirmed}
         error={chatQuestions.error} submittingId={chatQuestions.submittingId} onRefresh={chatQuestions.refresh} onResolve={chatQuestions.resolve} /> : null}
       {hasSessionQuestion ? <SessionQuestionDock key={sessionQuestions.scopeKey} questions={sessionQuestions.questions} confirmed={sessionQuestions.confirmed}
-        error={sessionQuestions.error} submittingId={sessionQuestions.submittingId} onRefresh={sessionQuestions.refresh} onRespond={sessionQuestions.respond} /> : null}
+        loadFailed={sessionQuestions.loadFailed} submitIssue={sessionQuestions.submitIssue} submittingId={sessionQuestions.submittingId} onRefresh={sessionQuestions.refresh} onRespond={sessionQuestions.respond} /> : null}
     </>;
   }, [bannerError, composerConfigurationError, composerInitialization, clearError, t,
     currentSession.runtime.runtimeActivity, currentSession.runtime.errorDetail, currentSession.runtime.runtimeNotice,
-    approvalStatus, currentPendingApprovals, resolveApproval,
+    approvalStatus, currentPendingApprovals, resolveApproval, hasChatQuestion, hasSessionQuestion,
     chatQuestions.questions, chatQuestions.confirmed, chatQuestions.error, chatQuestions.scopeKey, chatQuestions.submittingId, chatQuestions.refresh, chatQuestions.resolve,
-    sessionQuestions.questions, sessionQuestions.confirmed, sessionQuestions.error, sessionQuestions.scopeKey, sessionQuestions.submittingId, sessionQuestions.refresh, sessionQuestions.respond]);
+    sessionQuestions.questions, sessionQuestions.confirmed, sessionQuestions.loadFailed, sessionQuestions.submitIssue, sessionQuestions.scopeKey, sessionQuestions.submittingId, sessionQuestions.refresh, sessionQuestions.respond]);
   const input = useMemo(() => renderInput(topContent), [renderInput, topContent]);
   const handleExportMarkdown = useCallback(() => {
     if (exportingMarkdown || !currentSessionRecordKey || !currentSessionConversation) {
@@ -536,6 +542,9 @@ export const ChatMessages = memo(function ChatMessages({ isActive, renderInput, 
           agentName: currentAgent?.name || currentAgentId,
           items,
           contextTags,
+          tagRenderers,
+          ownership: currentSession.meta.ownership,
+          sessionIdentity: target.sessionIdentity,
           exportedAt: new Date(),
         });
         downloadMarkdownFile(exportedSession.fileName, exportedSession.markdown);
@@ -545,7 +554,7 @@ export const ChatMessages = memo(function ChatMessages({ isActive, renderInput, 
         setExportingMarkdown(false);
       }
     })();
-  }, [assistantCatalogAgents, contextTags, currentAgent?.avatarSeed, currentAgent?.avatarStyle, currentAgent?.name, currentAgentId, currentSession.meta.displayName, currentSession.meta.label, currentSession.window, currentSessionConversation, currentSessionRecordKey, exportingMarkdown, t, viewportItems]);
+  }, [assistantCatalogAgents, contextTags, tagRenderers, currentAgent?.avatarSeed, currentAgent?.avatarStyle, currentAgent?.name, currentAgentId, currentSession.meta.displayName, currentSession.meta.label, currentSession.meta.ownership, currentSession.window, currentSessionConversation, currentSessionRecordKey, exportingMarkdown, t, viewportItems]);
   // Export the latest committed message/window snapshot without invalidating the header on every tool delta.
   const exportMarkdownHandlerRef = useRef(handleExportMarkdown);
   useLayoutEffect(() => { exportMarkdownHandlerRef.current = handleExportMarkdown; }, [handleExportMarkdown]);
@@ -596,15 +605,17 @@ export const ChatMessages = memo(function ChatMessages({ isActive, renderInput, 
     liveView, localizedRuntimeError, onRuntimeOpenLink, onRuntimeSendMessage, renderItems,
     runtimeActionsMatchRenderedSession, scrollScopeKey, sessionPending, showThinking, t, userAvatarDataUrl, viewportPaneRef, workspaceActive]);
   const emptyState = useMemo(() => <WelcomeScreen />, []);
-  const isEmptyState = liveView.isEmptyState && chatQuestions.questions.length === 0 && !chatQuestions.error && sessionQuestions.questions.length === 0 && !sessionQuestions.error;
+  const isEmptyState = liveView.isEmptyState && !hasChatQuestion && !hasSessionQuestion;
   const renderArtifactSlots = useCallback(({ viewportPane }: ChatArtifactSlots) => children({
     viewportPane, headerProps, input, isEmptyState, emptyState,
   }), [children, emptyState, headerProps, input, isEmptyState]);
   return (
     <AssistantPendingLabelProvider label={pendingRunProgressLabel}>
-      <ChatArtifacts renderItems={renderItems} renderViewport={renderViewport}>
-        {renderArtifactSlots}
-      </ChatArtifacts>
+      <MessageTagProvider context={tagContext} rawInputLabel={rawInputLabel}>
+        <ChatArtifacts renderItems={renderItems} renderViewport={renderViewport}>
+          {renderArtifactSlots}
+        </ChatArtifacts>
+      </MessageTagProvider>
     </AssistantPendingLabelProvider>
   );
 });

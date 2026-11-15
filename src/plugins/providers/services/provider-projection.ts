@@ -18,7 +18,7 @@ type AccountIntent = Readonly<{
   kind: 'chat' | 'media';
   endpoint?: string;
   protocol?: 'anthropicMessages' | 'googleGenerativeAi' | 'openAiCompletions' | 'openAiResponses';
-  mediaProtocol?: 'google' | 'openAi' | 'openRouter' | 'dashScope' | 'ark';
+  mediaProtocol?: 'google' | 'openAi' | 'openRouter' | 'dashScope' | 'ark' | 'kling';
   authMode: 'apiKey' | 'oauthBrowser' | 'oauthDevice' | 'token' | 'cliReuse' | 'local';
   revision: number;
 }>;
@@ -74,6 +74,7 @@ function mediaProtocol(protocol: ProviderCredential['mediaApiProtocol']): NonNul
     case 'openrouter': return 'openRouter';
     case 'dashscope': return 'dashScope';
     case 'ark': return 'ark';
+    case 'kling': return 'kling';
     default: return 'openAi';
   }
 }

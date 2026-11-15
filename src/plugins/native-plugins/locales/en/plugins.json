@@ -71,6 +71,8 @@
   "errors": {
     "loadFailed": "Failed to load plugin center data",
     "togglePluginFailed": "Failed to switch plugin enablement",
+    "togglePluginUnconfirmed": "We couldn’t confirm whether the plugin is on or off.",
+    "defaultsUnconfirmed": "The plugin’s on/off setting was saved, but we couldn’t confirm whether the related settings took effect.",
     "restartFailed": "Failed to restart Runtime Host"
   }
 }

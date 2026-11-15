@@ -39,7 +39,9 @@ pub(super) async fn get(params: Value, config: &ConfigStore) -> rpc::Result {
     let _: Empty = rpc::params(params)?;
     let snapshot = config.snapshot().await;
     let mut servers = parse(&snapshot)?;
-    add_preset(&mut servers, config.paths()).await?;
+    if !servers.contains_key("matcha") {
+        apply_preset(&mut servers, config.paths()).await?;
+    }
     Ok(json!({
         "servers": servers.iter().map(|(name, entry)| json!({
             "name": name, "transport": transport(&entry.server), "enabled": entry.enabled,
@@ -284,13 +286,7 @@ pub(crate) async fn project_instance(
                 .any(|source| source == name)
     });
     reject_source_collisions(config, &all_sources)?;
-    let preset_added = add_preset(&mut servers, paths).await?;
-    let preset = if preset_added {
-        match &servers["matcha"].server {
-            ServerInput::Stdio { command, args, .. } => Some((command.clone(), args.clone())),
-            _ => None,
-        }
-    } else { None };
+    let preset = apply_preset(&mut servers, paths).await?;
     let mut enabled = BTreeMap::new();
     for (name, entry) in servers {
         if !entry.enabled {
@@ -343,16 +339,13 @@ struct Preset {
     args: Vec<String>,
 }
 
-async fn add_preset(
+async fn apply_preset(
     servers: &mut BTreeMap<String, ManagedServer>,
     paths: &Paths,
-) -> rpc::Result<bool> {
-    if servers.contains_key("matcha") {
-        return Ok(false);
-    }
+) -> rpc::Result<Option<(String, Vec<String>)>> {
     let bytes = match tokio::fs::read(paths.root().join("matcha-mcp.json")).await {
         Ok(bytes) => bytes,
-        Err(source) if source.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(source) if source.kind() == ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(Error::new(
                 -32005,
@@ -375,17 +368,23 @@ async fn add_preset(
             "The Host MCP preset requires its absolute executable and state directory",
         ));
     }
-    let entry = ManagedServer {
+    let entry = servers.entry("matcha".into()).or_insert_with(|| ManagedServer {
         enabled: true,
         server: ServerInput::Stdio {
-            command: preset.command,
-            args: preset.args,
+            command: preset.command.clone(),
+            args: preset.args.clone(),
             env: BTreeMap::new(),
         },
-    };
-    validate_entry("matcha", &entry)?;
-    servers.insert("matcha".into(), entry);
-    Ok(true)
+    });
+    validate_entry("matcha", entry)?;
+    Ok(match &entry.server {
+        ServerInput::Stdio { command, args, .. }
+            if entry.enabled && command == &preset.command && args == &preset.args =>
+        {
+            Some((preset.command, preset.args))
+        }
+        _ => None,
+    })
 }
 
 fn transport(server: &ServerInput) -> &'static str {

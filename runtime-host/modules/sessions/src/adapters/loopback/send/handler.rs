@@ -10,9 +10,8 @@ use tokio::sync::Mutex;
 
 use crate::{
     adapters::loopback::trace as session_trace,
-    send::{SessionSendOutcome, SessionSendStatus},
+    send::SessionSendOutcome,
     send_hook::SessionSendHookSet,
-    state::SessionProvider,
 };
 
 use super::{SessionSendDelivery, SessionSendRequest};
@@ -134,10 +133,10 @@ async fn handle_request(
         }
     };
     let (command, hook_states) = prepared.into_parts();
-    let provider = command.identity.provider();
     let outcome = match session.send_session(command).await {
         Ok(outcome) => outcome,
         Err(_) => {
+            let _ = send_hooks.after_send(hook_states, &SessionSendOutcome::Unknown).await;
             session_trace::log(
                 "runtime.send.owner-unavailable",
                 trace_id.as_deref(),
@@ -146,16 +145,8 @@ async fn handle_request(
             return Response::unavailable();
         }
     };
-    match &outcome {
-        SessionSendOutcome::Queued { run_id } => {
-            send_hooks.after_queued(hook_states, session.clone(), run_id.clone());
-        }
-        SessionSendOutcome::Succeeded { run_id, status: SessionSendStatus::Started, goal: None }
-            if provider == SessionProvider::OpenClaw =>
-        {
-            send_hooks.after_queued(hook_states, session.clone(), run_id.clone());
-        }
-        _ => {}
+    if send_hooks.after_send(hook_states, &outcome).await.is_err() {
+        return Response::unavailable();
     }
     session_trace::log(
         "runtime.send.outcome",

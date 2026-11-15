@@ -25,11 +25,15 @@ export type AppToolHandler = (
   context: AppToolContext,
 ) => Promise<AppToolResult>;
 
+export type AppVideoImageInput = 'reference' | 'first-frame' | 'first-last-frame';
+
 export interface AppModelRequest {
   readonly kind: 'image' | 'video';
   readonly prompt: string;
   readonly selectionId?: string;
   readonly images?: readonly { data: string; mimeType: string }[];
+  /** Video only. Omit to retain the model's existing image-input semantics. */
+  readonly imageInput?: AppVideoImageInput;
   readonly mask?: { data: string; mimeType: string };
   readonly size?: string;
   readonly durationSeconds?: number;
@@ -88,8 +92,10 @@ export interface AppMediaModel {
   readonly name: string;
   readonly capabilities: {
     readonly maxImages: number;
+    readonly imageInputs?: readonly AppVideoImageInput[];
     readonly maxCount: number;
     readonly mask: boolean;
+    readonly endpointValidatesOptions: boolean;
     readonly pixelSize: boolean;
     readonly pixelSizeLimits?: AppPixelSizeLimits;
     readonly sizes?: readonly string[];
@@ -104,7 +110,7 @@ export interface AppMediaModelList {
 }
 
 export interface AppVideoTask {
-  readonly kind: 'openai-video' | 'google-video' | 'openrouter-video' | 'dashscope-video' | 'ark-video';
+  readonly kind: 'openai-video' | 'google-video' | 'openrouter-video' | 'dashscope-video' | 'ark-video' | 'kling-video';
   readonly selectionId: string;
   readonly accountId: string;
   readonly modelId: string;
@@ -117,7 +123,7 @@ export function isAppVideoTask(value: unknown): value is AppVideoTask {
   const task = value as Record<string, unknown>;
   const fields = ['kind', 'selectionId', 'accountId', 'modelId', 'endpointId', 'remoteId'];
   if (Object.keys(task).length !== fields.length || !fields.every((field) => Object.hasOwn(task, field))
-    || typeof task.kind !== 'string' || !['openai-video', 'google-video', 'openrouter-video', 'dashscope-video', 'ark-video'].includes(task.kind)
+    || typeof task.kind !== 'string' || !['openai-video', 'google-video', 'openrouter-video', 'dashscope-video', 'ark-video', 'kling-video'].includes(task.kind)
     || typeof task.selectionId !== 'string' || task.selectionId.length !== 'model-selection:v1:'.length + 64 || !/^model-selection:v1:[0-9a-f]{64}$/.test(task.selectionId)
     || typeof task.accountId !== 'string' || !task.accountId.length || task.accountId.length > 128 || new TextEncoder().encode(task.accountId).length > 128
     || typeof task.modelId !== 'string' || !task.modelId.length || task.modelId.length > 512 || new TextEncoder().encode(task.modelId).length > 512
@@ -169,7 +175,7 @@ export function isAppConfirmationRequest(value: unknown): value is AppConfirmati
       if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return false;
       const item = detail as Record<string, unknown>;
       return Object.keys(item).length === 2 && Object.keys(item).every((key) => key === 'label' || key === 'value')
-        && text(item.label, 200) && text(item.value, 24_000);
+        && text(item.label, 200) && typeof item.value === 'string' && item.value.trim().length > 0;
     }) && new TextEncoder().encode(JSON.stringify(request)).byteLength <= 64 * 1024;
 }
 
@@ -552,7 +558,8 @@ export interface AppWebviewApi {
   readonly documentResources: AppDocumentResourcesApi;
   call(name: string, arguments_?: Readonly<Record<string, unknown>>): Promise<AppToolResult>;
   compose(request: AppComposeRequest): Promise<void>;
-  openApplication(request: { readonly applicationId: string; readonly data?: AppJson }): Promise<void>;
+  /** Target overrides the display pane only inside a conversation. */
+  openApplication(request: { readonly applicationId: string; readonly data?: AppJson; readonly target?: 'main' | 'side' | 'same' | 'opposite' }): Promise<void>;
   /** Loaded workspace media plus paginated native historical images; coverage is explicit. No drafts. */
   listSessionMedia(request?: AppSessionMediaListRequest): Promise<AppSessionMediaList>;
   readSessionMedia(request: { readonly id: string }): Promise<AppSessionMediaData>;

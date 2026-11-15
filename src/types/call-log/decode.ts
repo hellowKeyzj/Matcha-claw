@@ -36,7 +36,7 @@ export function decodeCallRecord(value: unknown): CallRecord {
     || !(value.end === null || (integer(value.end) && value.end >= value.start))
     || !integer(value.revision) || value.revision === 0) throw new Error('Invalid call record');
   const terminal = ['succeeded', 'failed', 'rejected', 'unknown'].includes(value.status);
-  const detail = decodeCallDetail(value.module, value.detail);
+  const detail = decodeCallDetail(value.module, value.detail, value.status);
   if (terminal !== (value.end !== null) || detail === undefined) throw new Error('Invalid call record');
   return {
     callId: value.callId, module: value.module, command: value.command, status: value.status,
@@ -62,7 +62,7 @@ export function decodeCallHistory(value: unknown, module: CallModule): CallHisto
     if (!record(item) || !exact(item, ['revision', 'status', 'at', 'detail'])
       || !integer(item.revision) || item.revision <= revision
       || !isCallStatus(item.status) || !integer(item.at)) throw new Error('Invalid call history');
-    const detail = decodeCallDetail(module, item.detail);
+    const detail = decodeCallDetail(module, item.detail, item.status);
     if (detail === undefined) throw new Error('Invalid call history');
     revision = item.revision;
     return { revision: item.revision, status: item.status, at: item.at, detail } as CallTransition;

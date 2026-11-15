@@ -87,8 +87,9 @@ impl ActiveArchive {
             tokio::pin!(admission_closed);
             let snapshot = async {
                 let state = host.state().await?;
-                let runtime_logs = host.runtime_log_snapshot().await;
-                Ok::<_, DiagnosticsArchiveError>((state, runtime_logs))
+                let (runtime_logs, matcha_logs) =
+                    tokio::join!(host.runtime_log_snapshot(), host.matcha_log_snapshot());
+                Ok::<_, DiagnosticsArchiveError>((state, runtime_logs, matcha_logs))
             };
             let snapshot = tokio::select! {
                 biased;
@@ -104,9 +105,12 @@ impl ActiveArchive {
                 snapshot = snapshot => Some(snapshot),
             };
             let result = match snapshot {
-                Some(Ok((state, runtime_logs))) => {
+                Some(Ok((state, runtime_logs, matcha_logs))) => {
                     let archive_cancellation = cancellation.clone();
-                    let admission = producer.admit(state).with_runtime_logs(runtime_logs);
+                    let admission = producer
+                        .admit(state)
+                        .with_runtime_logs(runtime_logs)
+                        .with_matcha_logs(matcha_logs);
                     let mut collection = tokio::task::spawn_blocking(move || {
                         admission.collect(&archive_cancellation)
                     });

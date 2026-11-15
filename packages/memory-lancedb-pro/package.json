@@ -34,6 +34,7 @@
     "skills/**/*.md"
   ],
   "scripts": {
+    "prepack": "tsc -p tsconfig.json --noEmitOnError true",
     "test": "node scripts/verify-ci-test-manifest.mjs && node scripts/run-ci-tests.mjs --all",
     "test:cli-smoke": "node scripts/run-ci-tests.mjs --group cli-smoke",
     "test:core-regression": "node scripts/run-ci-tests.mjs --group core-regression",

@@ -5,13 +5,13 @@ import type { CronJob } from '@/types/cron';
 const hostApiFetchMock = vi.fn();
 const subscribeHostEventMock = vi.fn();
 const cronEventUnsubscribeMock = vi.fn();
+const endpoint = { kind: 'native-runtime', runtimeAdapterId: 'openclaw', runtimeInstanceId: 'local' } as const;
+const scope = { kind: 'runtime-instance', endpoint } as const;
+const listPath = `/api/cron/jobs?scope=${encodeURIComponent(JSON.stringify(scope))}`;
 
 vi.mock('@/lib/host-api', () => ({
   hostApiFetch: (...args: unknown[]) => hostApiFetchMock(...args),
   hostApiFetchDecoded: async (path: string, decode: (value: unknown) => unknown, init: unknown) => decode(await hostApiFetchMock(path, init)),
-  resolveSingleCapabilityScope: () => ({ kind: 'runtime-instance', endpoint: {
-    kind: 'native-runtime', runtimeAdapterId: 'openclaw', runtimeInstanceId: 'local',
-  } }),
 }));
 
 vi.mock('@/lib/host-events', () => ({
@@ -73,12 +73,14 @@ describe('cron session utils', () => {
 });
 
 describe('cron store', () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.resetModules();
     hostApiFetchMock.mockReset();
     subscribeHostEventMock.mockReset();
     cronEventUnsubscribeMock.mockReset();
     subscribeHostEventMock.mockReturnValue(cronEventUnsubscribeMock);
+    const { useCronStore } = await import('@/plugins/tasks/stores/cron');
+    useCronStore.getState().setEndpoint(endpoint);
   });
 
   afterEach(() => {
@@ -91,7 +93,7 @@ describe('cron store', () => {
     const { useCronStore } = await import('@/plugins/tasks/stores/cron');
     await useCronStore.getState().fetchJobs();
 
-    expect(hostApiFetchMock).toHaveBeenCalledWith('/api/cron/jobs');
+    expect(hostApiFetchMock).toHaveBeenCalledWith(listPath);
     expect(useCronStore.getState()).toMatchObject({
       snapshotReady: true,
       initialLoading: false,
@@ -131,7 +133,7 @@ describe('cron store', () => {
     expect(useCronStore.getState().jobs).toEqual([projectedJob('job-3')]);
   });
 
-  it('creates through the typed Cron route and stores the sealed Rust projection', async () => {
+  it('confirms creation through the typed Cron route without writing the receipt into the list', async () => {
     const createdJob = {
       ...projectedJob('job-create', 8),
       agentId: 'agent-alpha',
@@ -168,17 +170,17 @@ describe('cron store', () => {
       }),
     }));
     expect(hostApiFetchMock).toHaveBeenLastCalledWith('/api/cron/results', {
-      method: 'POST', body: JSON.stringify({ callId: receipt.callId, command: 'create' }),
+      method: 'POST', body: JSON.stringify({ callId: receipt.callId, command: 'create', scope }),
     });
-    expect(hostApiFetchMock).not.toHaveBeenCalledWith('/api/cron/jobs');
+    expect(hostApiFetchMock).not.toHaveBeenCalledWith(listPath);
     expect(result).toEqual(createdJob);
-    expect(useCronStore.getState().jobs).toEqual([createdJob]);
+    expect(useCronStore.getState().jobs).toEqual([]);
   });
 
-  it('uses the delete response as the only source of local removal', async () => {
+  it('confirms deletion without changing the list before readback', async () => {
     const job = projectedJob('job-delete');
     const { useCronStore } = await import('@/plugins/tasks/stores/cron');
-    useCronStore.getState().setJobs([job]);
+    useCronStore.setState({ jobs: [job], snapshotReady: true });
 
     mockMutation('delete', { removed: false }, job.id);
     await useCronStore.getState().deleteJob(job.id);
@@ -186,7 +188,10 @@ describe('cron store', () => {
 
     mockMutation('delete', { removed: true }, job.id);
     await useCronStore.getState().deleteJob(job.id);
-    expect(useCronStore.getState().jobs).toEqual([]);
+    expect(useCronStore.getState().jobs).toEqual([job]);
+    expect(hostApiFetchMock).toHaveBeenLastCalledWith('/api/cron/results', {
+      method: 'POST', body: JSON.stringify({ callId: receipt.callId, command: 'delete', scope, jobId: job.id }),
+    });
     expect(hostApiFetchMock).toHaveBeenNthCalledWith(1, '/api/cron/jobs/delete', expect.objectContaining({
       method: 'POST',
       body: expect.stringContaining('"operationId":"cron.delete"'),
@@ -197,13 +202,13 @@ describe('cron store', () => {
     }));
   });
 
-  it('replaces a toggled job with the sealed Rust response', async () => {
+  it('confirms the toggle without overwriting the list with its receipt', async () => {
     const job = projectedJob('job-toggle');
     const toggledJob = { ...job, enabled: false, updatedAt: new Date(9).toISOString() };
     mockMutation('update', toggledJob);
 
     const { useCronStore } = await import('@/plugins/tasks/stores/cron');
-    useCronStore.getState().setJobs([job]);
+    useCronStore.setState({ jobs: [job], snapshotReady: true });
     await useCronStore.getState().toggleJob(job.id, false);
 
     expect(hostApiFetchMock).toHaveBeenCalledWith('/api/cron/jobs/toggle', expect.objectContaining({
@@ -211,14 +216,14 @@ describe('cron store', () => {
       body: expect.stringContaining('"operationId":"cron.toggle"'),
     }));
     expect(hostApiFetchMock).toHaveBeenLastCalledWith('/api/cron/results', {
-      method: 'POST', body: JSON.stringify({ callId: receipt.callId, command: 'update', jobId: job.id }),
+      method: 'POST', body: JSON.stringify({ callId: receipt.callId, command: 'update', scope, jobId: job.id }),
     });
-    expect(useCronStore.getState().jobs).toEqual([toggledJob]);
+    expect(useCronStore.getState().jobs).toEqual([job]);
   });
 
   it('sends a closed update DTO and tracks the job mutation lifetime', async () => {
     const { useCronStore } = await import('@/plugins/tasks/stores/cron');
-    useCronStore.getState().setJobs([projectedJob('job-4')]);
+    useCronStore.setState({ jobs: [projectedJob('job-4')], snapshotReady: true });
     let resolveUpdate: ((value: unknown) => void) | undefined;
     hostApiFetchMock.mockResolvedValueOnce(receipt)
       .mockReturnValueOnce(new Promise((resolve) => { resolveUpdate = resolve; }))
@@ -246,7 +251,7 @@ describe('cron store', () => {
     expect(useCronStore.getState()).toMatchObject({
       mutating: false,
       mutatingByJobId: {},
-      jobs: [{ ...projectedJob('job-4'), name: 'updated' }],
+      jobs: [projectedJob('job-4')],
     });
   });
 
@@ -256,7 +261,7 @@ describe('cron store', () => {
       detail: { jobId: 'job-5', outcome: 'outcome-unknown' },
     });
     const { useCronStore } = await import('@/plugins/tasks/stores/cron');
-    useCronStore.getState().setJobs([projectedJob('job-5')]);
+    useCronStore.setState({ jobs: [projectedJob('job-5')], snapshotReady: true });
 
     await expect(useCronStore.getState().toggleJob('job-5', false)).rejects.toThrow('Cron operation outcome is unknown');
 
@@ -274,7 +279,7 @@ describe('cron store', () => {
       throw new Error(`unexpected path: ${path}`);
     });
     const { useCronStore } = await import('@/plugins/tasks/stores/cron');
-    useCronStore.getState().setJobs([projectedJob('job-6')]);
+    useCronStore.setState({ jobs: [projectedJob('job-6')], snapshotReady: true });
 
     await expect(useCronStore.getState().triggerJob('job-6')).resolves.toEqual({ ran: true });
 
@@ -289,7 +294,7 @@ describe('cron store', () => {
     hostApiFetchMock.mockResolvedValueOnce({ success: true, result: { outcome: 'skipped', reason: 'disabled' } });
 
     const { useCronStore } = await import('@/plugins/tasks/stores/cron');
-    useCronStore.getState().setJobs([projectedJob('job-skipped')]);
+    useCronStore.setState({ jobs: [projectedJob('job-skipped')], snapshotReady: true });
 
     await expect(useCronStore.getState().triggerJob('job-skipped')).resolves.toEqual({
       ran: false,
@@ -302,7 +307,7 @@ describe('cron store', () => {
     hostApiFetchMock.mockResolvedValueOnce({ success: true, result: { outcome: 'skipped' } });
 
     const { useCronStore } = await import('@/plugins/tasks/stores/cron');
-    useCronStore.getState().setJobs([projectedJob('job-skipped')]);
+    useCronStore.setState({ jobs: [projectedJob('job-skipped')], snapshotReady: true });
 
     await expect(useCronStore.getState().triggerJob('job-skipped')).resolves.toEqual({
       ran: false,
@@ -318,7 +323,7 @@ describe('cron store', () => {
 
     const { useCronStore } = await import('@/plugins/tasks/stores/cron');
     const job = projectedJob(`job-${outcome}`);
-    useCronStore.getState().setJobs([job]);
+    useCronStore.setState({ jobs: [job], snapshotReady: true });
 
     await expect(useCronStore.getState().triggerJob(job.id)).rejects.toThrow(message);
     expect(useCronStore.getState()).toMatchObject({
@@ -328,7 +333,7 @@ describe('cron store', () => {
     });
   });
 
-  it('refreshes the Rust-owned snapshot for matching terminal Cron events', async () => {
+  it('refreshes the Rust-owned snapshot for a matching Cron change', async () => {
     const { useCronStore, initCronEvents } = await import('@/plugins/tasks/stores/cron');
     const refreshedJobs = [
       { ...projectedJob('job-success'), lastRun: { time: new Date(3).toISOString(), success: true } },
@@ -338,27 +343,25 @@ describe('cron store', () => {
         error: 'Cron execution outcome is unknown',
       } },
     ];
-    useCronStore.getState().setJobs([
-      { ...projectedJob('job-success'), runningAt: new Date(2).toISOString() },
-      { ...projectedJob('job-failure'), runningAt: new Date(2).toISOString() },
-    ]);
-    hostApiFetchMock.mockResolvedValueOnce({
-      success: true,
-      ready: true,
-      refreshing: false,
-      updatedAt: 5,
-      error: null,
-      jobs: refreshedJobs,
+    useCronStore.setState({
+      jobs: [
+        { ...projectedJob('job-success'), runningAt: new Date(2).toISOString() },
+        { ...projectedJob('job-failure'), runningAt: new Date(2).toISOString() },
+      ],
+      snapshotReady: true,
     });
+    hostApiFetchMock.mockResolvedValueOnce({ jobs: useCronStore.getState().jobs })
+      .mockResolvedValueOnce({ jobs: refreshedJobs });
     const unsubscribe = initCronEvents();
+    await useCronStore.getState().fetchJobs();
+    expect(subscribeHostEventMock).toHaveBeenCalledWith('cron:changed', expect.any(Function));
     const handler = subscribeHostEventMock.mock.calls.at(-1)?.[1] as ((event: unknown) => void);
     expect(handler).toBeTypeOf('function');
 
-    handler({ jobId: 'job-success', runId: 'job-success-run', status: 'succeeded' });
+    handler({ endpoint });
     await waitFor(() => expect(useCronStore.getState().jobs).toEqual(refreshedJobs));
 
-    expect(hostApiFetchMock).toHaveBeenCalledWith('/api/cron/jobs');
-    expect(useCronStore.getState().jobs).toEqual(refreshedJobs);
+    expect(hostApiFetchMock.mock.calls).toEqual([[listPath], [listPath]]);
     unsubscribe();
     expect(cronEventUnsubscribeMock).toHaveBeenCalledTimes(1);
   });
@@ -366,20 +369,24 @@ describe('cron store', () => {
   it('rejects malformed Renderer events without mutating the snapshot', async () => {
     const { useCronStore, initCronEvents } = await import('@/plugins/tasks/stores/cron');
     const job = { ...projectedJob('job-7'), runningAt: new Date(2).toISOString() };
-    useCronStore.getState().setJobs([job]);
-    initCronEvents();
+    hostApiFetchMock.mockResolvedValueOnce({ jobs: [job] });
+    const unsubscribe = initCronEvents();
+    await useCronStore.getState().fetchJobs();
     const handler = subscribeHostEventMock.mock.calls.at(-1)?.[1] as ((event: unknown) => void);
 
     for (const invalid of [
-      { jobId: '', runId: 'foreign-run', status: 'failed' },
-      { jobId: 'job-7', runId: 'foreign/run', status: 'failed' },
-      { jobId: 'job-7', runId: 'foreign-run', status: 'success' },
-      { jobId: 'job-7', runId: 'foreign-run', status: 'failed', payload: {} },
+      { endpoint: null },
+      { endpoint: { ...endpoint, runtimeInstanceId: '' } },
+      { endpoint: { ...endpoint, runtimeAdapterId: 'matcha-agent' } },
+      { endpoint, jobId: job.id },
     ]) {
       handler(invalid);
     }
 
+    await Promise.resolve();
+    expect(hostApiFetchMock.mock.calls).toEqual([[listPath]]);
     expect(useCronStore.getState().jobs).toEqual([job]);
+    unsubscribe();
   });
 
   it('fences an old cleanup from disposing a replacement subscription', async () => {

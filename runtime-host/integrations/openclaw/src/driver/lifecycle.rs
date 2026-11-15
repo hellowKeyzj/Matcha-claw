@@ -150,10 +150,8 @@ fn prepare_openclaw_plugin_readiness(
     startup_ids.extend(configured_channel_ids);
     startup_ids.sort();
     startup_ids.dedup();
-    if plugins
-        .reconcile_enabled_managed_plugins(&startup_ids)
-        .is_err()
-    {
+    let managed = plugins.reconcile_enabled_managed_plugins(&startup_ids);
+    if managed.is_err() {
         report_openclaw_configuration_rejected(diagnostic_reporter);
     }
     if plugins.reconcile_installed_records().is_err() {
@@ -162,7 +160,10 @@ fn prepare_openclaw_plugin_readiness(
     if plugins.reconcile_preinstalled_skills().is_err() {
         report_openclaw_configuration_rejected(diagnostic_reporter);
     }
-    if plugins.apply_startup_lifecycle(&startup_ids).is_err() {
+    if plugins
+        .apply_startup_lifecycle(&startup_ids, managed.as_ref().ok())
+        .is_err()
+    {
         report_openclaw_configuration_rejected(diagnostic_reporter);
     }
 }

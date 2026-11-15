@@ -1,6 +1,7 @@
 import type { RuntimeHostDeliveryIssuer } from '../../issuer';
 import { isProductRuntimeEndpoint, isProductRuntimeScope, type ProductRuntimeEndpoint, type ProductRuntimeScope } from '../runtime-scope';
 import type { CallReceipt } from '../../../../../src/types/call-log';
+import { SKILL_BUNDLE_MAX_FILES } from '../../../../../src/types/skill';
 import { decodeCallReceipt } from '../../../../../src/types/call-log/receipt';
 import { isCallId } from '../../../../../src/types/call-log/decode';
 import { decodeSkillsOperationResult, type SkillsOperationResultResponse } from '../../../../../src/types/skills-operation-result';
@@ -801,7 +802,7 @@ function isSkillsImportMarkdownRequest(value: unknown): value is SkillsImportMar
 
 function isSkillsImportBundleRequest(value: unknown): value is SkillsImportBundleRequest {
   return isRecord(value) && hasExactKeys(value, ['skillKey', 'files']) && isOpenClawSkillKey(value.skillKey)
-    && Array.isArray(value.files) && value.files.length > 0 && value.files.length <= 256
+    && Array.isArray(value.files) && value.files.length > 0 && value.files.length <= SKILL_BUNDLE_MAX_FILES
     && value.files.every((file) => isRecord(file) && hasExactKeys(file, ['path', 'content']) && isText(file.path, 240) && typeof file.content === 'string' && file.content.length > 0);
 }
 
