@@ -1,17 +1,20 @@
 use serde_json::{Value, json};
 
 pub fn listed() -> Vec<serde_json::Value> {
-    vec![
-        scheduler_descriptor(),
-        descriptor(runtime_directory::RuntimeDriverIdentity::matcha_agent()),
-    ]
+    vec![scheduler_descriptor()]
 }
 
 pub fn describe(id: &str, scope: &serde_json::Value) -> Option<serde_json::Value> {
-    (id == "scheduler.cron")
-        .then(listed)?
-        .into_iter()
-        .find(|descriptor| descriptor.get("scope") == Some(scope))
+    if id != "scheduler.cron" {
+        return None;
+    }
+    [
+        runtime_directory::RuntimeDriverIdentity::open_claw(),
+        runtime_directory::RuntimeDriverIdentity::matcha_agent(),
+    ]
+    .into_iter()
+    .find(|&identity| native_runtime_instance_scope(identity) == *scope)
+    .map(descriptor)
 }
 
 pub fn scheduler_descriptor() -> Value {

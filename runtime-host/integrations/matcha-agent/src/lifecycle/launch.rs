@@ -72,15 +72,24 @@ pub struct LaunchInput {
 
 impl LaunchInput {
     pub fn try_into_launch_factory(self) -> Result<LaunchFactory, LaunchError> {
-        self.try_into_launch_factory_with_sealed_target(None)
+        self.prepare(None, None)
     }
 
     pub fn try_into_launch_factory_with_sealed_target(
         self,
         sealed_target: Option<SealedResourceTarget>,
     ) -> Result<LaunchFactory, LaunchError> {
+        self.prepare(sealed_target, None)
+    }
+
+    pub(crate) fn prepare(
+        self,
+        sealed_target: Option<SealedResourceTarget>,
+        mcp_preset: Option<connectors::ports::McpPreset<'_>>,
+    ) -> Result<LaunchFactory, LaunchError> {
         let mut input = LaunchFactoryInput::try_from(self)?;
         input.sealed_target = sealed_target;
+        input.mcp_preset = mcp_preset.map(config::encode_mcp_preset).transpose()?;
         #[cfg(test)]
         let spec = build_spec(&input, None)?;
         #[cfg(not(test))]
@@ -113,6 +122,7 @@ pub struct SealedResourceTarget {
     pub token: String,
 }
 
+#[derive(Clone)]
 struct LaunchFactoryInput {
     server_executable: PathBuf,
     cli_executable: PathBuf,
@@ -123,6 +133,7 @@ struct LaunchFactoryInput {
     secret: Arc<Secret>,
     toolchain: Arc<NativeToolchain>,
     sealed_target: Option<SealedResourceTarget>,
+    mcp_preset: Option<Arc<[u8]>>,
     world_runtime_host: Option<crate::world::WorldRuntimeHost>,
     #[cfg(windows)]
     git_bash: PathBuf,
@@ -143,6 +154,7 @@ impl TryFrom<LaunchInput> for LaunchFactoryInput {
             secret: input.secret,
             toolchain: input.toolchain,
             sealed_target: None,
+            mcp_preset: None,
             world_runtime_host: input.world_runtime_host,
             #[cfg(windows)]
             git_bash: input.git_bash,
@@ -209,25 +221,6 @@ impl LaunchAttemptMaterializer for LaunchFactory {
                 LaunchFailure::PlatformRejected,
             ))
         })
-    }
-}
-
-impl Clone for LaunchFactoryInput {
-    fn clone(&self) -> Self {
-        Self {
-            server_executable: self.server_executable.clone(),
-            cli_executable: self.cli_executable.clone(),
-            cli_args: self.cli_args.clone(),
-            working_directory: self.working_directory.clone(),
-            storage_root: self.storage_root.clone(),
-            port: self.port,
-            secret: Arc::clone(&self.secret),
-            toolchain: Arc::clone(&self.toolchain),
-            sealed_target: self.sealed_target.clone(),
-            world_runtime_host: self.world_runtime_host.clone(),
-            #[cfg(windows)]
-            git_bash: self.git_bash.clone(),
-        }
     }
 }
 

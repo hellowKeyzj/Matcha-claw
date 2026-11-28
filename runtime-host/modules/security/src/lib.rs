@@ -28,7 +28,7 @@ pub use owner::SecurityOwnerInput;
 
 impl SecurityModule {
     pub fn descriptor(&self, verifier: Arc<Mutex<CapabilityDecisionVerifier>>) -> ModuleDescriptor {
-        ModuleDescriptor::new(
+        ModuleDescriptor::with_capabilities(
             MODULE_ID,
             PROVIDES,
             REQUIRES,
@@ -36,6 +36,7 @@ impl SecurityModule {
             ROUTES,
             EVENTS,
             Some(self.loopback_descriptor(verifier)),
+            self.native_policy_provider,
         )
     }
 

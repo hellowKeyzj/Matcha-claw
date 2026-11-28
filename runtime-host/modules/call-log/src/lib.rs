@@ -12,7 +12,7 @@ use std::{
 use platform::{
     call::{
         CallAppend, CallBegin, CallChanged, CallFuture, CallHistory, CallId, CallLog, CallLogError,
-        CallPage, CallQuery, CallRecord, CallRecorder,
+        CallPage, CallQuery, CallRecord, CallRecorder, ErasedCallDetail,
     },
     capability::CapabilityDecisionVerifier,
 };
@@ -309,6 +309,13 @@ impl CallLogModule {
                     mpsc::error::TrySendError::Closed(_) => CallLogError::Unavailable,
                 })?;
         }
+        self.await_write(response).await
+    }
+
+    async fn await_write<T>(
+        &self,
+        response: oneshot::Receiver<Result<T, CallLogError>>,
+    ) -> Result<T, CallLogError> {
         self.inner
             .state
             .lock()
@@ -386,6 +393,31 @@ impl CallLog for CallLogModule {
             } else {
                 module.request(|reply| Request::Append(change, reply)).await
             }
+        })
+    }
+
+    fn update_final_detail(&self, call_id: CallId, detail: ErasedCallDetail) -> CallFuture<()> {
+        let module = self.clone();
+        Box::pin(async move {
+            let sender = module
+                .inner
+                .sender
+                .lock()
+                .map_err(|_| CallLogError::Unavailable)?
+                .as_ref()
+                .cloned()
+                .ok_or(CallLogError::Unavailable)?;
+            let (reply, response) = oneshot::channel();
+            let change = CallAppend {
+                call_id,
+                status: None,
+                detail: Some(detail),
+            };
+            sender
+                .send(Request::Append(change, reply))
+                .await
+                .map_err(|_| CallLogError::Unavailable)?;
+            module.await_write(response).await
         })
     }
 }

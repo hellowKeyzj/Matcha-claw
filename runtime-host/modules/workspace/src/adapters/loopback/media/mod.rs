@@ -6,7 +6,7 @@ use serde_json::Value;
 
 use crate::{
     ResolvedWorkspaceMedia, WorkspaceMediaFailure, WorkspaceMediaReceipt, WorkspaceMediaThumbnail,
-    WorkspaceMediaThumbnailEntry,
+    WorkspaceMediaThumbnailEntry, media::MAX_STAGED_MEDIA_BYTES,
 };
 
 pub(crate) mod handler;
@@ -22,8 +22,7 @@ const STAGE_BUFFER_OPERATION_ID: &str = "media.stageBuffer";
 pub(super) const AUTHORIZATION_ENDPOINT: &str = "/api/workspace/media";
 const AUTHORIZATION_SCOPE: &str = "workspace-media:read";
 const AUTHORIZATION_SUBJECT: &str = "workspace-media";
-const MAX_MEDIA_BYTES: usize = 50 * 1024 * 1024;
-const MAX_BASE64_BYTES: usize = ((MAX_MEDIA_BYTES + 2) / 3) * 4;
+const MAX_BASE64_BYTES: usize = MAX_STAGED_MEDIA_BYTES.div_ceil(3) * 4;
 const MAX_PATHS: usize = crate::MAX_MEDIA_PATHS;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -681,7 +680,9 @@ fn map_error(error: WorkspaceMediaFailure) -> WorkspaceMediaDelivery {
         WorkspaceMediaFailure::InvalidReference => WorkspaceMediaDelivery::InvalidReference,
         WorkspaceMediaFailure::NotFile => WorkspaceMediaDelivery::NotFile,
         WorkspaceMediaFailure::TooLarge => WorkspaceMediaDelivery::TooLarge,
-        WorkspaceMediaFailure::Unavailable => WorkspaceMediaDelivery::Unavailable,
+        WorkspaceMediaFailure::Unavailable | WorkspaceMediaFailure::OutcomeUnknown => {
+            WorkspaceMediaDelivery::Unavailable
+        }
     }
 }
 

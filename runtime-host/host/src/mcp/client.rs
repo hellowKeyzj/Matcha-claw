@@ -1,11 +1,11 @@
 use std::{path::PathBuf, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::Signer;
 use organization::TeamMcpInvocation;
 use platform::mcp::{ToolCallError, ToolCallOutcome};
 use serde_json::{Map, Value, json};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use super::{Family, MAX_BYTES, discovery, now_millis, revision};
 
@@ -49,15 +49,8 @@ impl Client {
     }
 
     async fn send(&self, family: Family, name: &str, body: Vec<u8>) -> ToolCallOutcome {
-        let mut metadata = discovery::read(&self.state_dir).map_err(|_| ToolCallError::Internal)?;
-        let key = URL_SAFE_NO_PAD.decode(&metadata.signing_key);
-        metadata.signing_key.zeroize();
-        let key = Zeroizing::new(key.map_err(|_| ToolCallError::Internal)?);
-        let key: &[u8; 32] = key
-            .as_slice()
-            .try_into()
-            .map_err(|_| ToolCallError::Internal)?;
-        let signing_key = SigningKey::from_bytes(key);
+        let (port, signing_key) =
+            discovery::read_signer(&self.state_dir).map_err(|_| ToolCallError::Internal)?;
         if matches!(family, Family::Team | Family::Maintenance) && body.len() > MAX_BYTES {
             return Err(ToolCallError::InvalidParams);
         }
@@ -78,16 +71,14 @@ impl Client {
             "Bearer {signed}.{}",
             URL_SAFE_NO_PAD.encode(signing_key.sign(signed.as_bytes()).to_bytes())
         ));
+        drop(signing_key);
         let request = self
             .client
-            .post(format!(
-                "http://127.0.0.1:{}{}",
-                metadata.port,
-                family.path()
-            ))
+            .post(format!("http://127.0.0.1:{port}{}", family.path()))
             .header(reqwest::header::AUTHORIZATION, authorization.as_str())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(body);
+        drop(authorization);
         let request = match family {
             Family::Team | Family::Maintenance => request.timeout(Duration::from_secs(30)),
             Family::Wiki => request,

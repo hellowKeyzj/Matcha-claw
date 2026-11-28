@@ -52,11 +52,7 @@ impl OrganizationFacts {
                 .map_err(|_| StoreFault::InvalidFacts)?;
             let run = self.runs.get_mut(&id).expect("inserted run");
             run.workspace = Some(workspace);
-            for (ordinal, binding) in receipt.bindings().iter().enumerate() {
-                run.role_session_intents.insert(format!("initial:{ordinal:020}"), RoleSessionIntent {
-                    binding: binding.clone(), phase: RoleSessionPhase::Reserved,
-                });
-            }
+            run.reserve_initial_role_sessions(&receipt);
         }
         Ok(())
     }

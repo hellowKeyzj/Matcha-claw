@@ -38,7 +38,7 @@ pub(crate) struct Bootstrap {
     runtime_observation: RuntimeObservationConfig,
     matcha: MatchaConfig,
     open_claw: OpenClawConfig,
-    delivery_verification_key: String,
+    verifier: CapabilityDecisionVerifier,
     runtime_host_transport_port: u16,
     #[cfg(unix)]
     guardian_executable: PathBuf,
@@ -68,8 +68,6 @@ impl Bootstrap {
         let organization_store = open_organization_store(&runtime_host_state_dir)
             .map_err(StartupError::Organization)?;
 
-        let verifier = CapabilityDecisionVerifier::try_new(&self.delivery_verification_key)
-            .map_err(|_| BootstrapError)?;
         let runtime_host_transport_port = self.runtime_host_transport_port;
         let sealed_runtime_token = runtime_secret()?;
         let sealed_endpoint = format!("http://127.0.0.1:{runtime_host_transport_port}");
@@ -128,7 +126,7 @@ impl Bootstrap {
                 parent_callback_dispatch_token: self.parent_callback_dispatch_token,
                 runtime_observation: self.runtime_observation,
             },
-            verifier,
+            verifier: self.verifier,
             provider_credential_resolver: self.provider_credential_resolver,
             webhook_token,
             runtime_host_transport_port,
@@ -148,9 +146,21 @@ pub(crate) fn decode(mut input: Vec<u8>) -> Result<Bootstrap, BootstrapError> {
     let runtime_host_state_dir = absolute(wire.runtime_host_state_dir)?;
     let searxng_resources_dir = absolute(wire.searxng_resources_dir)?;
     let runtime_host_mcp_executable = absolute(wire.runtime_host_mcp_executable)?;
-    let parent_callback_base_url = non_empty(wire.parent_callback_base_url)?;
+    let parent_callback_base_url = wire.parent_callback_base_url;
+    let parent_callback_port = parent_callback_base_url
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .ok_or(BootstrapError)?;
+    if parent_callback_base_url != format!("http://127.0.0.1:{parent_callback_port}") {
+        return Err(BootstrapError);
+    }
     let parent_callback_dispatch_token = non_empty(wire.parent_callback_dispatch_token)?;
-    let delivery_verification_key = non_empty(wire.delivery_verification_key)?;
+    if parent_callback_dispatch_token.encode_utf16().count() > 256 {
+        return Err(BootstrapError);
+    }
+    let verifier = CapabilityDecisionVerifier::try_new(&wire.delivery_verification_key)
+        .map_err(|_| BootstrapError)?;
     let provider_credential_resolver = wire
         .provider_credential_resolver
         .map(|value| {
@@ -190,6 +200,13 @@ pub(crate) fn decode(mut input: Vec<u8>) -> Result<Bootstrap, BootstrapError> {
         return Err(BootstrapError);
     }
 
+    let mut storage_ids = std::collections::HashSet::new();
+    for storage in wire.world_postgres.iter().chain(&wire.world_storage_targets) {
+        if !storage_ids.insert(storage.storage_id.as_str()) {
+            return Err(BootstrapError);
+        }
+    }
+
     Ok(Bootstrap {
         app_version,
         app_log_dir: absolute(wire.app_log_dir)?,
@@ -223,7 +240,7 @@ pub(crate) fn decode(mut input: Vec<u8>) -> Result<Bootstrap, BootstrapError> {
         runtime_host_transport_port,
         matcha,
         open_claw,
-        delivery_verification_key,
+        verifier,
         #[cfg(unix)]
         guardian_executable: absolute(wire.guardian_executable)?,
     })

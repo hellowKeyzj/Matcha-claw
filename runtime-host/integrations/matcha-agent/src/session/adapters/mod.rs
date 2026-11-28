@@ -1,3 +1,4 @@
+mod catalog;
 mod interaction;
 mod model;
 mod model_selection;

@@ -212,8 +212,19 @@ fn spawn_command(
     trace: TraceContext,
     command: super::wire::CommandRequest,
 ) -> Result<(), ControlError> {
+    // Leave the last slot available to dispatch IAB cleanup even while ordinary commands wait.
+    let limit = if PrivateControlRegistry::is_drain_command(command.command.name()) {
+        REQUEST_CAPACITY
+    } else {
+        REQUEST_CAPACITY - 1
+    };
+    while commands.len() >= limit
+        && let Some(completed) = commands.try_join_next()
+    {
+        completed.map_err(|_| ControlError::CommandTask)?;
+    }
     let id = command.id.clone();
-    if commands.len() >= REQUEST_CAPACITY {
+    if commands.len() >= limit {
         observe_control(
             &observation,
             trace,
@@ -348,24 +359,21 @@ fn project_event(event: HostEvent, observation: &ObservationSink) -> Option<supe
         .map(|event| super::wire::Output::Event(super::wire::Event::new(event)))
 }
 
-#[cfg(unix)]
 async fn system_shutdown() {
-    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-        Ok(mut terminate) => {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = terminate.recv() => {}
-            }
+    #[cfg(unix)]
+    if let Ok(mut terminate) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            Ok(()) = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
         }
-        Err(_) => {
-            let _ = tokio::signal::ctrl_c().await;
-        }
+        return;
     }
-}
-
-#[cfg(windows)]
-async fn system_shutdown() {
-    let _ = tokio::signal::ctrl_c().await;
+    // Without a signal listener the parent still controls shutdown through stdin EOF.
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 enum Input {

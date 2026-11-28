@@ -1255,10 +1255,14 @@ impl OrganizationFacts {
 
     fn team_materialization_cleanup_allowed(&self, team_id: &TeamId) -> bool {
         self.team(team_id).is_some_and(TeamFacts::tombstoned)
-            && self.runs.values().filter(|run| run.team() == team_id).all(|run| {
-                run.runtime().is_none()
-                    && matches!(run.lifecycle().state(), GraphRunLifecycleState::Tombstoned { .. })
-            })
+            && self.team_runs_retired(team_id)
+    }
+
+    pub(crate) fn team_runs_retired(&self, team_id: &TeamId) -> bool {
+        self.runs.values().filter(|run| run.team() == team_id).all(|run| {
+            run.runtime().is_none() && run.role_session_intents().is_empty()
+                && matches!(run.lifecycle().state(), GraphRunLifecycleState::Tombstoned { .. })
+        })
     }
 
     pub(crate) fn team_materialization_removal(
@@ -2565,9 +2569,8 @@ impl OrganizationFacts {
         let run_id = run.run_id().as_str().to_owned();
         if let Some(existing) = self.runs.get(&run_id) {
             return Ok(
-                if existing
-                    .lifecycle()
-                    .matches_creation(creation_idempotency_key)
+                if existing.team() == run.team()
+                    && existing.lifecycle().matches_creation(creation_idempotency_key)
                 {
                     CreateGraphRunOutcome::Replayed(existing.run_id().clone())
                 } else {
@@ -2741,7 +2744,7 @@ impl OrganizationFacts {
                 GraphRunPurgeRejection::NotTombstoned,
             ));
         }
-        if run.runtime().is_none() && run.workspace().is_none() {
+        if !run.has_run_resources() {
             return Ok(GraphRunPurgeOutcome::Rejected(GraphRunPurgeRejection::ProofMismatch));
         }
         let confirmed = run.confirmed_role_sessions();

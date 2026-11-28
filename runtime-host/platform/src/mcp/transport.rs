@@ -3,52 +3,103 @@ use std::io;
 use serde_json::Value;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
-use super::{DecodeError, Framing, RequestId, detect_framing};
+use super::{
+    DecodeError, Framing, RequestId,
+    protocol::{MAX_BODY_BYTES, framing_start},
+};
 
-pub(super) fn next_message(
-    buffer: &[u8],
-    eof: bool,
-) -> Option<(Framing, Result<Vec<u8>, DecodeError>, usize)> {
-    let framing = match detect_framing(buffer) {
-        Ok(Some(framing)) => framing,
-        Ok(None) => {
-            return eof
-                .then_some((
-                    Framing::JsonLines,
-                    Err(DecodeError::MalformedHeader),
-                    buffer.len(),
-                ))
-                .filter(|_| !buffer.is_empty());
-        }
-        Err(error) => return Some((Framing::JsonLines, Err(error), buffer.len())),
-    };
-    match framing {
-        Framing::JsonLines => match buffer.iter().position(|byte| *byte == b'\n') {
-            Some(end) => Some((
-                Framing::JsonLines,
-                Ok(trim_line(&buffer[..end]).to_vec()),
-                end + 1,
-            )),
-            None if eof => Some((
-                Framing::JsonLines,
-                Ok(trim_line(buffer).to_vec()),
-                buffer.len(),
-            )),
-            None => None,
-        },
-        Framing::ContentLength { body_bytes } => {
-            let header_end = buffer.windows(4).position(|window| window == b"\r\n\r\n")? + 4;
-            let total = header_end.checked_add(body_bytes)?;
-            if buffer.len() < total {
-                return eof.then_some((framing, Err(DecodeError::MalformedJson), buffer.len()));
-            }
-            Some((framing, Ok(buffer[header_end..total].to_vec()), total))
-        }
-    }
+#[derive(Default)]
+pub(super) struct FrameDecoder {
+    buffer: Vec<u8>,
+    consumed: usize,
+    state: Option<FrameState>,
 }
 
-fn trim_line(line: &[u8]) -> &[u8] {
-    line.strip_suffix(b"\r").unwrap_or(line)
+#[derive(Clone, Copy)]
+enum FrameState {
+    JsonLine {
+        scanned: usize,
+    },
+    Body {
+        header_bytes: usize,
+        body_bytes: usize,
+    },
+}
+
+pub(super) struct Frame<'a> {
+    pub framing: Framing,
+    pub payload: &'a [u8],
+}
+
+impl FrameDecoder {
+    pub(super) fn extend(&mut self, bytes: &[u8]) {
+        if self.consumed != 0 {
+            self.buffer.drain(..self.consumed);
+            self.consumed = 0;
+        }
+        self.buffer.extend_from_slice(bytes);
+    }
+
+    pub(super) fn next(&mut self, eof: bool) -> Result<Option<Frame<'_>>, (Framing, DecodeError)> {
+        let buffer = &self.buffer[self.consumed..];
+        if buffer.is_empty() {
+            return Ok(None);
+        }
+        let state = match self.state {
+            Some(state) => state,
+            None => match framing_start(buffer).map_err(|error| (Framing::JsonLines, error))? {
+                Some((Framing::JsonLines, scanned)) => FrameState::JsonLine { scanned },
+                Some((Framing::ContentLength { body_bytes }, header_bytes)) => FrameState::Body {
+                    header_bytes,
+                    body_bytes,
+                },
+                None if eof => return Err((Framing::JsonLines, DecodeError::MalformedHeader)),
+                None => return Ok(None),
+            },
+        };
+        let (framing, payload, consumed) = match state {
+            FrameState::JsonLine { scanned } => {
+                let newline = buffer[scanned..]
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map(|offset| scanned + offset);
+                let line = &buffer[..newline.unwrap_or(buffer.len())];
+                let payload = line.strip_suffix(b"\r").unwrap_or(line);
+                if payload.len() > MAX_BODY_BYTES {
+                    return Err((Framing::JsonLines, DecodeError::BodyTooLarge));
+                }
+                let consumed = match newline {
+                    Some(end) => end + 1,
+                    None if eof => buffer.len(),
+                    None => {
+                        self.state = Some(FrameState::JsonLine {
+                            scanned: buffer.len(),
+                        });
+                        return Ok(None);
+                    }
+                };
+                (Framing::JsonLines, payload, consumed)
+            }
+            FrameState::Body {
+                header_bytes,
+                body_bytes,
+            } => {
+                let framing = Framing::ContentLength { body_bytes };
+                let total = header_bytes + body_bytes;
+                if buffer.len() < total {
+                    if eof {
+                        return Err((framing, DecodeError::MalformedJson));
+                    }
+                    self.state = Some(state);
+                    return Ok(None);
+                }
+                (framing, &buffer[header_bytes..total], total)
+            }
+        };
+        self.consumed += consumed;
+        self.state = None;
+        Ok(Some(Frame { framing, payload }))
+    }
 }
 
 pub(super) fn extract_request_id(payload: &[u8]) -> Option<RequestId> {

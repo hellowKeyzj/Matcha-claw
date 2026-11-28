@@ -3,9 +3,10 @@ use crate::{
     session::{
         history, normalization, projection,
         rpc::{self, Failure, FailureKind},
+        runs,
     },
 };
-use std::time::Instant;
+use std::{collections::HashSet, time::Instant};
 
 use serde_json::{Value, json};
 use sessions_module::{
@@ -14,8 +15,8 @@ use sessions_module::{
         SessionHistoryRole, SessionHistoryView,
     },
     state::{
-        ItemStatus, MissingFact, SessionCompleteness, SessionFact, SessionItem, SessionView,
-        ToolView,
+        ItemStatus, MAX_ITEMS, MAX_TOOLS, MissingFact, SessionCompleteness, SessionFact,
+        SessionItem, SessionView, ToolView,
     },
     timeline::{self, UnavailableReason},
 };
@@ -77,6 +78,7 @@ async fn read_view(
     .await?;
     let mut groups = Vec::new();
     let mut item_count = 0;
+    let mut tool_ids = HashSet::new();
     let reverse = !matches!(command.direction(), timeline::Direction::Newer);
     for position in 0..page.messages.len() {
         let index = if reverse {
@@ -94,7 +96,7 @@ async fn read_view(
         for message in normalization::messages(raw, managed_input).inspect_err(|error| {
             error.trace("timeline.normalize", None, record.session_id.as_str());
         })? {
-            if let Some(mut projected) =
+            if let Some(projected) =
                 projection::message(&message.row, ItemStatus::Final, record.session_id.as_str())
                     .inspect_err(|error| {
                         error.trace(
@@ -104,13 +106,18 @@ async fn read_view(
                         );
                     })?
             {
-                let retained = projected.retain_transcript_item(&message.row);
-                group.push((projected, retained));
+                group.push(projected);
             }
         }
+        let next_item_count =
+            item_count + group.iter().filter(|message| message.retain_item).count();
         // Never split a raw row at the display budget: native offsets cannot
         // resume in the middle of its normalized SDK messages.
-        if item_count + group.len() > sessions_module::state::MAX_ITEMS {
+        if next_item_count > MAX_ITEMS
+            || group.iter().flat_map(|message| &message.tools).any(|tool| {
+                tool_ids.insert(tool.tool_call_id.clone()) && tool_ids.len() > MAX_TOOLS
+            })
+        {
             if reverse {
                 window.window_start_offset += index as u64 + 1;
                 window.has_more = true;
@@ -121,7 +128,7 @@ async fn read_view(
             }
             break;
         }
-        item_count += group.len();
+        item_count = next_item_count;
         groups.push(group);
     }
     if reverse {
@@ -129,7 +136,7 @@ async fn read_view(
     }
     let mut items = Vec::with_capacity(item_count);
     let mut tools = Vec::<ToolView>::new();
-    for (message, retained) in groups.into_iter().flatten() {
+    for message in groups.into_iter().flatten() {
         if items
             .iter()
             .any(|item: &SessionItem| item.item_id() == message.item.item_id())
@@ -159,7 +166,7 @@ async fn read_view(
                 }
             }
         }
-        if retained {
+        if message.retain_item {
             items.push(item);
         }
         for tool in message.tools {
@@ -221,11 +228,11 @@ pub(super) async fn load(
             .endpoint_session_id
             .as_deref()
             .ok_or(Failure::InvalidReadback)?;
-        let runs = super::runtime::runs(client, id, None)
+        let runs = runs::page(client, id, None, &tokio_util::sync::CancellationToken::new())
             .await
             .inspect_err(|error| error.trace("timeline.runs", Some("runs.list"), id))?;
         for run in runs.runs.iter().chain(runs.current_run.iter()) {
-            run.update_timing(&mut view.run_timings);
+            run.update_timing(&mut view);
         }
         view.validate().map_err(|_| Failure::InvalidReadback)?;
         Ok::<_, Failure>(view)
@@ -323,40 +330,14 @@ pub(super) async fn content(
     client: &Client,
     command: timeline::ContentCommand,
 ) -> timeline::ContentOutcome {
-    let result = async {
-        let record = rpc::bound(client, command.identity(), command.endpoint_session_id()).await?;
-        let (uuid, index) = command
-            .content_ref()
-            .strip_prefix("native:")
-            .and_then(|value| value.rsplit_once(':'))
-            .ok_or(Failure::InvalidInput)?;
-        let index = index.parse::<usize>().map_err(|_| Failure::InvalidInput)?;
-        let text = history::message(
-            client,
-            record.session_id.as_str(),
-            &record.agent_id,
-            uuid,
-            index,
-        )
-        .await?;
-        let start = usize::try_from(command.offset()).map_err(|_| Failure::InvalidInput)?;
-        if start > text.len() || !text.is_char_boundary(start) {
-            return Err(Failure::InvalidInput);
-        }
-        let chunk = projection::prefix(&text[start..], command.limit());
-        let next = start + chunk.len();
-        Ok(timeline::ContentChunk {
-            content_ref: command.content_ref().to_owned(),
-            offset: start as u64,
-            text: chunk.to_owned(),
-            next_offset: next as u64,
-            total_bytes: text.len() as u64,
-            complete: next == text.len(),
-        })
-    }
-    .await;
-    match result {
-        Ok(chunk) => timeline::ContentOutcome::Complete(chunk),
-        Err(error) => timeline::ContentOutcome::unavailable(reason(&error)),
+    match tokio::time::timeout(
+        crate::client::REQUEST_DEADLINE,
+        crate::session::content::load(client, &command),
+    )
+    .await
+    {
+        Ok(Ok(chunk)) => timeline::ContentOutcome::Complete(chunk),
+        Ok(Err(error)) => timeline::ContentOutcome::unavailable(reason(&error)),
+        Err(_) => timeline::ContentOutcome::unavailable(UnavailableReason::MatchaReadUnavailable),
     }
 }

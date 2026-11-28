@@ -7,7 +7,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::protocol::wire::{JsonRpcError, JsonRpcNotification};
 
-use super::{Client, Delivery, Error, connection::Connection, next_id};
+use super::{
+    Client, Delivery, Error,
+    connection::{Connection, Notifications},
+    next_id,
+};
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -39,9 +43,13 @@ pub struct ScheduleReceiptSubscription {
 pub(super) async fn open(
     client: &Client,
     after_seq: u64,
+    cancellation: &CancellationToken,
 ) -> Result<ScheduleReceiptSubscription, Error> {
+    let id = next_id()?;
     let (output, notifications) = mpsc::channel(1);
-    let connection = client.open(Some(output), &CancellationToken::new()).await?;
+    let connection = client
+        .open(Notifications::Ordered(output), cancellation)
+        .await?;
     let subscription = ScheduleReceiptSubscription {
         _client: client.clone(),
         connection,
@@ -52,12 +60,12 @@ pub(super) async fn open(
     let result = subscription
         .connection
         .call(
-            next_id()?,
+            id,
             "schedules.subscribe",
             json!({
                 "afterSeq": after_seq,
             }),
-            &CancellationToken::new(),
+            cancellation,
         )
         .await;
     match result {

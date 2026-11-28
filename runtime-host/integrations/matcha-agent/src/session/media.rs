@@ -1,17 +1,23 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::Value;
 use sessions_module::state::{
-    MAX_SEGMENTS, OmissionReason, SessionContent, public_media_reference,
+    ItemStatus, MAX_SEGMENTS, OmissionReason, SessionContent, SessionItem, public_media_reference,
 };
 use sha2::{Digest, Sha256};
 use workspace_module::WorkspaceMediaFailure;
 
-use super::{history, model::valid_uuid, normalization, rpc::Failure};
+use super::{
+    history,
+    model::{SessionId, valid_uuid},
+    normalization, projection,
+    rpc::Failure,
+};
 use crate::client::Client;
 
 const PREFIX: &str = "ma-media:1:";
 const HEADER_BYTES: usize = 72;
 const MAX_REFERENCE_BYTES: usize = 512;
+const NO_NESTED_INDEX: u32 = u32::MAX;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Body<'a> {
@@ -138,21 +144,18 @@ fn reference(
     nested_index: Option<usize>,
     source: &Source<'_>,
 ) -> Option<String> {
-    if !valid_uuid(session_id)
-        || !valid_uuid(uuid)
-        || index >= MAX_SEGMENTS
-        || nested_index.is_some_and(|index| index >= MAX_SEGMENTS)
-    {
+    if !SessionId::is_valid(session_id) || !valid_uuid(uuid) || index >= MAX_SEGMENTS {
         return None;
     }
+    let nested = match nested_index {
+        Some(index) if index < NO_NESTED_INDEX as usize => index as u32,
+        Some(_) => return None,
+        None => NO_NESTED_INDEX,
+    };
     let mut bytes = Vec::with_capacity(HEADER_BYTES + uuid.len());
     bytes.extend_from_slice(&Sha256::digest(session_id.as_bytes()));
     bytes.extend_from_slice(&(index as u32).to_be_bytes());
-    bytes.extend_from_slice(
-        &nested_index
-            .map_or(u32::MAX, |index| index as u32)
-            .to_be_bytes(),
-    );
+    bytes.extend_from_slice(&nested.to_be_bytes());
     bytes.extend_from_slice(&source.digest());
     bytes.extend_from_slice(uuid.as_bytes());
     Some(format!("{PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)))
@@ -162,7 +165,6 @@ struct Reference {
     session: [u8; 32],
     index: usize,
     nested_index: Option<usize>,
-    source: [u8; 32],
     uuid: String,
 }
 
@@ -183,15 +185,14 @@ impl Reference {
         }
         let index = u32::from_be_bytes(bytes[32..36].try_into().ok()?) as usize;
         let nested = u32::from_be_bytes(bytes[36..40].try_into().ok()?);
-        let nested_index = (nested != u32::MAX).then_some(nested as usize);
-        if index >= MAX_SEGMENTS || nested_index.is_some_and(|index| index >= MAX_SEGMENTS) {
+        let nested_index = (nested != NO_NESTED_INDEX).then_some(nested as usize);
+        if index >= MAX_SEGMENTS {
             return None;
         }
         Some(Self {
             session: bytes[..32].try_into().ok()?,
             index,
             nested_index,
-            source: bytes[40..72].try_into().ok()?,
             uuid,
         })
     }
@@ -207,11 +208,12 @@ pub(crate) async fn read(
     session_id: &str,
     reference: &str,
 ) -> Result<Value, WorkspaceMediaFailure> {
-    let reference = Reference::parse(reference).ok_or(WorkspaceMediaFailure::InvalidReference)?;
+    let locator = Reference::parse(reference).ok_or(WorkspaceMediaFailure::InvalidReference)?;
     let session: [u8; 32] = Sha256::digest(session_id.as_bytes()).into();
-    if reference.session != session {
+    if locator.session != session {
         return Err(WorkspaceMediaFailure::InvalidReference);
     }
+    let uuid = locator.uuid.as_str();
     let total = history::page(client, session_id, agent_id, 0, 0, None)
         .await
         .map_err(history_failure)?
@@ -223,39 +225,35 @@ pub(crate) async fn read(
             .await
             .map_err(history_failure)?;
         for raw in &page.messages {
-            let managed = raw.get("uuid").and_then(Value::as_str).is_some_and(|uuid| {
-                page.managed_input_message_ids
-                    .iter()
-                    .any(|input| input == uuid)
-            });
+            let Some(raw_uuid) = raw["uuid"].as_str() else {
+                return Err(WorkspaceMediaFailure::Unavailable);
+            };
+            if raw_uuid != uuid && !uuid.starts_with(normalization::split_uuid_base(raw_uuid)) {
+                continue;
+            }
+            let managed = page
+                .managed_input_message_ids
+                .iter()
+                .any(|input| input == raw_uuid);
             for mut message in normalization::messages(raw, managed).map_err(history_failure)? {
-                if message.row.get("uuid").and_then(Value::as_str) != Some(reference.uuid.as_str())
-                {
+                if message.row["uuid"].as_str() != Some(uuid) {
                     continue;
                 }
-                let original = message
-                    .source
-                    .block(reference.index)
-                    .map_err(history_failure)?;
-                if message.row["type"] == "user"
-                    && !matches!(
-                        normalization::user_presentation(&message.row, original),
-                        normalization::UserPresentation::Content
-                    )
-                {
-                    return Err(WorkspaceMediaFailure::InvalidReference);
-                }
-                let block = match reference.nested_index {
-                    Some(index) if original["type"] == "tool_result" => original
-                        .get("content")
-                        .and_then(Value::as_array)
-                        .and_then(|blocks| blocks.get(index))
-                        .ok_or(WorkspaceMediaFailure::InvalidReference)?,
-                    Some(_) => return Err(WorkspaceMediaFailure::InvalidReference),
-                    None => original,
+                let projected = projection::message(&message.row, ItemStatus::Final, session_id)
+                    .map_err(history_failure)?
+                    .ok_or(WorkspaceMediaFailure::InvalidReference)?;
+                let segments = match &projected.item {
+                    SessionItem::AssistantTurn { segments, .. } => segments,
+                    SessionItem::UserMessage { content, .. } => content,
+                    SessionItem::System { .. } => {
+                        return Err(WorkspaceMediaFailure::InvalidReference);
+                    }
                 };
-                let source = Source::parse(block).ok_or(WorkspaceMediaFailure::InvalidReference)?;
-                if source.digest() != reference.source {
+                if !segments.iter().any(|segment| {
+                    matches!(segment,
+                        SessionContent::Media { reference: candidate, .. } if candidate == reference
+                    )
+                }) {
                     return Err(WorkspaceMediaFailure::InvalidReference);
                 }
                 let root = if message.row.pointer("/message/content").is_some() {
@@ -263,8 +261,8 @@ pub(crate) async fn read(
                 } else {
                     "/content"
                 };
-                let mut pointer = format!("{root}/{}", reference.index);
-                if let Some(index) = reference.nested_index {
+                let mut pointer = format!("{root}/{}", locator.index);
+                if let Some(index) = locator.nested_index {
                     pointer.push_str(&format!("/content/{index}"));
                 }
                 return message

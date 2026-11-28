@@ -2,7 +2,10 @@ use super::{
     GraphCallStatus, GraphSummary, OrganizationCallDetail, OrganizationCallOutcome as Outcome,
 };
 use crate::{
-    application::{task_board::MutationResult, team_runtime::TeamRuntimeStatus},
+    application::{
+        task_board::MutationResult,
+        team_runtime::{store_fault_status, TeamRuntimeStatus},
+    },
     owner::team_run::{
         ManualTeamCreateOutcome, TeamDeleteOutcome, TeamMaterializationCommandOutcome,
         TeamNodeTerminalResult, TeamRunCommandOutcome, TeamRunTriggerOutcome,
@@ -29,26 +32,10 @@ trait AuditFailure {
 
 impl AuditFailure for crate::StoreFault {
     fn outcome(&self) -> Outcome {
-        use crate::StoreFault::*;
-        match self {
-            CommitOutcomeUnknown(_) | RecoveryRequired => Outcome::OutcomeUnknown,
-            InvalidFacts
-            | Design(_)
-            | GraphPatchInput(_)
-            | RuntimeReceipt(_)
-            | Evidence(_)
-            | ActivityTransition(_)
-            | DeliveryRequest(_)
-            | DeliveryReceipt(_)
-            | TriggerFire(_)
-            | TerminalObservation(_)
-            | NativeRunOutputResolution(_)
-            | AuthorizedGraphResolution(_)
-            | AgentNodeEventResolution(_)
-            | GraphPatch(_)
-            | EventLedger(_)
-            | ControlNodeResolution(_) => Outcome::Rejected,
-            _ => Outcome::Unavailable,
+        match store_fault_status(self) {
+            TeamRuntimeStatus::OutcomeUnknown => Outcome::OutcomeUnknown,
+            TeamRuntimeStatus::Rejected => Outcome::Rejected,
+            TeamRuntimeStatus::Unavailable => Outcome::Unavailable,
         }
     }
 }

@@ -10,7 +10,7 @@ use tokio::{sync::Mutex, time::timeout};
 
 use platform::loopback;
 
-use crate::{api::CronHandle, application::commands::MutationCommand};
+use crate::{api::CronHandle, application::commands::MutationCommand, projection::ListResult};
 
 use super::wire::{
     CREATE_PATH, CronHistoryQuery, CronRequest, DELETE_PATH, DecodeError, LIST_PATH, RESULT_PATH,
@@ -195,14 +195,11 @@ async fn handle(
     let (status, body) = match request {
         CronRequest::List => {
             debug_cron_transport("owner_request_entered");
-            let outcome = cron
-                .list(endpoint)
-                .await
-                .unwrap_or(crate::model::CronListOutcome::Unavailable);
-            if !matches!(outcome, crate::model::CronListOutcome::Listed(_)) {
+            let result = cron.list(endpoint).await.unwrap_or(ListResult::Unavailable);
+            if !matches!(result, ListResult::Listed(_)) {
                 debug_cron_transport("owner_request_failed");
             }
-            list_body(outcome)
+            list_body(result)
         }
         CronRequest::Create(command) => {
             admit_body(&cron, MutationCommand::Create(command), principal, endpoint).await

@@ -10,7 +10,8 @@ use foundation::process::{
     ShutdownOutcome, TerminationOutcome,
     supervision::{
         CommandReceipt, RestartOutcome, StartOutcome, Supervisor, SupervisorHandle,
-        SupervisorOutcome, SupervisorPhase, SupervisorSnapshot, TerminationCompletion,
+        SupervisorLease, SupervisorOutcome, SupervisorPhase, SupervisorSnapshot,
+        TerminationCompletion,
     },
 };
 
@@ -160,21 +161,25 @@ impl MatchaPeer {
                 })
             });
         }
+        // The shutdown receipt owns termination; stop only adds exit evidence after NoProcess.
         let outcome = outcome?;
-        let stopped = stopped?;
-        cleanup.map_err(|_| ShutdownError::CompletionFailed)?;
-        // Releasing an already drained owner returns NoProcess, not the stop's exit evidence.
         Ok(match (outcome, stopped) {
             (
                 ShutdownOutcome::Terminated(TerminationOutcome::NoProcess),
-                Some(
+                Ok(Some(
                     TerminationCompletion::Completed(outcome)
                     | TerminationCompletion::Superseded {
                         final_outcome: outcome,
                         ..
                     },
-                ),
-            ) => ShutdownOutcome::Terminated(outcome),
+                )),
+            ) if matches!(
+                outcome,
+                TerminationOutcome::Graceful(_) | TerminationOutcome::Forced(_)
+            ) =>
+            {
+                ShutdownOutcome::Terminated(outcome)
+            }
             (outcome, _) => outcome,
         })
     }
@@ -213,6 +218,9 @@ impl MatchaPeerLifecycleHandle {
     }
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<SupervisorSnapshot> {
         self.handle.subscribe()
+    }
+    pub(crate) fn lease(&self) -> Option<SupervisorLease> {
+        self.handle.lease()
     }
     pub fn advance_source_epoch(&self) -> u64 {
         self.source_epoch.fetch_add(1, Ordering::Relaxed) + 1

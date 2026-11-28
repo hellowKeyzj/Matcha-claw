@@ -12,7 +12,7 @@ use foundation::{
     },
     lifecycle::{EffectRegistration, ModuleScope, ScopedEffectKind},
     process::{
-        ShutdownOutcome,
+        ShutdownOutcome, TerminationOutcome,
         supervision::{SupervisorOutcome, SupervisorSnapshot},
     },
 };
@@ -90,16 +90,13 @@ impl Host {
             self.shutdown_failures.cron_closed = true;
         }
         observe_shutdown_start(&observation, "ownerRuntimeTasks");
-        let owner_shutdown = self.owner_runtime_tasks.drain_and_join().await;
+        let owner_shutdown = self
+            .owner_runtime_tasks
+            .drain_and_join(&mut self.shutdown_failures.organization_terminal)
+            .await;
         self.shutdown_failures.world = self.owner_runtime_tasks.world_shutdown_failure();
         self.shutdown_failures.organization = match owner_shutdown {
             Err(super::owners::OwnerRuntimeShutdownError::Organization(error)) => Some(error),
-            _ => None,
-        };
-        self.shutdown_failures.organization_terminal = match owner_shutdown {
-            Err(super::owners::OwnerRuntimeShutdownError::OrganizationTerminal(error)) => {
-                Some(error)
-            }
             _ => None,
         };
         self.shutdown_failures.sessions_terminal = match owner_shutdown {
@@ -109,6 +106,9 @@ impl Host {
         let owner_shutdown_reason = match owner_shutdown {
             Err(error) if error.is_join_failure() => ShutdownReason::JoinFailed,
             Err(_) => ShutdownReason::Unresolved,
+            Ok(()) if self.shutdown_failures.organization_terminal.is_some() => {
+                ShutdownReason::Unresolved
+            }
             Ok(()) => ShutdownReason::Completed,
         };
         observe_shutdown_settle(&observation, "ownerRuntimeTasks", owner_shutdown_reason);
@@ -137,16 +137,6 @@ impl Host {
                 &self.shutdown_failures.open_claw,
             )
             .await;
-        if self.shutdown_failures.open_claw_slot(SlotState::failure)
-            == Some(OwnerShutdownFailure::Join)
-        {
-            observe_shutdown_start(&observation, "shutdownReport");
-            observe_shutdown_settle(&observation, "shutdownReport", ShutdownReason::JoinFailed);
-            return Err(HostShutdownError::Resources {
-                failures: self.shutdown_failures.failures(),
-                report: self.shutdown_failures.report(),
-            });
-        }
         self.runtime_processes
             .dispose_matcha(
                 &mut self.event_sinks,
@@ -154,8 +144,47 @@ impl Host {
                 &self.shutdown_failures.matcha,
             )
             .await;
-        if !self.shutdown_failures.open_claw_slot(SlotState::is_settled)
-            || !self.shutdown_failures.matcha_slot(SlotState::is_settled)
+        let open_claw_projection_revocable = self
+            .shutdown_failures
+            .open_claw_slot(SlotState::allows_projection_revocation);
+        let matcha_projection_revocable = self
+            .shutdown_failures
+            .matcha_slot(SlotState::allows_projection_revocation);
+        observe_shutdown_start(&observation, "worldNativeProjection");
+        self.runtime_processes.revoke_world_projections(
+            &mut self.shutdown_failures.world_native,
+            open_claw_projection_revocable,
+            matcha_projection_revocable,
+        );
+        observe_shutdown_settle(
+            &observation,
+            "worldNativeProjection",
+            if open_claw_projection_revocable
+                && matcha_projection_revocable
+                && self.shutdown_failures.world_native.is_empty()
+            {
+                ShutdownReason::Completed
+            } else {
+                ShutdownReason::Unresolved
+            },
+        );
+        if self.shutdown_failures.call_log_outcome().is_none() {
+            observe_shutdown_start(&observation, "callLog");
+            self.call_scope.dispose_all_lifo().await;
+            observe_shutdown_settle(
+                &observation,
+                "callLog",
+                if self.shutdown_failures.call_log_outcome() == Some(Ok(())) {
+                    ShutdownReason::Completed
+                } else {
+                    ShutdownReason::Unresolved
+                },
+            );
+        }
+        if !open_claw_projection_revocable
+            || !matcha_projection_revocable
+            || self.shutdown_failures.call_log_outcome().is_none()
+            || !self.shutdown_failures.world_native.is_empty()
         {
             let failures = self.shutdown_failures.failures();
             let report = self.shutdown_failures.report();
@@ -171,35 +200,6 @@ impl Host {
                     ShutdownReason::Unresolved
                 },
             );
-            return Err(HostShutdownError::Resources { failures, report });
-        }
-        observe_shutdown_start(&observation, "worldNativeProjection");
-        self.shutdown_failures.world_native = self.runtime_processes.revoke_world_projections();
-        observe_shutdown_settle(
-            &observation,
-            "worldNativeProjection",
-            if self.shutdown_failures.world_native.is_empty() {
-                ShutdownReason::Completed
-            } else {
-                ShutdownReason::Unresolved
-            },
-        );
-        observe_shutdown_start(&observation, "callLog");
-        self.call_scope.dispose_all_lifo().await;
-        observe_shutdown_settle(
-            &observation,
-            "callLog",
-            if self.shutdown_failures.failures().call_log().is_some() {
-                ShutdownReason::Unresolved
-            } else {
-                ShutdownReason::Completed
-            },
-        );
-        if !self.shutdown_failures.all_settled() {
-            let failures = self.shutdown_failures.failures();
-            let report = self.shutdown_failures.report();
-            observe_shutdown_start(&observation, "shutdownReport");
-            observe_shutdown_settle(&observation, "shutdownReport", ShutdownReason::Unresolved);
             return Err(HostShutdownError::Resources { failures, report });
         }
         if self.admission.state().phase() == super::super::admission::HostPhase::ShuttingDown {
@@ -325,33 +325,58 @@ impl RuntimeProcessScopes {
         }
     }
 
-    fn revoke_world_projections(&mut self) -> Vec<(&'static str, world::NativeVerificationError)> {
-        let mut failures = Vec::new();
-        if let Some(projection) = &self.open_claw_world_projection {
+    fn revoke_world_projections(
+        &mut self,
+        failures: &mut Vec<(&'static str, world::NativeVerificationError, bool)>,
+        open_claw_revocable: bool,
+        matcha_revocable: bool,
+    ) {
+        if open_claw_revocable
+            && let Some(projection) = &self.open_claw_world_projection
+            && failures
+                .iter()
+                .find(|(peer, _, _)| *peer == "openclaw")
+                .is_none_or(|(_, _, retryable)| *retryable)
+        {
+            failures.retain(|(peer, _, _)| *peer != "openclaw");
             match projection.revoke_projection() {
                 Ok(()) => self.open_claw_world_projection = None,
-                Err(cause) => failures.push((
-                    "openclaw",
-                    world::NativeVerificationError::new(
-                        world_protocol::authorization::AuthorizationFailure::InternalFault,
-                        cause,
-                    ),
-                )),
+                Err(cause) => {
+                    let retryable = cause.retryable();
+                    failures.push((
+                        "openclaw",
+                        world::NativeVerificationError::new(
+                            world_protocol::authorization::AuthorizationFailure::InternalFault,
+                            cause,
+                        ),
+                        retryable,
+                    ));
+                }
             }
         }
-        if let Some(projection) = &self.matcha_world_projection {
+        if matcha_revocable
+            && let Some(projection) = &self.matcha_world_projection
+            && failures
+                .iter()
+                .find(|(peer, _, _)| *peer == "matcha-agent")
+                .is_none_or(|(_, _, retryable)| *retryable)
+        {
+            failures.retain(|(peer, _, _)| *peer != "matcha-agent");
             match projection.revoke_projection() {
                 Ok(()) => self.matcha_world_projection = None,
-                Err(cause) => failures.push((
-                    "matcha-agent",
-                    world::NativeVerificationError::new(
-                        world_protocol::authorization::AuthorizationFailure::InternalFault,
-                        cause,
-                    ),
-                )),
+                Err(cause) => {
+                    let retryable = cause.retryable();
+                    failures.push((
+                        "matcha-agent",
+                        world::NativeVerificationError::new(
+                            world_protocol::authorization::AuthorizationFailure::InternalFault,
+                            cause,
+                        ),
+                        retryable,
+                    ));
+                }
             }
         }
-        failures
     }
 }
 
@@ -457,9 +482,23 @@ fn shutdown_reason_from_result<T, E>(result: &Result<T, E>) -> ShutdownReason {
 
 fn shutdown_outcome_reason<E>(result: &Result<ShutdownOutcome, E>) -> ShutdownReason {
     match result {
-        Ok(ShutdownOutcome::Unresolved { .. }) => ShutdownReason::Unresolved,
-        Ok(_) => ShutdownReason::Completed,
+        Ok(outcome) => shutdown_receipt_reason(outcome),
         Err(_) => ShutdownReason::ConfirmationFailed,
+    }
+}
+
+fn shutdown_receipt_reason(outcome: &ShutdownOutcome) -> ShutdownReason {
+    match outcome {
+        ShutdownOutcome::Unresolved { .. } => ShutdownReason::Unresolved,
+        ShutdownOutcome::Terminated(
+            TerminationOutcome::AuthorityLost | TerminationOutcome::Failed(_),
+        ) => ShutdownReason::ConfirmationFailed,
+        ShutdownOutcome::Detached => ShutdownReason::Unresolved,
+        ShutdownOutcome::Terminated(
+            TerminationOutcome::Graceful(_)
+            | TerminationOutcome::Forced(_)
+            | TerminationOutcome::NoProcess,
+        ) => ShutdownReason::Completed,
     }
 }
 
@@ -518,7 +557,7 @@ async fn shutdown_open_claw(
     };
 
     observe_shutdown_start(&observation, "openClawConfirm");
-    let confirmation = owner.confirm_shutdown().await;
+    let confirmation = owner.confirm_gateway_shutdown().await;
     observe_shutdown_settle(
         &observation,
         "openClawConfirm",
@@ -731,34 +770,55 @@ pub enum HostShutdownError {
 
 impl Host {
     pub(crate) fn shutdown_is_retryable(&self, error: &HostShutdownError) -> bool {
-        !self
-            .shutdown_failures
-            .open_claw_slot(SlotState::has_terminal_failure)
-            && !self
-                .shutdown_failures
-                .matcha_slot(SlotState::has_terminal_failure)
-            && error.is_retryable()
-    }
-}
-
-impl HostShutdownError {
-    fn is_retryable(&self) -> bool {
-        match self {
-            Self::Transition(_) => false,
-            Self::Resources { failures, .. } => {
-                failures.owner_joins().is_empty()
-                    && failures.call_log().is_none()
-                    && failures.organization()
-                        != Some(organization::OrganizationShutdownError::Join)
-                    && failures.organization_terminal()
-                        != Some(organization::OrganizationTerminalCloseError::Join)
-                    && failures.sessions_terminal()
-                        != Some(sessions_module::SessionTerminalCloseError::Join)
-                    && failures.open_claw_session().is_none()
-                    && failures.open_claw() != Some(OwnerShutdownFailure::Join)
-                    && failures.matcha() != Some(OwnerShutdownFailure::Join)
-            }
+        let HostShutdownError::Resources { failures, .. } = error else {
+            return false;
+        };
+        if failures
+            .owner_joins()
+            .iter()
+            .any(|owner| *owner != "openclaw-gateway-control")
+            || failures.organization() == Some(organization::OrganizationShutdownError::Join)
+            || failures.organization_terminal()
+                == Some(organization::OrganizationTerminalCloseError::Join)
+            || failures.sessions_terminal()
+                == Some(sessions_module::SessionTerminalCloseError::Join)
+            || failures.open_claw_session() == Some(SessionShutdownFailure::Join)
+            || failures.open_claw() == Some(OwnerShutdownFailure::Join)
+            || failures.matcha() == Some(OwnerShutdownFailure::Join)
+        {
+            return false;
         }
+        let owner_can_progress = failures.world().is_some_and(|world| {
+            world.owner_remaining || world.store_remaining || world.retained_resources != 0
+        }) || failures.organization()
+            == Some(organization::OrganizationShutdownError::PendingSettlements)
+            || failures.organization_terminal()
+                == Some(organization::OrganizationTerminalCloseError::Unsettled)
+            || failures.sessions_terminal()
+                == Some(sessions_module::SessionTerminalCloseError::Unsettled);
+        let peer_can_progress = self
+            .shutdown_failures
+            .open_claw_slot(SlotState::can_retry_shutdown)
+            || self
+                .shutdown_failures
+                .matcha_slot(SlotState::can_retry_shutdown);
+        let projection_can_progress =
+            self.shutdown_failures
+                .world_native
+                .iter()
+                .any(|(peer, _, retryable)| {
+                    *retryable
+                        && match *peer {
+                            "openclaw" => self
+                                .shutdown_failures
+                                .open_claw_slot(SlotState::allows_projection_revocation),
+                            "matcha-agent" => self
+                                .shutdown_failures
+                                .matcha_slot(SlotState::allows_projection_revocation),
+                            _ => false,
+                        }
+                });
+        owner_can_progress || peer_can_progress || projection_can_progress
     }
 }
 
@@ -946,7 +1006,7 @@ pub enum OwnerShutdownFailure {
 pub(super) struct ShutdownState {
     cron_closed: bool,
     world: Option<WorldShutdownFailure>,
-    world_native: Vec<(&'static str, world::NativeVerificationError)>,
+    world_native: Vec<(&'static str, world::NativeVerificationError, bool)>,
     owner_joins: Arc<Mutex<Vec<&'static str>>>,
     call_log: Arc<Mutex<Option<Result<(), CallLogError>>>>,
     organization: Option<organization::OrganizationShutdownError>,
@@ -997,21 +1057,10 @@ impl ShutdownState {
             .expect("call log shutdown state lock poisoned")
     }
 
-    fn all_settled(&self) -> bool {
-        self.call_log_outcome().is_some()
-            && self.world_native.is_empty()
-            && self.organization.is_none()
-            && self.organization_terminal.is_none()
-            && self.sessions_terminal.is_none()
-            && self.open_claw_session.is_settled()
-            && self.open_claw_slot(SlotState::is_settled)
-            && self.matcha_slot(SlotState::is_settled)
-    }
-
     fn failures(&self) -> Failures {
         Failures {
             world: self.world.clone(),
-            world_native: self.world_native.iter().map(|(peer, _)| *peer).collect(),
+            world_native: self.world_native.iter().map(|(peer, _, _)| *peer).collect(),
             owner_joins: self
                 .owner_joins
                 .lock()
@@ -1064,11 +1113,36 @@ enum PendingJoin {
     Matcha(tokio::task::JoinHandle<Result<(), matcha_agent::peer::JoinError>>),
 }
 
+enum JoinOutcome {
+    Joined,
+    CleanupFailed,
+    Failed,
+}
+
 impl PendingJoin {
-    async fn wait(&mut self) -> Result<(), ()> {
+    async fn wait(&mut self) -> JoinOutcome {
         match self {
-            Self::OpenClaw(join) => join.wait().await.map_err(|_| ()),
-            Self::Matcha(join) => join.await.map_err(|_| ())?.map_err(|_| ()),
+            Self::OpenClaw(join) => match join.wait().await {
+                Ok(()) => JoinOutcome::Joined,
+                Err(openclaw::driver::SupervisorJoinError::CleanupFailed) => {
+                    JoinOutcome::CleanupFailed
+                }
+                Err(
+                    openclaw::driver::SupervisorJoinError::Cancelled
+                    | openclaw::driver::SupervisorJoinError::Panicked,
+                ) => JoinOutcome::Failed,
+            },
+            Self::Matcha(join) => match join.await {
+                Ok(Ok(())) => JoinOutcome::Joined,
+                Ok(Err(matcha_agent::peer::JoinError::TransportCleanup)) => {
+                    JoinOutcome::CleanupFailed
+                }
+                Ok(Err(
+                    matcha_agent::peer::JoinError::Cancelled
+                    | matcha_agent::peer::JoinError::Panicked,
+                ))
+                | Err(_) => JoinOutcome::Failed,
+            },
         }
     }
 }
@@ -1085,77 +1159,61 @@ enum SlotState {
         outcome: Option<ShutdownOutcome>,
         join: PendingJoin,
     },
-    JoinFailed {
+    Finished {
         snapshot: SupervisorSnapshot,
         outcome: Option<ShutdownOutcome>,
-    },
-    Settled {
-        snapshot: SupervisorSnapshot,
-        outcome: Option<ShutdownOutcome>,
+        join: JoinOutcome,
     },
 }
 
 impl SlotState {
-    const fn is_settled(&self) -> bool {
+    const fn allows_projection_revocation(&self) -> bool {
+        // Projection access remains until process exit is confirmed.
         matches!(
             self,
             Self::NoProcess
-                | Self::Settled {
-                    outcome: Some(_),
+                | Self::Finished {
+                    outcome: Some(ShutdownOutcome::Terminated(
+                        TerminationOutcome::Graceful(_)
+                            | TerminationOutcome::Forced(_)
+                            | TerminationOutcome::NoProcess,
+                    )),
+                    join: JoinOutcome::Joined | JoinOutcome::CleanupFailed,
                     ..
                 }
         )
     }
 
     const fn join_is_terminal(&self) -> bool {
-        matches!(
-            self,
-            Self::NoProcess | Self::Settled { .. } | Self::JoinFailed { .. }
-        )
+        matches!(self, Self::NoProcess | Self::Finished { .. })
     }
 
-    const fn has_terminal_failure(&self) -> bool {
-        matches!(
-            self,
-            Self::JoinFailed { .. } | Self::Settled { outcome: None, .. }
-        )
+    const fn can_retry_shutdown(&self) -> bool {
+        matches!(self, Self::Unresolved { .. })
     }
 
     const fn failure(&self) -> Option<OwnerShutdownFailure> {
         match self {
-            Self::Pending
-            | Self::NoProcess
-            | Self::Settled {
-                outcome: Some(_), ..
-            } => None,
-            Self::Shutdown | Self::Unresolved { .. } | Self::Settled { outcome: None, .. } => {
-                Some(OwnerShutdownFailure::Shutdown)
-            }
-            Self::Joining { .. } | Self::JoinFailed { .. } => Some(OwnerShutdownFailure::Join),
-        }
-    }
-
-    const fn settle_reason(&self) -> Option<ShutdownReason> {
-        match self {
-            Self::NoProcess
-            | Self::Settled {
-                outcome: Some(_), ..
-            } => Some(ShutdownReason::Completed),
-            Self::JoinFailed { .. } => Some(ShutdownReason::JoinFailed),
-            Self::Unresolved { .. } => Some(ShutdownReason::Unresolved),
-            Self::Shutdown | Self::Settled { outcome: None, .. } => {
-                Some(ShutdownReason::ConfirmationFailed)
-            }
-            Self::Pending | Self::Joining { .. } => None,
+            Self::Pending | Self::NoProcess => None,
+            Self::Joining { .. }
+            | Self::Finished {
+                join: JoinOutcome::Failed,
+                ..
+            } => Some(OwnerShutdownFailure::Join),
+            Self::Finished {
+                join: JoinOutcome::Joined,
+                ..
+            } if self.allows_projection_revocation() => None,
+            Self::Shutdown
+            | Self::Unresolved { .. }
+            | Self::Finished { .. } => Some(OwnerShutdownFailure::Shutdown),
         }
     }
 
     const fn outcome(&self) -> Option<&ShutdownOutcome> {
         match self {
             Self::Unresolved { outcome } => Some(outcome),
-            Self::Joining { outcome, .. }
-            | Self::JoinFailed { outcome, .. }
-            | Self::Settled { outcome, .. } => outcome.as_ref(),
+            Self::Joining { outcome, .. } | Self::Finished { outcome, .. } => outcome.as_ref(),
             Self::Pending | Self::NoProcess | Self::Shutdown => None,
         }
     }
@@ -1170,9 +1228,7 @@ impl SlotState {
     fn snapshot(&self) -> Option<SupervisorSnapshot> {
         match self {
             Self::Joining { snapshot, .. } => Some(snapshot.borrow().clone()),
-            Self::JoinFailed { snapshot, .. } | Self::Settled { snapshot, .. } => {
-                Some(snapshot.clone())
-            }
+            Self::Finished { snapshot, .. } => Some(snapshot.clone()),
             Self::Pending | Self::NoProcess | Self::Shutdown | Self::Unresolved { .. } => None,
         }
     }
@@ -1190,8 +1246,7 @@ async fn finish_slot_join(
         let SlotState::Joining { join, .. } = &mut *state else {
             return Poll::Ready(false);
         };
-        let result = std::pin::pin!(join.wait()).poll(context);
-        let Poll::Ready(result) = result else {
+        let Poll::Ready(join) = std::pin::pin!(join.wait()).poll(context) else {
             return Poll::Pending;
         };
         let SlotState::Joining {
@@ -1205,11 +1260,18 @@ async fn finish_slot_join(
             Some(SupervisorOutcome::ShutDown(outcome)) => Some(outcome.clone()),
             _ => None,
         });
-        *state = match result {
-            Ok(()) => SlotState::Settled { snapshot, outcome },
-            Err(()) => SlotState::JoinFailed { snapshot, outcome },
+        let reason = match join {
+            JoinOutcome::Joined => outcome
+                .as_ref()
+                .map_or(ShutdownReason::ConfirmationFailed, shutdown_receipt_reason),
+            JoinOutcome::CleanupFailed => ShutdownReason::Unresolved,
+            JoinOutcome::Failed => ShutdownReason::JoinFailed,
         };
-        let reason = state.settle_reason().unwrap_or(ShutdownReason::Unresolved);
+        *state = SlotState::Finished {
+            snapshot,
+            outcome,
+            join,
+        };
         drop(state);
         observe_shutdown_settle(observation, step, reason);
         Poll::Ready(true)

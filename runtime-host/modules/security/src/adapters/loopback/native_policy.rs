@@ -7,6 +7,7 @@ use platform::{
     capability::CapabilityDecisionVerifier,
     endpoint::runtime_address::{RuntimeEndpoint, SessionIdentity},
     loopback::Response,
+    module::CapabilityDescriptorProvider,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,8 +20,21 @@ use crate::{
 
 pub(super) const ENDPOINT: &str = "/api/security/native-policy";
 pub(super) const RESULT_ENDPOINT: &str = "/api/security/native-policy/result";
+const CAPABILITY_ID: &str = "security.nativePolicy";
+const MATCHA_ADAPTER: &str = "matcha-agent";
+const LOCAL_INSTANCE: &str = "local";
 const SCOPE: &str = "security:native-policy";
 const SUBJECT: &str = "native-policy";
+const RESULT_OPERATION: &str = "nativePolicy.result";
+const OPERATIONS: [(&str, &str); 7] = [
+    ("nativePermissions.get", "Read native permissions"),
+    ("nativePermissions.set", "Set native permissions"),
+    ("nativeHooks.get", "Read native hook counts"),
+    ("nativeHooks.set", "Set native hooks"),
+    ("nativeSandbox.status", "Read native sandbox status"),
+    ("nativeSandbox.set", "Set native sandbox settings"),
+    (RESULT_OPERATION, "Read native policy call result"),
+];
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -83,6 +97,48 @@ impl Identity {
     }
 }
 
+pub(crate) fn provider(
+    directory: &dyn crate::ports::SecurityRuntimeDirectory,
+) -> Option<CapabilityDescriptorProvider> {
+    let endpoint = RuntimeEndpoint::try_new(MATCHA_ADAPTER, LOCAL_INSTANCE)
+        .expect("fixed native policy endpoint is valid");
+    directory.native_policy_ops_for_endpoint(&endpoint)?;
+    Some(CapabilityDescriptorProvider::new(Vec::new, describe))
+}
+
+fn describe(id: &str, scope: &Value) -> Option<Value> {
+    if id != CAPABILITY_ID {
+        return None;
+    }
+    let agent = AgentScope::deserialize(scope).ok()?;
+    if agent.kind != "agent"
+        || agent.agent_id.trim().is_empty()
+        || agent.agent_id.chars().any(char::is_control)
+        || agent.endpoint.kind != "native-runtime"
+        || agent.endpoint.runtime_adapter_id != MATCHA_ADAPTER
+        || agent.endpoint.runtime_instance_id != LOCAL_INSTANCE
+    {
+        return None;
+    }
+    Some(json!({
+        "id": id,
+        "kind": SUBJECT,
+        "scopeKind": "agent",
+        "scope": scope,
+        "targetKinds": [SUBJECT],
+        "runtimeAdapterId": MATCHA_ADAPTER,
+        "runtimeInstanceId": LOCAL_INSTANCE,
+        "supportLevel": "native",
+        "availability": "available",
+        "operations": OPERATIONS.map(|(id, title)| json!({
+            "id": id, "title": title, "targetKind": SUBJECT, "targetRequired": true,
+        })),
+        "policyScope": SCOPE,
+        "ownerModuleId": "security",
+        "routeOwnerId": "security",
+    }))
+}
+
 pub(super) async fn handle(
     path: &str,
     authorization: Option<&str>,
@@ -99,20 +155,11 @@ pub(super) async fn handle(
     let Ok(envelope) = serde_json::from_slice::<Envelope>(body) else {
         return invalid();
     };
-    if envelope.id != "security.nativePolicy"
+    if envelope.id != CAPABILITY_ID
         || envelope.scope.kind != "agent"
-        || envelope.target.kind != "native-policy"
-        || !matches!(
-            envelope.operation_id.as_str(),
-            "nativePermissions.get"
-                | "nativePermissions.set"
-                | "nativeHooks.get"
-                | "nativeHooks.set"
-                | "nativeSandbox.status"
-                | "nativeSandbox.set"
-                | "nativePolicy.result"
-        )
-        || (path == RESULT_ENDPOINT) != (envelope.operation_id == "nativePolicy.result")
+        || envelope.target.kind != SUBJECT
+        || !OPERATIONS.iter().any(|&(id, _)| id == envelope.operation_id)
+        || (path == RESULT_ENDPOINT) != (envelope.operation_id == RESULT_OPERATION)
     {
         return invalid();
     }

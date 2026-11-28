@@ -5,90 +5,39 @@ pub fn listed() -> Vec<Value> {
 }
 
 pub fn describe(id: &str, scope: &Value) -> Option<Value> {
-    let identity = runtime_identity_for_scope(id, scope)?;
-    if !runtime_directory::RuntimeCapabilitySurface::for_identity(identity)
-        .supports(runtime_directory::RuntimeCapabilityFamily::Session)
-    {
+    if id != "tool.invoke" || scope.get("kind")?.as_str()? != "session" {
         return None;
     }
-    match (id, scope.get("kind").and_then(Value::as_str)) {
-        ("tool.invoke", Some("session")) => Some(tool_invoke_descriptor(scope.clone())),
-        _ => None,
+    let endpoint = scope.pointer("/identity/endpoint")?;
+    if endpoint.get("kind")?.as_str()? != "native-runtime" {
+        return None;
     }
+    let adapter = endpoint.get("runtimeAdapterId")?.as_str()?;
+    let instance = endpoint.get("runtimeInstanceId")?.as_str()?;
+    runtime_directory::HostRuntimeDirectory::declared_driver_identities()
+        .into_iter()
+        .any(|identity| {
+            adapter == identity.runtime_adapter_id() && instance == identity.runtime_instance_id()
+        })
+        .then(|| tool_invoke_descriptor(scope.clone()))
 }
 
 pub fn tool_invoke_descriptor(scope: Value) -> Value {
-    scoped_descriptor(
-        "tool.invoke",
-        "tool",
-        scope,
-        vec![operation("tools.invoke", "Invoke tool", "tool")],
-    )
-}
-
-fn scoped_descriptor(id: &str, kind: &str, scope: Value, operations: Vec<Value>) -> Value {
+    let endpoint = &scope["identity"]["endpoint"];
+    // Dedicated gateway tool calls do not expose a generic session tool executor.
     json!({
-        "id": id,
-        "kind": kind,
-        "scopeKind": scope.get("kind").and_then(Value::as_str).unwrap_or("unknown"),
+        "id": "tool.invoke",
+        "kind": "tool",
+        "scopeKind": "session",
         "scope": scope,
-        "targetKinds": target_kinds(&operations),
-        "runtimeAdapterId": "openclaw",
-        "runtimeInstanceId": "local",
-        "supportLevel": "native",
-        "availability": "available",
-        "operations": operations,
-        "policyScope": id,
-        "ownerModuleId": kind,
-        "routeOwnerId": "openclaw",
-    })
-}
-
-fn runtime_identity_for_scope(
-    id: &str,
-    scope: &Value,
-) -> Option<runtime_directory::RuntimeDriverIdentity> {
-    if id != "tool.invoke" || scope.get("kind").and_then(Value::as_str)? != "session" {
-        return None;
-    }
-    runtime_identity_for_endpoint(scope.get("identity")?.get("endpoint")?)
-}
-
-fn runtime_identity_for_endpoint(
-    endpoint: &Value,
-) -> Option<runtime_directory::RuntimeDriverIdentity> {
-    let object = endpoint.as_object()?;
-    if object.get("kind").and_then(Value::as_str)? != "native-runtime" {
-        return None;
-    }
-    let adapter = object.get("runtimeAdapterId").and_then(Value::as_str)?;
-    let instance = object.get("runtimeInstanceId").and_then(Value::as_str)?;
-    for identity in [
-        runtime_directory::RuntimeDriverIdentity::open_claw(),
-        runtime_directory::RuntimeDriverIdentity::matcha_agent(),
-    ] {
-        if adapter == identity.runtime_adapter_id() && instance == identity.runtime_instance_id() {
-            return Some(identity);
-        }
-    }
-    None
-}
-
-fn target_kinds(operations: &[Value]) -> Vec<&str> {
-    let mut kinds = operations
-        .iter()
-        .filter_map(|operation| operation.get("targetKind").and_then(Value::as_str))
-        .collect::<Vec<_>>();
-    kinds.sort_unstable();
-    kinds.dedup();
-    kinds
-}
-
-fn operation(id: &'static str, title: &'static str, target_kind: &'static str) -> Value {
-    json!({
-        "id": id,
-        "title": title,
-        "targetKind": target_kind,
-        "targetRequired": target_kind != "none",
+        "targetKinds": [],
+        "runtimeAdapterId": endpoint["runtimeAdapterId"],
+        "runtimeInstanceId": endpoint["runtimeInstanceId"],
+        "supportLevel": "unsupported",
+        "availability": "unavailable",
+        "operations": [],
+        "policyScope": "tool.invoke",
+        "ownerModuleId": "tool",
+        "routeOwnerId": endpoint["runtimeAdapterId"],
     })
 }

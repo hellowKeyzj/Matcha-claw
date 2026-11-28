@@ -18,9 +18,7 @@ pub(super) fn plan(store: &OrganizationStore) -> RecoveryPlan {
         let request = lifecycle.receipt_recovery_request().cloned();
         let removal = match lifecycle.cleanup() {
             Some(TeamMaterializationCleanup::OutcomeUnknown(removal))
-                if store.facts().runs().filter(|run| run.team() == &team).all(|run| {
-                    run.runtime().is_none() && matches!(run.lifecycle().state(), GraphRunLifecycleState::Tombstoned { .. })
-                }) => Some(removal.clone()),
+                if store.facts().team_runs_retired(&team) => Some(removal.clone()),
             _ => None,
         };
         (request.is_some() || removal.is_some()).then_some((team, request, removal))
@@ -79,8 +77,7 @@ fn commit(store: &mut OrganizationStore, settlement: RecoverySettlement) {
             let team = removal.receipt().team();
             if !matches!(store.facts().materialization_lifecycle(team, removal.receipt().endpoint()).and_then(|lifecycle| lifecycle.cleanup()),
                 Some(TeamMaterializationCleanup::OutcomeUnknown(current)) if current == &removal)
-                || !store.facts().runs().filter(|run| run.team() == team).all(|run| run.runtime().is_none()
-                    && matches!(run.lifecycle().state(), GraphRunLifecycleState::Tombstoned { .. })) { return; }
+                || !store.facts().team_runs_retired(team) { return; }
             if matches!(&outcome, MaterializationOperationOutcome::Confirmed { receipt } if receipt == removal.receipt()) {
                 let _ = store.record_team_materialization_cleanup_outcome(team, removal.receipt().endpoint(), outcome);
             }

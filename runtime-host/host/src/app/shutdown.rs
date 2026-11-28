@@ -142,6 +142,7 @@ fn shutdown_error_fields(error: &HostShutdownError) -> Value {
             "organizationTerminal": failures.organization_terminal().map(|error| match error {
                 organization::OrganizationTerminalCloseError::Join => "join",
                 organization::OrganizationTerminalCloseError::Unsettled => "unsettled",
+                organization::OrganizationTerminalCloseError::Blocked => "blocked",
             }),
             "sessionsTerminal": failures.sessions_terminal().map(|error| match error {
                 sessions_module::SessionTerminalCloseError::Join => "join",

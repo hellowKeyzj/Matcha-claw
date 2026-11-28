@@ -191,13 +191,16 @@ Evidence: [openclaw-routes.ts](../../runtime-host/api/routes/openclaw-routes.ts#
 
 Evidence: [route-boundary.ts](../../electron/api/route-boundary.ts#L172-L173)、[toolchain.ts](../../electron/api/routes/toolchain.ts#L8-L88)、[security-routes.ts](../../runtime-host/api/routes/security-routes.ts#L16-L20)、[file-routes.ts](../../runtime-host/api/routes/file-routes.ts#L18-L38)。
 
-### Cron 列表与写入回执
+### Cron 列表、写入回执、手动触发与历史
 
-`GET /api/cron/jobs` 按 runtime-instance 读原生目录，隐藏停用的系统任务，不排除暂停的普通任务或当前表单不能编辑的任务。列表与 `/api/cron/results` 的写入回执共用任务投影；回执按本次 Call 和原生 job ID 领取，不套用列表的可见性规则。
+`GET /api/cron/jobs` 按 runtime-instance 读原生目录，隐藏停用的系统任务，不排除暂停的普通任务或当前表单不能编辑的任务。Cron owner 只投影一次，HTTP 返回与 CallLog 的状态、条数以同一结果为准。列表与 `/api/cron/results` 的写入回执共用任务投影；回执按本次 Call 和原生 job ID 领取，不套用列表的可见性规则。
+
+Matcha 原生定义缺少公共任务必需的名称或创建／更新时间时不纳入产品列表，不补造元数据；已纳入的任务无法通过公共投影时，返回既有 502，而不是成功返回缺行列表。旧原生 cron 表达式保留原文和 UTC，并置 `formReadOnly`；OpenClaw 列表语义不变。
 
 - `agentId` 是显式配置，可省略；`effectiveAgentId` 是 OpenClaw 读列表时解析的执行 Agent，只读，不保证出现在写入回执。`sessionBound`、`formReadOnly` 仅为展示与表单提示，不改变原生权限。
 - `message` 只投影 Agent 指令或系统事件文本。`on-exit`、`stream` 只投影计划类型；`default` 表示未显式配置投递，`webhook` 只投影模式，`announce` 只投影实际提供的路由字段。不公开会话 key、命令、执行权限或 webhook URL。
-- 编辑只提交改动字段。未改计划不写 `schedule`，保留原生错峰；替换计划时由 OpenClaw 按新计划确定错峰。OpenClaw 列表提供 `configRevision` 时，编辑以 `input.expectedConfigRevision` 原样提交；版本冲突由原生拒绝，不重放。暂停或恢复仍只写 `enabled`。
+- 编辑只提交改动字段。未改计划不写 `schedule`，保留原生错峰；替换计划时由 OpenClaw 按新计划确定错峰。列表提供 `configRevision` 时，编辑以 `input.expectedConfigRevision` 提交，版本冲突不重放。暂停或恢复仍只写 `enabled`。
+- Matcha 更新／删除先核对原生快照的计划 ID 与 revision，再凭该版本单次写入；坏快照不发送写入。更新合并未修改字段，同种计划编辑保留原生 `recurring`。创建／更新的回执缺原生 revision 或与请求的启停值不符时，保持本次结果未知，不以列表回读代替确认；原生明确报告上一次配置提交未决而拒绝本次写入时，按不可用处理。
 
 列表及 create/update/toggle 的 `CronJob` 使用 `model?: string`：有覆盖时返回非空字符串，无覆盖时省略字段，不返回 `null`，也不填入解析后的默认模型。
 
@@ -210,7 +213,11 @@ create/update 的 capability envelope `input.model` 使用 `model?: string | nul
 
 Renderer store 的 create 白名单保留 `model`，update 沿现有输入透传；JSON 序列化省略 `undefined`、保留 `null`。Electron 只校验和转发公开 DTO，不解析默认模型；OpenClaw 仍是 Cron 原生事实与模型执行策略的 owner。
 
-Evidence: [Cron types](../../src/types/cron.ts)、[Cron store](../../src/plugins/tasks/stores/cron.ts)、[Cron route](../../electron/api/routes/cron.ts)、[Cron transport](../../electron/main/runtime-host-delivery/transport/cron.ts)。
+`cron.trigger` 保持原同步接单结果，不改为配置写入的 strict 202。两端均须先取得 CallLog 并完成 accepted/running 持久记录才提交原生调用；审计或 owner 准入失败使用既有 503。命令入队后的回执丢失按既有 409 结果未知处理，不自动重发。Matcha 仅从同计划的原生手动回执确认接单，核对回执 UUID、`dueAtMs`、submitted 对应的 Run／Session 身份及状态；只有形状完整的 rejected 才确认拒绝。未发送为 unavailable，交付不明或不能确认接单的响应为 outcome-unknown。Accepted 和 CallLog succeeded 只确认接单；终态只更新同一 Call 的 `executionStatus`，不改变接单的 status、结束时间或回执。HTTP 等待结束、停止观察或接单后审计失败不撤销已提交 Run。`openclaw.cron.execution` 仅用于 OpenClaw；Matcha 任务列表仍由原生回执触发同实例回读。
+
+`GET /api/cron/session-history` 以显式 runtime-instance scope 和 Cron session key 读取，省略 scope 延续 OpenClaw。Matcha 的 `:run:<sessionId>` 后缀匹配原生回执的 session ID，不是 run ID。按最近 `limit` 条原生回执筛选，合并同一会话时以最新可读回执定位，再按由旧到新投影每个会话的原生尾部条目，最多返回 `limit` 条可见文本（1–200，默认 200）。该窗口可能不含旧回执或足量可见文本，且不是某次 Run 的独立 transcript。非法读回包／本地读取超时分别使用既有 502／504；合法身份不匹配仍是 422。Host 放弃历史读取后不继续发起剩余读取，按既有失败结果结算 CallLog；不取消原生执行。
+
+Evidence: [Cron types](../../src/types/cron.ts)、[Cron store](../../src/plugins/tasks/stores/cron.ts)、[Cron route](../../electron/api/routes/cron.ts)、[Cron transport](../../electron/main/runtime-host-delivery/transport/cron.ts)、[Matcha history](../../runtime-host/integrations/matcha-agent/src/cron/history.rs)、[Matcha 接单](../../runtime-host/integrations/matcha-agent/src/cron/mod.rs)、[CronHandle](../../runtime-host/modules/cron/src/api.rs)、[Cron owner](../../runtime-host/modules/cron/src/owner/actor.rs)。
 
 ## F. external connector and Remote Fleet
 

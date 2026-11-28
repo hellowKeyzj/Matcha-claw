@@ -67,18 +67,21 @@ impl WorkspaceOps for MatchaRuntimeDriver {
                 return Err(WorkspaceMediaFailure::InvalidReference);
             }
             let client = self.native_client();
-            let record = selection(&client, session_key).await?;
-            let agent_id = &record.agent_id;
-            let session_id = record.session_id.as_str();
             let bytes = if historical {
-                media::historical(&client, agent_id, session_id, reference, 50 * 1024 * 1024)
+                media::historical(&client, session_key, reference, 50 * 1024 * 1024)
                     .await?
                     .0
             } else {
+                let record = selection(&client, session_key).await?;
                 client
-                    .take_media(agent_id, session_id, reference)
+                    .take_media(
+                        &record.agent_id,
+                        record.session_id.as_str(),
+                        reference,
+                        workspace_module::media::MAX_STAGED_MEDIA_BYTES,
+                    )
                     .await
-                    .map_err(media::failure)?
+                    .map_err(media::effect_failure)?
             };
             Ok(ResolvedWorkspaceMedia::new(bytes))
         })
@@ -102,10 +105,7 @@ impl WorkspaceOps for MatchaRuntimeDriver {
                 return Err(WorkspaceMediaFailure::InvalidReference);
             }
             let client = self.native_client();
-            let record = selection(&client, session_key).await?;
-            let agent_id = &record.agent_id;
-            let session_id = record.session_id.as_str();
-            media::historical_thumbnail(&client, agent_id, session_id, reference).await
+            media::historical_thumbnail(&client, session_key, reference).await
         })
     }
 

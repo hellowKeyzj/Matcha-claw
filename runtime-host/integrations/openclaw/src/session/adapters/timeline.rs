@@ -1134,7 +1134,7 @@ fn transcript_content(
             crate::session::window::MessageContent::Text { text } => {
                 Some(match message.large_text() {
                     Some(full) => SessionContent::LargeText { text: full.text.clone(), content_ref: full.content_ref.clone(),
-                        total_bytes: full.total_bytes, loaded_bytes: full.loaded_bytes },
+                        total_bytes: full.total_bytes, loaded_bytes: full.loaded_bytes, thinking: false },
                     None => SessionContent::Text { text: text.clone() },
                 })
             }

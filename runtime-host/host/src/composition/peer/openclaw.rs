@@ -185,6 +185,10 @@ impl StartupEffects for OpenClawStartupEffects<'_> {
     }
 
     async fn ready(&self) -> Result<(), runtime_directory::RuntimeStartFailure> {
+        self.security
+            .settle_pending_policy_after_ready()
+            .await
+            .map_err(|_| runtime_directory::RuntimeStartFailure::CompletionFailed)?;
         finish_ready(
             self.driver,
             self.startup_diagnostics,

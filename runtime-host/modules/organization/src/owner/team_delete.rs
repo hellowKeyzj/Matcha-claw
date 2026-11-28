@@ -121,7 +121,7 @@ impl TeamDeletion {
             let mut pending_settlement = false;
             for run_id in run_ids {
                 let requires_native_delete = store.facts().run(&run_id)
-                    .is_some_and(|run| run.runtime().is_some() || run.workspace().is_some());
+                    .is_some_and(crate::GraphRunFacts::has_run_resources);
                 if !requires_native_delete && store.facts().materialization(&team_id).is_some_and(|receipt| {
                     receipt.roles().any(|role| is_matcha(role.endpoint()))
                 }) {
@@ -322,10 +322,7 @@ impl TeamDeletion {
         team_id: &TeamId,
         cancellation: CancellationToken,
     ) -> Result<bool, StoreFault> {
-        if self.has_pending_settlements() || !store.facts().runs().filter(|run| run.team() == team_id)
-            .all(|run| run.runtime().is_none()
-                && matches!(run.lifecycle().state(), GraphRunLifecycleState::Tombstoned { .. }))
-        {
+        if self.has_pending_settlements() || !store.facts().team_runs_retired(team_id) {
             return Ok(false);
         }
         let cancellation = cancellation.child_token();
@@ -355,16 +352,30 @@ impl TeamDeletion {
         team_id: &TeamId,
         settled: Result<TeamDeleteOutcome, StoreFault>,
     ) -> BoxFuture<'static, ()> {
+        let committed_unknown = matches!(settled,
+            Err(StoreFault::CommitOutcomeUnknown(_) | StoreFault::RecoveryRequired));
+        let settled = if committed_unknown {
+            Ok(TeamDeleteOutcome::OutcomeUnknown)
+        } else {
+            settled
+        };
         let has_pending = self.has_pending_settlements();
+        let settled_deleted = matches!(settled, Ok(TeamDeleteOutcome::Deleted));
         for pending in &mut self.replies {
-            if matches!(settled, Ok(TeamDeleteOutcome::OutcomeUnknown)
-                | Err(StoreFault::CommitOutcomeUnknown(_) | StoreFault::RecoveryRequired))
+            if committed_unknown
+                || (matches!(settled, Ok(TeamDeleteOutcome::OutcomeUnknown))
+                    && pending.outcome.is_ok())
+                || (settled_deleted
+                    && matches!(pending.outcome, Err(StoreFault::CommitOutcomeUnknown(_) | StoreFault::RecoveryRequired)))
                 || (matches!(pending.outcome, Ok(TeamDeleteOutcome::Deleted))
                     && !matches!(settled, Ok(TeamDeleteOutcome::Deleted)))
             {
                 pending.outcome = settled.clone();
             }
-            if !has_pending && matches!(pending.outcome, Ok(TeamDeleteOutcome::Deleted)) {
+            if !has_pending && (matches!(pending.outcome, Ok(TeamDeleteOutcome::Deleted))
+                || (settled_deleted
+                    && matches!(pending.outcome, Ok(TeamDeleteOutcome::OutcomeUnknown))))
+            {
                 pending.outcome = Ok(cleanup_outcome(
                     store.expect("pending team deletion has an opened store"), team_id,
                 ));
@@ -432,10 +443,9 @@ fn complete_unconfirmed_run(
 }
 
 fn cleanup_outcome(store: &OrganizationStore, team_id: &TeamId) -> TeamDeleteOutcome {
-    if !store.facts().runs().filter(|run| run.team() == team_id).all(|run| {
-        run.runtime().is_none()
-            && matches!(run.lifecycle().state(), GraphRunLifecycleState::Tombstoned { .. })
-    }) {
+    if store.facts().team(team_id).is_some_and(|team| !team.tombstoned())
+        || !store.facts().team_runs_retired(team_id)
+    {
         return TeamDeleteOutcome::OutcomeUnknown;
     }
     if store.facts().materialization_lifecycles()
@@ -509,7 +519,11 @@ pub(super) fn handle(
                 ) {
                     Ok(organization::GraphRunPurgeOutcome::Purged | organization::GraphRunPurgeOutcome::Replayed) => {
                         lane.team_delete.start_removal_if_ready(store, &shared, &team_id, cancellation)
-                            .map(|_| TeamDeleteOutcome::Deleted)
+                            .map(|removal_started| if removal_started {
+                                TeamDeleteOutcome::OutcomeUnknown
+                            } else {
+                                cleanup_outcome(store, &team_id)
+                            })
                     }
                     Ok(_) => Ok(TeamDeleteOutcome::OutcomeUnknown),
                     Err(error) => Err(error),
@@ -527,7 +541,11 @@ pub(super) fn handle(
                     store, &lane.team_run, &team_id, run_id, &idempotency_key, outcome, observed_at,
                 ) {
                     Ok(true) => lane.team_delete.start_removal_if_ready(store, &shared, &team_id, cancellation)
-                        .map(|_| TeamDeleteOutcome::Deleted),
+                        .map(|removal_started| if removal_started {
+                            TeamDeleteOutcome::OutcomeUnknown
+                        } else {
+                            cleanup_outcome(store, &team_id)
+                        }),
                     Ok(false) => Ok(TeamDeleteOutcome::OutcomeUnknown),
                     Err(error) => Err(error),
                 },

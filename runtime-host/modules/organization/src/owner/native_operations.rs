@@ -48,7 +48,7 @@ impl InitialReply {
 
 enum Operation {
     Role { key: String, binding: RoleSessionReceipt, readback: bool, reply: RoleReply },
-    Initial { initial: Initial, current: Option<(String, RoleSessionReceipt, bool)> },
+    Initial { initial: Initial, current: (String, RoleSessionReceipt, bool) },
     Cancel { run: GraphRunId, key: String, at: u64, reply: crate::call::CallReply<Result<BeginCancellationOutcome, StoreFault>> },
     TaskCancel { identity: crate::task_execution::TaskExecutionIdentity, key: String, at: u64, reply: crate::call::CallReply<crate::task_execution::TaskExecutionReceipt> },
     Delete { run: GraphRunId, key: String, at: u64, reply: crate::call::CallReply<Result<crate::GraphRunPurgeOutcome, StoreFault>> },
@@ -68,7 +68,6 @@ impl Operation {
 
 enum NativeResult {
     Role(RoleSessionCreationOutcome),
-    Receipt(RuntimeReceiptOutcome, Option<TeamCreationFailure>),
     Abort(RoleAbortOutcome),
     Delete(NativeDeletionEvidence),
 }
@@ -163,8 +162,7 @@ impl NativeOperations {
         self.creating = matches!(work.operation, Operation::Role { .. } | Operation::Initial { .. });
         self.bindings = match &work.operation {
             Operation::Role { binding, .. } => vec![binding.clone()],
-            Operation::Initial { current: Some((_, binding, _)), .. } => vec![binding.clone()],
-            Operation::Initial { initial, current: None } => initial.receipt.bindings().to_vec(),
+            Operation::Initial { current: (_, binding, _), .. } => vec![binding.clone()],
             _ => Vec::new(),
         };
         let Work { operation, effect, slot, cancellation } = work;
@@ -304,8 +302,13 @@ fn prepare(shared: OrganizationShared, lane: &mut OrganizationRunLane, command: 
                         .map_err(|(_, failure)| (TeamRuntimeStatus::Rejected, failure))?;
                     let created = lane.team_run.create(store, run, idempotency_key.as_str())
                         .map_err(|error| (TeamRuntimeStatus::Unavailable, creation_store_failure(TeamCreationStage::InitializingSessions, &error)))?;
-                    if matches!(created, CreateGraphRunOutcome::ConflictingIdempotency) {
-                        return Err((TeamRuntimeStatus::Unavailable, TeamCreationFailure::new(TeamCreationStage::InitializingSessions, TeamCreationFailureReason::StoreConflict)));
+                    let conflict = match created {
+                        CreateGraphRunOutcome::ExistingRun => Some(TeamRuntimeStatus::Rejected),
+                        CreateGraphRunOutcome::ConflictingIdempotency => Some(TeamRuntimeStatus::Unavailable),
+                        _ => None,
+                    };
+                    if let Some(status) = conflict {
+                        return Err((status, TeamCreationFailure::new(TeamCreationStage::InitializingSessions, TeamCreationFailureReason::StoreConflict)));
                     }
                     let receipt = prepare_runtime_receipt(store, &team_id, &run_id).map_err(|(outcome, failure)| (status(outcome), failure))?;
                     Ok((created, receipt))
@@ -464,47 +467,22 @@ async fn prepare_initial(shared: &OrganizationShared, store: &mut crate::Organiz
             return None;
         }
     };
-    if (workspace.is_some() || matches!(reply, InitialReply::Task(..)))
-        && store.facts().run(receipt.team_run()).and_then(|run| run.runtime()) == Some(&receipt)
-    {
+    if store.facts().run(receipt.team_run()).and_then(|run| run.runtime()) == Some(&receipt) {
         finish_initial(store, Initial { receipt, pending: VecDeque::new(), reply }, RuntimeReceiptOutcome::Installed, None).await;
         return None;
     }
-    if workspace.is_none() && !matches!(reply, InitialReply::Task(..)) {
-        let groups = super::run_delete::group_role_sessions(receipt.bindings().to_vec()).into_iter().collect();
-        let run_id = receipt.team_run().clone();
-        let initial = Initial { receipt, pending: VecDeque::new(), reply };
-        let shared = shared.clone();
-        let native_cancellation = cancellation.clone();
-        return Some(Work { operation: Operation::Initial { initial, current: None }, slot: native_slot, cancellation,
-            effect: NativeEffect::Await(boxed(move || async move {
-                let outcomes = foundation::pipeline::map_concurrent(4, groups, |(endpoint, bindings)| {
-                    let runtime = shared.team_runtime_for_endpoint(&endpoint);
-                    let receipt = RunRuntimeReceipt::try_new(run_id.clone(), bindings)
-                        .expect("endpoint subset of a valid run receipt");
-                    let cancellation = native_cancellation.clone();
-                    async move {
-                        Ok::<_, foundation::pipeline::PipelineError>(match runtime {
-                            Some(runtime) => runtime.confirm_team_run_receipt_cancellable(receipt, None, cancellation).await,
-                            None => (RuntimeReceiptOutcome::OutcomeUnknown, Some(TeamCreationFailure::new(
-                                TeamCreationStage::InitializingSessions, TeamCreationFailureReason::Unavailable,
-                            ))),
-                        })
-                    }
-                }).await;
-                let Ok(outcomes) = outcomes else { return NativeResult::Receipt(RuntimeReceiptOutcome::OutcomeUnknown, None); };
-                let mut result = (RuntimeReceiptOutcome::Installed, None);
-                for outcome in outcomes {
-                    if outcome.0 != RuntimeReceiptOutcome::Installed
-                        && (result.0 == RuntimeReceiptOutcome::Installed || outcome.0 == RuntimeReceiptOutcome::OutcomeUnknown)
-                    {
-                        result = outcome;
-                    }
-                }
-                NativeResult::Receipt(result.0, result.1)
-            })) });
+    if workspace.is_none() && !matches!(reply, InitialReply::Task(..))
+        && let Err(error) = store.seed_initial_role_session_intents(&receipt)
+    {
+        finish_initial(store, Initial { receipt, pending: VecDeque::new(), reply }, RuntimeReceiptOutcome::OutcomeUnknown,
+            Some(creation_store_failure(TeamCreationStage::InitializingSessions, &error))).await;
+        return None;
     }
-    let pending = store.facts().run(receipt.team_run()).map(|run| run.role_session_intents().keys().cloned().collect()).unwrap_or_default();
+    let pending = store.facts().run(receipt.team_run()).map(|run| {
+        run.role_session_intents().iter()
+            .filter(|(_, intent)| intent.phase != crate::store::RoleSessionPhase::Confirmed)
+            .map(|(key, _)| key.clone()).collect()
+    }).unwrap_or_default();
     next_initial(shared, store, Initial { receipt, pending, reply }, native_slot, cancellation).await
 }
 
@@ -519,7 +497,7 @@ async fn next_initial(shared: &OrganizationShared, store: &mut crate::Organizati
         match super::role_session::prepare(store, shared, key, intent, cancellation.clone()) {
             Ok(Some(prepared)) => {
                 let (key, binding, readback, native) = prepared.into_parts();
-                return Some(Work { operation: Operation::Initial { initial, current: Some((key, binding, readback)) }, slot: native_slot, cancellation,
+                return Some(Work { operation: Operation::Initial { initial, current: (key, binding, readback) }, slot: native_slot, cancellation,
                     effect: NativeEffect::Await(boxed(move || async move { NativeResult::Role(native.await) })) });
             }
             Ok(None) => {}
@@ -587,12 +565,11 @@ async fn complete(shared: &OrganizationShared, lane_key: OrganizationLaneKey, la
             "cancelled": error.is_cancelled(),
         }));
         match &operation {
-            Operation::Role { .. } | Operation::Initial { current: Some(_), .. } => NativeResult::Role(RoleSessionCreationOutcome {
+            Operation::Role { .. } | Operation::Initial { .. } => NativeResult::Role(RoleSessionCreationOutcome {
                 outcome: RuntimeReceiptOutcome::OutcomeUnknown,
                 failure: None,
                 submission: crate::RoleSessionSubmission::Unknown,
             }),
-            Operation::Initial { current: None, .. } => NativeResult::Receipt(RuntimeReceiptOutcome::OutcomeUnknown, None),
             Operation::Cancel { .. } | Operation::TaskCancel { .. } => NativeResult::Abort(RoleAbortOutcome::OutcomeUnknown),
             Operation::Delete { .. } => NativeResult::Delete(NativeDeletionEvidence::OutcomeUnknown),
         }
@@ -621,23 +598,17 @@ fn settle<'a>(
             let _ = reply.send(outcome.map(|()| binding)).await;
             None
         }),
-        (Operation::Initial { initial, current }, result) => boxed(move || async move {
+        (Operation::Initial { initial, current: (key, binding, readback) }, NativeResult::Role(result)) => boxed(move || async move {
             match shared.open_store(&mut lane.store) {
                 Ok(store) => {
-                    let (outcome, failure) = match (current, result) {
-                        (Some((key, binding, readback)), NativeResult::Role(result)) => {
-                            let (outcome, failure) = super::role_session::settle(store, &key, &binding, readback, result);
-                            (outcome.map_or_else(role_outcome, |_| RuntimeReceiptOutcome::Installed), failure)
+                    let (outcome, failure) = super::role_session::settle(store, &key, &binding, readback, result);
+                    match outcome {
+                        Err(error) if !matches!(initial.reply, InitialReply::Recovery(..)) => {
+                            finish_initial(store, initial, role_outcome(error), failure).await;
+                            None
                         }
-                        (None, NativeResult::Receipt(outcome, failure)) => {
-                            finish_initial(store, initial, outcome, failure).await;
-                            return None;
-                        }
-                        _ => unreachable!("initial native result"),
-                    };
-                    if outcome == RuntimeReceiptOutcome::Installed || matches!(initial.reply, InitialReply::Recovery(..)) {
-                        next_initial(shared, store, initial, slot.take().expect("initial operation owns its native slot"), cancellation).await
-                    } else { finish_initial(store, initial, outcome, failure).await; None }
+                        _ => next_initial(shared, store, initial, slot.take().expect("initial operation owns its native slot"), cancellation).await,
+                    }
                 }
                 Err(error) => { initial_store_failure(initial, error, &result).await; None }
             }
@@ -696,10 +667,10 @@ fn role_outcome(error: RoleSessionCreateError) -> RuntimeReceiptOutcome {
     }
 }
 
-fn initial_store_failure(initial: Initial, error: StoreFault, native: &NativeResult) -> OwnedRuntimeFuture<()> {
-    let installed = matches!(native,
-        NativeResult::Role(RoleSessionCreationOutcome { outcome: RuntimeReceiptOutcome::Installed, submission: crate::RoleSessionSubmission::Settled, .. })
-        | NativeResult::Receipt(RuntimeReceiptOutcome::Installed, _));
+fn initial_store_failure(initial: Initial, error: StoreFault, native: &RoleSessionCreationOutcome) -> OwnedRuntimeFuture<()> {
+    let installed = initial.pending.is_empty()
+        && native.outcome == RuntimeReceiptOutcome::Installed
+        && native.submission == crate::RoleSessionSubmission::Settled;
     let failure = creation_store_failure(TeamCreationStage::InitializingSessions, &error);
     match initial.reply {
         InitialReply::Manual(_, reply) => boxed(move || async move {

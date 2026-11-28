@@ -29,6 +29,7 @@ use crate::{
         model::{RunRecord, SessionId, valid_uuid},
         projection::{Streaming, parse_session_key},
         rpc::{self, Failure},
+        runs,
     },
 };
 
@@ -429,12 +430,19 @@ impl Projection {
             });
         }
         if let Some(restoration) = restoration.as_mut() {
-            // Only checkpoint items may already exist in the Host. Replay-local previews
-            // are retired inside candidate state, never accumulated as external evidence.
+            // Only checkpoint items may already exist in the Host. A splice can
+            // reinsert a retained preview with the same identity; that is not retirement.
             for change in &projected.changes {
-                if let SessionChange::ItemsReplaced { old_item_ids, .. } = change {
+                if let SessionChange::ItemsReplaced {
+                    old_item_ids,
+                    items,
+                    ..
+                } = change
+                {
                     for id in old_item_ids {
-                        if restoration.checkpoint_item_ids.remove(id) {
+                        if !items.iter().any(|item| item.item_id() == id)
+                            && restoration.checkpoint_item_ids.remove(id)
+                        {
                             restoration.retired_item_ids.push(id.clone());
                         }
                     }
@@ -455,7 +463,7 @@ impl Projection {
                                 run_id: run.run_id.clone(),
                                 phase: run.status.phase(),
                             },
-                            assistant_texts: candidate.assistant_texts_for_run_id(&run.run_id),
+                            bodies: candidate.terminal_bodies_for_run(&run.run_id),
                         },
                     )
                 })
@@ -573,9 +581,23 @@ impl Projection {
         let mut run_facts = Vec::new();
         let read = async {
             let mut view = super::timeline::read(client, &command, epoch).await?;
-            let runs = super::runtime::runs(client, &native_id, None)
+            let runs = runs::page(client, &native_id, None, cancel)
                 .await
                 .inspect_err(|error| error.trace("sync.runs", Some("runs.list"), &native_id))?;
+            if let Some(run) = &runs.current_run {
+                view.runtime = SessionFact::Incomplete {
+                    facts: events::runtime(
+                        run.status,
+                        (!run.status.terminal()).then(|| run.run_id.clone()),
+                    ),
+                    gaps: vec![MissingFact::PartialRuntime],
+                };
+            }
+            let mut terminal_runs = Vec::new();
+            for run in runs.runs.into_iter().chain(runs.current_run) {
+                terminal_fact(&mut terminal_runs, &run);
+                run.update_timing(&mut view);
+            }
             let approvals = interaction::pending(client, &native_id, "approvals")
                 .await
                 .inspect_err(|error| {
@@ -592,20 +614,6 @@ impl Projection {
                 }
             }
             view.approvals = SessionFact::Complete(approval_views);
-            if let Some(run) = &runs.current_run {
-                view.runtime = SessionFact::Incomplete {
-                    facts: events::runtime(
-                        run.status,
-                        (!run.status.terminal()).then(|| run.run_id.clone()),
-                    ),
-                    gaps: vec![MissingFact::PartialRuntime],
-                };
-            }
-            let mut terminal_runs = Vec::new();
-            for run in runs.runs.iter().chain(runs.current_run.iter()) {
-                terminal_fact(&mut terminal_runs, run);
-                run.update_timing(&mut view.run_timings);
-            }
             Ok::<_, Failure>((view, runs.latest_seq, terminal_runs))
         };
         tokio::pin!(read);
@@ -628,7 +636,7 @@ impl Projection {
             if seq > run_cut {
                 reconcile_run(&mut view.runtime, &run);
                 terminal_fact(&mut terminal_runs, &run);
-                run.update_timing(&mut view.run_timings);
+                run.update_timing(&mut view);
             }
         }
         while self.cursor < run_cut {
@@ -933,12 +941,17 @@ async fn run(
         let _ = first.reply.send(Err(error.operation));
         return projection;
     }
-    let subscribed = tokio::select! {
-        _ = cancel.cancelled() => return projection,
-        result = client.subscribe(projection.native_id.as_str(), projection.cursor) => result,
-    };
+    // Wait for the cancelled open to settle before returning this checkpoint.
+    let subscribed = client
+        .subscribe_cancellable(projection.native_id.as_str(), projection.cursor, &cancel)
+        .await;
     let mut subscription = match subscribed {
+        Ok(subscription) if cancel.is_cancelled() => {
+            let _ = subscription.close().await;
+            return projection;
+        }
         Ok(subscription) => subscription,
+        Err(_) if cancel.is_cancelled() => return projection,
         Err(error) => {
             projection.trace_failure(
                 "subscription.open",

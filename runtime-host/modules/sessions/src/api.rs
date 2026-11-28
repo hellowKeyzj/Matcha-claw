@@ -185,7 +185,7 @@ impl SessionHandle {
     ) -> Result<SessionIngestOutcome, ()> {
         match ingress {
             SessionIngress::Event(event) => self.ingest_event_inner(producer, identity, event).await,
-            SessionIngress::RestoredTerminal { binding, terminal, assistant_texts } => {
+            SessionIngress::RestoredTerminal { binding, terminal, bodies } => {
                 let generation = binding.generation();
                 if binding.identity() != &identity
                     || binding.source_epoch().is_none()
@@ -197,12 +197,11 @@ impl SessionHandle {
                     || terminal.run_id.len() > crate::state::MAX_ID_BYTES
                     || terminal.run_id.trim() != terminal.run_id
                     || terminal.run_id.chars().any(char::is_control)
-                    || assistant_texts.len() > crate::state::MAX_ITEMS
-                    || assistant_texts.iter().any(|text| text.len() > crate::state::MAX_TEXT_BYTES || text.contains('\0'))
+                    || !bodies.valid_for_run(&terminal.run_id)
                 {
                     return Ok(SessionIngestOutcome::Rejected { reason: "Invalid restored terminal".to_owned() });
                 }
-                let mut terminals = vec![(terminal, crate::state::TerminalBodies::Complete(assistant_texts))];
+                let mut terminals = vec![(terminal, bodies)];
                 let mut permit = None;
                 let accepted = loop {
                     let count = match self.request_command_inner(producer.inherited(), |reply| SessionCommand::SyncTerminals {

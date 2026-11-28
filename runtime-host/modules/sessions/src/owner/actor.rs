@@ -399,17 +399,9 @@ impl SessionShared {
         })
     }
 
-    pub(super) async fn handle_read_run(
-        &self,
-        command: crate::execution::SessionRunReadCommand,
-    ) -> crate::execution::SessionRunReadOutcome {
-        self.read_run(command, false).await
-    }
-
     pub(super) async fn read_run(
         &self,
         mut command: crate::execution::SessionRunReadCommand,
-        complete_terminal_body: bool,
     ) -> crate::execution::SessionRunReadOutcome {
         use crate::execution::{SessionRunReadOutcome, SessionRunSelector};
         if !command.valid() { return SessionRunReadOutcome::Rejected; }
@@ -440,10 +432,9 @@ impl SessionShared {
             if !exact || !valid_id(&record.run_id) || !valid_id(&record.message_id)
                 || record.request_id.as_deref().is_some_and(|id| !valid_id(id) || id.len() > 256)
                 || record.assistant_texts.len() > crate::state::MAX_ITEMS
-                || record.assistant_texts.iter().any(|text| text.contains('\0')
-                    || (!complete_terminal_body && text.len() > crate::state::MAX_TEXT_BYTES))
-                || (complete_terminal_body && record.assistant_texts.iter().map(String::len).sum::<usize>()
-                    > crate::state::MAX_ITEMS * crate::state::MAX_TEXT_BYTES)
+                || record.assistant_texts.iter().any(|text| text.contains('\0'))
+                || record.assistant_texts.iter().map(String::len).sum::<usize>()
+                    > crate::state::MAX_ITEMS * crate::state::MAX_TEXT_BYTES
             { return SessionRunReadOutcome::Unknown; }
         }
         outcome
@@ -533,7 +524,15 @@ impl SessionShared {
         let Some(ops) = driver.session_ops() else {
             return ContentOutcome::unavailable(timeline::UnavailableReason::SessionOpsUnavailable);
         };
-        ops.load_session_content(command).await
+        let offset = command.offset();
+        let limit = command.limit();
+        let content_ref = command.content_ref().to_owned();
+        match ops.load_session_content(command).await {
+            ContentOutcome::Complete(chunk) if !chunk.matches_request(&content_ref, offset, limit) => {
+                ContentOutcome::unavailable(timeline::UnavailableReason::RuntimeUnknown)
+            }
+            outcome => outcome,
+        }
     }
 
     async fn handle_session_catalog(
@@ -2041,7 +2040,7 @@ impl SessionLane {
                 crate::call::reply(call.as_ref(), reply, outcome).await;
             }
             SessionQuery::Observe { command, reply } => self.observe(shared, command, reply, call).await,
-            SessionQuery::Timeline { command, reply } => {
+            SessionQuery::Timeline { command, mut reply } => {
                 let command = match self.bind_matcha_timeline_command(shared, command).await {
                     Ok(command) => command,
                     Err(outcome) => { crate::call::reply(call.as_ref(), reply, outcome).await; return; }
@@ -2053,16 +2052,26 @@ impl SessionLane {
                     let shared = shared.clone();
                     // Pagination is a read, never a replacement for the latest running state.
                     let identity = command.identity().clone();
-                    let committed = self.state.as_ref().map(SessionState::view);
+                    let watermark = |state: &SessionState| (state.epoch(), state.seq(), state.cursor());
+                    let committed = self.state.as_ref().map(watermark);
                     let (task, _) = foundation::execution::OwnedTask::spawn(move |cancel| async move {
-                        let mut outcome = tokio::select! { _ = cancel.cancelled() => return, outcome = shared.handle_timeline(command) => outcome };
-                        if let timeline::Outcome::Complete(view) | timeline::Outcome::Incomplete(view) = &mut outcome {
-                            let snapshot = shared.snapshot.load();
-                            if let Some(watermark) = snapshot.states.get(&session_identity_lane_key(&identity)).map(SessionState::view).or(committed) {
-                                view.epoch = watermark.epoch; view.seq = watermark.seq; view.cursor = watermark.cursor;
+                        let read = async {
+                            let mut outcome = shared.handle_timeline(command).await;
+                            if let timeline::Outcome::Complete(view) | timeline::Outcome::Incomplete(view) = &mut outcome {
+                                let snapshot = shared.snapshot.load();
+                                if let Some(current) = snapshot.states.get(&session_identity_lane_key(&identity)).map(watermark).or(committed) {
+                                    (view.epoch, view.seq, view.cursor) = current;
+                                }
                             }
-                        }
-                        session_ownership::enrich_timeline(shared.ownership_reader.as_ref(), &mut outcome).await;
+                            session_ownership::enrich_timeline(shared.ownership_reader.as_ref(), &mut outcome).await;
+                            outcome
+                        };
+                        let outcome = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return,
+                            _ = reply.closed() => timeline::Outcome::unavailable(timeline::UnavailableReason::RuntimeUnavailable),
+                            outcome = read => outcome,
+                        };
                         crate::call::reply(call.as_ref(), reply, outcome).await;
                     });
                     let mut tasks = shared_for_tasks.read_tasks.lock().expect("session read tasks lock");
@@ -2070,19 +2079,31 @@ impl SessionLane {
                     tasks.push(Arc::new(Mutex::new(task)));
                 }
             }
-            SessionQuery::Content { command, reply } => {
+            SessionQuery::Content { command, mut reply } => {
                 let outcome = match self.bind_matcha_content_command(shared, command).await {
-                    Ok(command) => shared.handle_content(command).await,
+                    Ok(command) => tokio::select! {
+                        biased;
+                        _ = reply.closed() => ContentOutcome::unavailable(timeline::UnavailableReason::RuntimeUnavailable),
+                        outcome = shared.handle_content(command) => outcome,
+                    },
                     Err(outcome) => outcome,
                 };
                 crate::call::reply(call.as_ref(), reply, outcome).await;
             }
-            SessionQuery::History { command, reply } => {
-                let outcome = shared.handle_session_history(command).await;
+            SessionQuery::History { command, mut reply } => {
+                let outcome = tokio::select! {
+                    biased;
+                    _ = reply.closed() => SessionHistoryOutcome::Failed(SessionHistoryFailure::Unavailable),
+                    outcome = shared.handle_session_history(command) => outcome,
+                };
                 crate::call::reply(call.as_ref(), reply, outcome).await;
             }
-            SessionQuery::Catalog { command, reply } => {
-                let outcome = shared.handle_session_catalog(command).await;
+            SessionQuery::Catalog { command, mut reply } => {
+                let outcome = tokio::select! {
+                    biased;
+                    _ = reply.closed() => SessionCatalogOutcome::Unavailable,
+                    outcome = shared.handle_session_catalog(command) => outcome,
+                };
                 crate::call::reply(call.as_ref(), reply, outcome).await;
             }
             query @ (SessionQuery::ReadRun { .. } | SessionQuery::ExecutionResult { .. } | SessionQuery::Abort { .. } | SessionQuery::Thinking { .. } | SessionQuery::Audited { .. } | SessionQuery::Producing { .. }) => query.send_unavailable(),
@@ -2174,12 +2195,20 @@ impl OwnerSpec for SessionOwner {
             SessionQuery::GetSession { session_key, reply } => {
                 crate::call::reply(call.as_ref(), reply, shared.get_session_view(&session_key).await).await;
             }
-            SessionQuery::ReadRun { command, reply } => {
-                let outcome = shared.handle_read_run(command).await;
+            SessionQuery::ReadRun { command, mut reply } => {
+                let outcome = tokio::select! {
+                    biased;
+                    _ = reply.closed() => crate::execution::SessionRunReadOutcome::Unavailable,
+                    outcome = shared.read_run(command) => outcome,
+                };
                 crate::call::reply(call.as_ref(), reply, outcome).await;
             }
-            SessionQuery::ExecutionResult { command, reply } => {
-                let outcome = shared.handle_execution_result(command).await;
+            SessionQuery::ExecutionResult { command, mut reply } => {
+                let outcome = tokio::select! {
+                    biased;
+                    _ = reply.closed() => None,
+                    outcome = shared.handle_execution_result(command) => outcome,
+                };
                 crate::call::reply(call.as_ref(), reply, outcome).await;
             }
             SessionQuery::Abort { command, reply } => {

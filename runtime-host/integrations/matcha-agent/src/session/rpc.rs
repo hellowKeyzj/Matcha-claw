@@ -8,6 +8,7 @@ pub enum Failure {
     Native(Error),
     InvalidInput,
     InvalidReadback,
+    HistoryChanged(Option<Error>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,6 +24,7 @@ impl Failure {
         match self {
             Self::InvalidInput => FailureKind::Rejected,
             Self::InvalidReadback => FailureKind::Unknown,
+            Self::HistoryChanged(_) => FailureKind::Unavailable,
             Self::Native(error) => {
                 if error.is_cancelled() && error.delivery() == Delivery::NotSent {
                     return FailureKind::Cancelled;
@@ -40,32 +42,26 @@ impl Failure {
             }
         }
     }
-    pub fn code(&self) -> Option<i64> {
+    fn native(&self) -> Option<&Error> {
         match self {
-            Self::Native(error) => error.code(),
+            Self::Native(error) | Self::HistoryChanged(Some(error)) => Some(error),
             _ => None,
         }
+    }
+    pub fn code(&self) -> Option<i64> {
+        self.native().and_then(Error::code)
     }
     pub fn native_kind(&self) -> Option<&str> {
-        match self {
-            Self::Native(error) => Some(error.kind()),
-            _ => None,
-        }
+        self.native().map(Error::kind)
     }
     pub fn delivery(&self) -> Option<Delivery> {
-        match self {
-            Self::Native(error) => Some(error.delivery()),
-            _ => None,
-        }
+        self.native().map(Error::delivery)
     }
     pub fn is_not_found(&self) -> bool {
         self.code() == Some(-32001)
     }
     pub fn data(&self) -> Option<&Value> {
-        match self {
-            Self::Native(error) => error.data(),
-            _ => None,
-        }
+        self.native().and_then(Error::data)
     }
     pub(crate) fn trace_summary(&self) -> Value {
         json!({
@@ -73,6 +69,7 @@ impl Failure {
                 Self::Native(_) => "native",
                 Self::InvalidInput => "invalidInput",
                 Self::InvalidReadback => "invalidReadback",
+                Self::HistoryChanged(_) => "historyChanged",
             },
             "outcome": match self.kind() {
                 FailureKind::Rejected => "rejected",
@@ -135,10 +132,7 @@ impl std::fmt::Display for Failure {
 }
 impl std::error::Error for Failure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Native(error) => Some(error),
-            _ => None,
-        }
+        self.native().map(|error| error as &dyn std::error::Error)
     }
 }
 
@@ -193,7 +187,7 @@ pub async fn get(
     id: &str,
     agent: Option<&str>,
 ) -> Result<super::model::SessionRecord, Failure> {
-    if !super::model::valid_uuid(id) {
+    if !super::model::SessionId::is_valid(id) {
         return Err(Failure::InvalidInput);
     }
     let record: super::model::SessionRecord = decode(

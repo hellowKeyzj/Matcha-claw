@@ -13,7 +13,7 @@ use serde_json::Value;
 use uuid::Uuid;
 use zeroize::Zeroize;
 
-use crate::client::{Client, Delivery, IabConnection};
+use crate::client::{Client, Delivery, IabConnection, IabPeer};
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -35,8 +35,8 @@ impl Drop for Capability {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Acquire {
     capability: Capability,
-    #[serde(deserialize_with = "uuid")]
-    invocation_id: String,
+    #[serde(deserialize_with = "invocation_uuid")]
+    invocation_id: Uuid,
     #[serde(deserialize_with = "uuid")]
     input_message_id: String,
 }
@@ -46,15 +46,15 @@ pub struct Acquire {
 pub struct Wait {
     #[serde(deserialize_with = "uuid")]
     lease_id: String,
-    #[serde(deserialize_with = "uuid")]
-    invocation_id: String,
+    #[serde(deserialize_with = "invocation_uuid")]
+    invocation_id: Uuid,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Release {
-    #[serde(deserialize_with = "uuid")]
-    invocation_id: String,
+    #[serde(deserialize_with = "invocation_uuid")]
+    invocation_id: Uuid,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -69,8 +69,8 @@ pub struct Release {
 pub struct Acquired {
     #[serde(deserialize_with = "uuid")]
     lease_id: String,
-    #[serde(deserialize_with = "uuid")]
-    invocation_id: String,
+    #[serde(deserialize_with = "invocation_uuid")]
+    invocation_id: Uuid,
     agent_id: String,
     #[serde(deserialize_with = "uuid")]
     session_id: String,
@@ -86,10 +86,14 @@ pub struct Acquired {
 pub struct Waited {
     #[serde(deserialize_with = "uuid")]
     lease_id: String,
-    #[serde(deserialize_with = "uuid")]
-    invocation_id: String,
+    #[serde(deserialize_with = "invocation_uuid")]
+    invocation_id: Uuid,
     state: LeaseState,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     reason: Option<RevocationReason>,
 }
 
@@ -113,8 +117,8 @@ enum RevocationReason {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Released {
-    #[serde(deserialize_with = "uuid")]
-    invocation_id: String,
+    #[serde(deserialize_with = "invocation_uuid")]
+    invocation_id: Uuid,
     #[serde(deserialize_with = "nullable_uuid")]
     lease_id: Option<String>,
     released: bool,
@@ -160,20 +164,9 @@ pub struct Leases {
 }
 
 struct Invocation {
-    pinned: Option<Pinned>,
+    peer: Option<IabPeer>,
     lease_id: Option<String>,
     state: InvocationState,
-}
-
-struct Pinned {
-    connection: IabConnection,
-    cleanup: tokio::task::AbortHandle,
-}
-
-impl Drop for Pinned {
-    fn drop(&mut self) {
-        self.cleanup.abort();
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -183,7 +176,6 @@ enum InvocationState {
     Releasing,
     Released,
     Cancelled,
-    Disconnected,
 }
 
 impl Leases {
@@ -197,36 +189,49 @@ impl Leases {
         {
             return Err(Failure::InvalidInput);
         }
-        let id = Uuid::parse_str(&input.invocation_id).map_err(|_| Failure::InvalidInput)?;
+        let id = &input.invocation_id;
         let connection = {
             let mut invocations = self
                 .invocations
                 .lock()
                 .expect("IAB lease registry is not poisoned");
-            let Entry::Vacant(entry) = invocations.entry(id) else {
+            let Entry::Vacant(entry) = invocations.entry(*id) else {
                 return Err(Failure::AlreadyInvoked);
             };
             let connection = match client.pin_iab() {
                 Ok(connection) => connection,
                 Err(error) => {
                     entry.insert(Invocation {
-                        pinned: None,
+                        peer: None,
                         lease_id: None,
-                        state: InvocationState::Disconnected,
+                        state: InvocationState::Cancelled,
                     });
                     return Err(failure(error));
                 }
             };
-            let pinned = self.track(id, &connection);
-            // UUID receipts survive this connection, but credentials and closed connection resources do not.
             entry.insert(Invocation {
-                pinned: Some(pinned),
+                peer: Some(connection.peer()),
                 lease_id: None,
                 state: InvocationState::Acquiring,
             });
             connection
         };
-        let response = connection.acquire(encode(&input)?).await.map_err(failure)?;
+        let response = match connection.acquire(encode(&input)?).await {
+            Ok(response) => response,
+            Err(error) if error.delivery() == Delivery::NotSent => {
+                let mut invocations = self
+                    .invocations
+                    .lock()
+                    .expect("IAB lease registry is not poisoned");
+                let invocation = invocations.get_mut(id).ok_or(Failure::LeaseUnknown)?;
+                if matches!(invocation.state, InvocationState::Acquiring) {
+                    invocation.state = InvocationState::Cancelled;
+                    invocation.peer = None;
+                }
+                return Err(failure(error));
+            }
+            Err(error) => return Err(failure(error)),
+        };
         let acquired: Acquired = serde_json::from_value(response).map_err(|_| Failure::Protocol)?;
         if acquired.invocation_id != input.invocation_id
             || acquired.session_id != input.capability.session_id
@@ -241,7 +246,7 @@ impl Leases {
             .invocations
             .lock()
             .expect("IAB lease registry is not poisoned");
-        let invocation = current(&mut invocations, &connection, &id)?;
+        let invocation = current(&mut invocations, &connection, id)?;
         if !matches!(invocation.state, InvocationState::Acquiring) {
             return Err(Failure::LeaseRevoked);
         }
@@ -252,41 +257,39 @@ impl Leases {
     }
 
     pub async fn wait(&self, input: Wait) -> Result<Waited, Failure> {
-        let id = Uuid::parse_str(&input.invocation_id).map_err(|_| Failure::InvalidInput)?;
+        let id = &input.invocation_id;
         let connection = {
             let invocations = self
                 .invocations
                 .lock()
                 .expect("IAB lease registry is not poisoned");
-            let invocation = invocations.get(&id).ok_or(Failure::LeaseUnknown)?;
+            let invocation = invocations.get(id).ok_or(Failure::LeaseUnknown)?;
             if !matches!(invocation.state, InvocationState::Active) {
                 return Err(Failure::LeaseRevoked);
             }
+            let connection = invocation.pin()?;
             if invocation.lease_id.as_deref() != Some(input.lease_id.as_str()) {
                 return Err(Failure::LeaseUnknown);
             }
-            invocation
-                .pinned
-                .as_ref()
-                .ok_or(Failure::Unavailable)?
-                .connection
-                .clone()
+            connection
         };
         let response = connection.wait(encode(&input)?).await.map_err(failure)?;
         let waited: Waited = serde_json::from_value(response).map_err(|_| Failure::Protocol)?;
         if waited.invocation_id != input.invocation_id
             || waited.lease_id != input.lease_id
-            || matches!(waited.state, LeaseState::Current) && waited.reason.is_some()
+            || matches!(waited.state, LeaseState::Revoked) != waited.reason.is_some()
         {
             return Err(Failure::Protocol);
         }
-        let mut invocations = self
-            .invocations
-            .lock()
-            .expect("IAB lease registry is not poisoned");
-        let invocation = current(&mut invocations, &connection, &id)?;
-        if !matches!(invocation.state, InvocationState::Active) {
-            return Err(Failure::LeaseRevoked);
+        if matches!(waited.state, LeaseState::Current) {
+            let mut invocations = self
+                .invocations
+                .lock()
+                .expect("IAB lease registry is not poisoned");
+            let invocation = current(&mut invocations, &connection, id)?;
+            if !matches!(invocation.state, InvocationState::Active) {
+                return Err(Failure::LeaseRevoked);
+            }
         }
         Ok(waited)
     }
@@ -295,13 +298,13 @@ impl Leases {
         if !input.drained {
             return Err(Failure::InvalidInput);
         }
-        let id = Uuid::parse_str(&input.invocation_id).map_err(|_| Failure::InvalidInput)?;
+        let id = &input.invocation_id;
         let connection = {
             let mut invocations = self
                 .invocations
                 .lock()
                 .expect("IAB lease registry is not poisoned");
-            let invocation = match invocations.entry(id) {
+            let invocation = match invocations.entry(*id) {
                 Entry::Vacant(entry) => {
                     if input.lease_id.is_some() {
                         return Err(Failure::LeaseUnknown);
@@ -309,7 +312,7 @@ impl Leases {
                     // A live peer and an unused UUID prove no native acquire was sent on any generation.
                     client.pin_iab().map_err(failure)?;
                     entry.insert(Invocation {
-                        pinned: None,
+                        peer: None,
                         lease_id: None,
                         state: InvocationState::Cancelled,
                     })
@@ -338,15 +341,7 @@ impl Leases {
             {
                 return Err(Failure::LeaseUnknown);
             }
-            let connection = invocation
-                .pinned
-                .as_ref()
-                .ok_or(Failure::Unavailable)?
-                .connection
-                .clone();
-            if !connection.is_connected() {
-                return Err(Failure::Unavailable);
-            }
+            let connection = invocation.pin()?;
             invocation.state = InvocationState::Releasing;
             connection
         };
@@ -366,7 +361,7 @@ impl Leases {
             .lock()
             .expect("IAB lease registry is not poisoned");
         // A valid release acknowledgement remains authoritative if its socket closes immediately after.
-        let invocation = invocations.get_mut(&id).ok_or(Failure::LeaseUnknown)?;
+        let invocation = invocations.get_mut(id).ok_or(Failure::LeaseUnknown)?;
         if invocation
             .lease_id
             .as_ref()
@@ -376,32 +371,17 @@ impl Leases {
         }
         invocation.lease_id = released.lease_id.clone();
         invocation.state = InvocationState::Released;
-        invocation.pinned.take();
+        invocation.peer = None;
         Ok(released)
     }
+}
 
-    fn track(&self, id: Uuid, connection: &IabConnection) -> Pinned {
-        let registry = Arc::downgrade(&self.invocations);
-        let closing = connection.clone();
-        let cleanup = tokio::spawn(async move {
-            closing.closed().await;
-            if let Some(registry) = registry.upgrade() {
-                let mut invocations = registry.lock().expect("IAB lease registry is not poisoned");
-                if let Some(invocation) = invocations.get_mut(&id)
-                    && invocation
-                        .pinned
-                        .as_ref()
-                        .is_some_and(|pinned| pinned.connection.same_generation(&closing))
-                {
-                    invocation.pinned.take();
-                    invocation.state = InvocationState::Disconnected;
-                }
-            }
-        });
-        Pinned {
-            connection: connection.clone(),
-            cleanup: cleanup.abort_handle(),
-        }
+impl Invocation {
+    fn pin(&self) -> Result<IabConnection, Failure> {
+        self.peer
+            .as_ref()
+            .and_then(IabPeer::pin)
+            .ok_or(Failure::Unavailable)
     }
 }
 
@@ -412,9 +392,9 @@ fn current<'a>(
 ) -> Result<&'a mut Invocation, Failure> {
     let invocation = invocations.get_mut(id).ok_or(Failure::LeaseUnknown)?;
     if !invocation
-        .pinned
+        .peer
         .as_ref()
-        .is_some_and(|pinned| pinned.connection.same_generation(connection))
+        .is_some_and(|peer| peer.matches(connection))
         || !connection.is_connected()
     {
         return Err(Failure::Unavailable);
@@ -435,6 +415,7 @@ fn failure(error: crate::client::Error) -> Failure {
     }
     match error.kind() {
         "invalid_params" => Failure::InvalidInput,
+        "server_shutdown" if error.code() == Some(-32003) => Failure::Unavailable,
         "iab_capability_denied" => Failure::CapabilityDenied,
         "iab_native_not_admitted" => Failure::NativeNotAdmitted,
         "iab_lease_unknown" => Failure::LeaseUnknown,
@@ -452,6 +433,21 @@ fn uuid<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> 
     }
     Uuid::parse_str(&value).map_err(|_| D::Error::custom("invalid IAB UUID"))?;
     Ok(value)
+}
+
+fn invocation_uuid<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Uuid, D::Error> {
+    let value = String::deserialize(deserializer)?;
+    // Match Main's canonical spelling; the App Server keys invocations by the wire string.
+    if value.len() != 36 || value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Err(D::Error::custom("invalid IAB invocation UUID"));
+    }
+    Uuid::parse_str(&value).map_err(|_| D::Error::custom("invalid IAB invocation UUID"))
+}
+
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 fn optional_uuid<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {

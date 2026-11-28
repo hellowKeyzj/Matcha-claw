@@ -1,10 +1,9 @@
 use std::collections::hash_map::Entry;
-use std::sync::Arc;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
-use super::{Acquired, Failure, Leases, Pinned, RevocationReason, encode, failure, uuid};
-use crate::client::IabConnection;
+use super::{Acquired, Failure, Leases, RevocationReason, encode, failure, present, uuid};
+use crate::client::{IabConnection, IabPeer};
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -74,7 +73,7 @@ pub struct RunReleased {
     released: bool,
 }
 
-#[derive(Clone, Hash, Eq, PartialEq)]
+#[derive(Hash, Eq, PartialEq)]
 pub(super) struct RunKey {
     session_id: String,
     instance_id: String,
@@ -82,9 +81,21 @@ pub(super) struct RunKey {
 }
 
 pub(super) enum Run {
-    Pinned(Pinned),
+    Bound(IabPeer),
     Released,
-    Disconnected,
+}
+
+impl Run {
+    fn peer(&self) -> Result<&IabPeer, Failure> {
+        match self {
+            Self::Bound(peer) => Ok(peer),
+            Self::Released => Err(Failure::LeaseRevoked),
+        }
+    }
+
+    fn pin(&self) -> Result<IabConnection, Failure> {
+        self.peer()?.pin().ok_or(Failure::Unavailable)
+    }
 }
 
 impl Leases {
@@ -99,9 +110,11 @@ impl Leases {
             run_id: acquired.run_id.clone(),
         };
         let mut runs = self.runs.lock().expect("IAB run registry is not poisoned");
-        match runs.entry(key.clone()) {
+        match runs.entry(key) {
             Entry::Occupied(entry) => {
-                if !pinned(entry.get())?.same_generation(connection) {
+                let peer = entry.get().peer()?;
+                peer.pin().ok_or(Failure::Unavailable)?;
+                if !peer.matches(connection) {
                     return Err(Failure::PeerMismatch);
                 }
             }
@@ -109,7 +122,7 @@ impl Leases {
                 if !connection.is_connected() {
                     return Err(Failure::Unavailable);
                 }
-                entry.insert(Run::Pinned(self.track_run(key, connection)));
+                entry.insert(Run::Bound(connection.peer()));
             }
         }
         Ok(())
@@ -123,7 +136,7 @@ impl Leases {
         };
         let connection = {
             let runs = self.runs.lock().expect("IAB run registry is not poisoned");
-            pinned(runs.get(&key).ok_or(Failure::LeaseUnknown)?)?.clone()
+            runs.get(&key).ok_or(Failure::LeaseUnknown)?.pin()?
         };
         let response = connection
             .run_wait(encode(&input)?)
@@ -141,9 +154,13 @@ impl Leases {
         {
             return Err(Failure::Protocol);
         }
-        let runs = self.runs.lock().expect("IAB run registry is not poisoned");
-        if !pinned(runs.get(&key).ok_or(Failure::LeaseUnknown)?)?.same_generation(&connection) {
-            return Err(Failure::PeerMismatch);
+        // A terminal receipt is a fact about this request's peer, not proof it is still live.
+        if matches!(waited.state, RunState::Current) {
+            let runs = self.runs.lock().expect("IAB run registry is not poisoned");
+            runs.get(&key).ok_or(Failure::LeaseUnknown)?.peer()?;
+            if !connection.is_connected() {
+                return Err(Failure::Unavailable);
+            }
         }
         Ok(waited)
     }
@@ -168,7 +185,7 @@ impl Leases {
                     released: true,
                 });
             }
-            pinned(run)?.clone()
+            run.pin()?
         };
         let response = connection
             .run_release(encode(&input)?)
@@ -185,47 +202,8 @@ impl Leases {
         }
         let mut runs = self.runs.lock().expect("IAB run registry is not poisoned");
         let run = runs.get_mut(&key).ok_or(Failure::LeaseUnknown)?;
-        if let Run::Pinned(pinned) = run
-            && !pinned.connection.same_generation(&connection)
-        {
-            return Err(Failure::PeerMismatch);
-        }
         // A validated native acknowledgement wins an immediately following socket close.
         *run = Run::Released;
         Ok(released)
     }
-
-    fn track_run(&self, key: RunKey, connection: &IabConnection) -> Pinned {
-        let registry = Arc::downgrade(&self.runs);
-        let closing = connection.clone();
-        let cleanup = tokio::spawn(async move {
-            closing.closed().await;
-            if let Some(registry) = registry.upgrade() {
-                let mut runs = registry.lock().expect("IAB run registry is not poisoned");
-                if let Some(run) = runs.get_mut(&key)
-                    && matches!(run, Run::Pinned(pinned) if pinned.connection.same_generation(&closing))
-                {
-                    *run = Run::Disconnected;
-                }
-            }
-        });
-        Pinned {
-            connection: connection.clone(),
-            cleanup: cleanup.abort_handle(),
-        }
-    }
-}
-
-fn pinned(run: &Run) -> Result<&IabConnection, Failure> {
-    match run {
-        Run::Pinned(pinned) if pinned.connection.is_connected() => Ok(&pinned.connection),
-        Run::Released => Err(Failure::LeaseRevoked),
-        Run::Pinned(_) | Run::Disconnected => Err(Failure::Unavailable),
-    }
-}
-
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    deserializer: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(deserializer).map(Some)
 }

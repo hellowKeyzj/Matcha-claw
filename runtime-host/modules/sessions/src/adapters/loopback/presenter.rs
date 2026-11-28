@@ -127,6 +127,7 @@ fn content_value(content: &SessionContent) -> Value {
             content_ref,
             total_bytes,
             loaded_bytes,
+            ..
         } => json!({
             "kind": "largeText",
             "text": text,

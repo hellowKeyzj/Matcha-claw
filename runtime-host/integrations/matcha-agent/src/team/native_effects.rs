@@ -14,7 +14,10 @@ use tokio_util::sync::CancellationToken;
 use super::profiles::{absent, reason};
 use crate::{
     client::Client,
-    session::model::{RunRecord, RunStatus, SessionRecord},
+    session::{
+        model::{RunRecord, RunStatus, SessionRecord},
+        runs,
+    },
 };
 
 fn matches_session(value: &Value, binding: &RoleSessionReceipt) -> bool {
@@ -187,64 +190,18 @@ pub(super) async fn validate_run_files(
     Ok(())
 }
 
-async fn runs(
-    client: &Client,
-    binding: &RoleSessionReceipt,
-    cancellation: &CancellationToken,
-) -> Result<Vec<Value>, ()> {
-    let mut cursor: Option<String> = None;
-    let mut cursors = std::collections::BTreeSet::new();
-    let mut runs = Vec::new();
-    loop {
-        let mut params = json!({"sessionId": binding.endpoint_session_id().as_str()});
-        if let Some(cursor) = &cursor {
-            params["beforeRunId"] = json!(cursor);
-        }
-        let page = client
-            .call_cancellable("runs.list", params, cancellation)
-            .await
-            .map_err(|_| ())?;
-        let entries = page.get("runs").and_then(Value::as_array).ok_or(())?;
-        for run in entries {
-            if run.get("sessionId").and_then(Value::as_str)
-                != Some(binding.endpoint_session_id().as_str())
-                || run.get("runId").and_then(Value::as_str).is_none()
-                || run.get("status").and_then(Value::as_str).is_none()
-            {
-                return Err(());
-            }
-            runs.push(run.clone());
-        }
-        match page.get("nextBeforeRunId") {
-            Some(Value::String(next)) if !next.is_empty() && cursors.insert(next.clone()) => {
-                cursor = Some(next.clone())
-            }
-            Some(Value::Null) => return Ok(runs),
-            _ => return Err(()),
-        }
-    }
-}
-
 async fn pending_runs(
     client: &Client,
     binding: &RoleSessionReceipt,
     cancellation: &CancellationToken,
 ) -> Result<Vec<RunRecord>, ()> {
-    let mut pending = Vec::new();
-    let mut ids = std::collections::BTreeSet::new();
-    for value in runs(client, binding, cancellation).await? {
-        let run = RunRecord::deserialize(value).map_err(|_| ())?;
-        if !run.validate(binding.endpoint_session_id().as_str())
-            || !ids.insert(run.run_id.clone())
-            || run.status == RunStatus::OutcomeUnknown
-        {
-            return Err(());
-        }
-        if !run.status.terminal() {
-            pending.push(run);
-        }
+    let pending = runs::pending(client, binding.endpoint_session_id().as_str(), cancellation)
+        .await
+        .map_err(|_| ())?;
+    if pending.has_unknown_outcome {
+        return Err(());
     }
-    Ok(pending)
+    Ok(pending.runs)
 }
 
 async fn read_cancellation_run(
@@ -456,19 +413,17 @@ async fn delete_binding(
     {
         Ok(session) if matches_session(&session, &binding) => {
             if abort_first {
-                let Ok(pending) = runs(&client, &binding, &cancellation).await else {
+                let Ok(pending) =
+                    runs::pending(&client, binding.endpoint_session_id().as_str(), &cancellation)
+                        .await
+                else {
                     return Err(NativeDeletionFailure::OutcomeUnknown);
                 };
-                for run in pending.iter().filter(|run| {
-                    matches!(
-                        run["status"].as_str(),
-                        Some("queued" | "starting" | "running" | "cancelRequested")
-                    )
-                }) {
+                for run in pending.runs {
                     if client
                         .call_cancellable(
                             "runs.cancel",
-                            json!({"runId": run["runId"]}),
+                            json!({"runId": run.run_id}),
                             &cancellation,
                         )
                         .await

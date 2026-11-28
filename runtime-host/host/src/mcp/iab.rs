@@ -1,6 +1,6 @@
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -76,13 +76,20 @@ impl Iab {
             state_dir,
             capability,
         });
-        let catalog = gateway.catalog().await.unwrap_or_default();
+        let catalog = gateway.catalog().await;
+        let unavailable = catalog.is_err();
         let registration = registry
-            .register(gateway.clone(), catalog)
+            .register(gateway.clone(), catalog.unwrap_or_default())
             .map_err(|_| ())?;
+        report_catalog_failure(false, unavailable);
         Ok(Self {
-            watch: tokio::spawn(observe(gateway, registration)),
+            watch: tokio::spawn(observe(gateway, registration, unavailable)),
         })
+    }
+
+    pub(super) async fn close(mut self) {
+        self.watch.abort();
+        let _ = (&mut self.watch).await;
     }
 }
 
@@ -95,6 +102,11 @@ impl Drop for Iab {
 struct Gateway {
     state_dir: PathBuf,
     capability: Capability,
+}
+
+enum RequestError {
+    NotSent,
+    OutcomeUnknown,
 }
 
 #[derive(Deserialize)]
@@ -181,7 +193,8 @@ impl Gateway {
                 Duration::from_secs(5),
                 super::MAX_BYTES,
             )
-            .await?;
+            .await
+            .map_err(|_| ())?;
         if status != 200 {
             return Err(());
         }
@@ -207,7 +220,7 @@ impl Gateway {
         &self,
         arguments: &Map<String, Value>,
         input_message_id: &str,
-    ) -> Result<CallToolResult, ()> {
+    ) -> Result<CallToolResult, RequestError> {
         let invocation_id = uuid::Uuid::new_v4().to_string();
         let body = Zeroizing::new(
             serde_json::to_vec(&BrowserCall {
@@ -216,7 +229,7 @@ impl Gateway {
                 invocation_id: &invocation_id,
                 input_message_id,
             })
-            .map_err(|_| ())?,
+            .map_err(|_| RequestError::NotSent)?,
         );
         if body.len() > MAX_REQUEST_BYTES {
             return Ok(CallToolResult::error(
@@ -233,16 +246,18 @@ impl Gateway {
             )
             .await?;
         if status != 200 {
-            let error: Value = serde_json::from_slice(&bytes).map_err(|_| ())?;
+            let error: Value =
+                serde_json::from_slice(&bytes).map_err(|_| RequestError::OutcomeUnknown)?;
             let message = error
                 .get("error")
                 .and_then(|error| error.get("message"))
                 .and_then(Value::as_str)
-                .ok_or(())?;
+                .ok_or(RequestError::OutcomeUnknown)?;
             return Ok(CallToolResult::error(message.to_owned()));
         }
-        let result: ResultEnvelope = serde_json::from_slice(&bytes).map_err(|_| ())?;
-        rich_result(result.result, &invocation_id)
+        let result: ResultEnvelope =
+            serde_json::from_slice(&bytes).map_err(|_| RequestError::OutcomeUnknown)?;
+        rich_result(result.result, &invocation_id).map_err(|_| RequestError::OutcomeUnknown)
     }
 
     async fn request(
@@ -252,11 +267,19 @@ impl Gateway {
         body: &[u8],
         timeout: Duration,
         max_bytes: usize,
-    ) -> Result<(u16, Vec<u8>), ()> {
-        let discovery = self.discovery()?;
-        tokio::time::timeout(timeout, async {
+    ) -> Result<(u16, Vec<u8>), RequestError> {
+        let discovery = self.discovery().map_err(|_| RequestError::NotSent)?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut stream = tokio::time::timeout_at(
+            deadline,
+            TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, discovery.port)),
+        )
+        .await
+        .map_err(|_| RequestError::NotSent)?
+        .map_err(|_| RequestError::NotSent)?;
+        // Once writing starts, a failure need not mean the action was not received.
+        tokio::time::timeout_at(deadline, async {
             // HTTP/1.0 prevents chunked responses; one owned socket makes future drop a disconnect.
-            let mut stream = TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, discovery.port)).await.map_err(|_| ())?;
             let header = Zeroizing::new(format!(
                 "{method} {path} HTTP/1.0\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 discovery.port, discovery.token.as_str(), body.len(),
@@ -267,7 +290,7 @@ impl Gateway {
             (&mut stream).take((max_bytes + MAX_HEADER_BYTES + 1) as u64)
                 .read_to_end(&mut bytes).await.map_err(|_| ())?;
             parse_response(bytes, max_bytes)
-        }).await.map_err(|_| ())?
+        }).await.map_err(|_| RequestError::OutcomeUnknown)?.map_err(|_| RequestError::OutcomeUnknown)
     }
 }
 
@@ -301,9 +324,13 @@ impl CapabilityProvider for Gateway {
                     "Browser calls require trusted _meta['matcha/iabInputMessageId'] containing a canonical UUID; no action was attempted.".into(),
                 ));
             };
-            Ok(self.call(arguments, input_message_id).await.unwrap_or_else(|()| CallToolResult::error(
-                "Browser gateway is unavailable, timed out or returned invalid data; the action was not retried and completion is unknown.".into(),
-            )))
+            Ok(self.call(arguments, input_message_id).await.unwrap_or_else(|error| {
+                let message = match error {
+                    RequestError::NotSent => "The browser request was not sent; no action was attempted.",
+                    RequestError::OutcomeUnknown => "Browser gateway is unavailable, timed out or returned invalid data; the action was not retried and completion is unknown.",
+                };
+                CallToolResult::error(message.into())
+            }))
         })
     }
 
@@ -312,15 +339,29 @@ impl CapabilityProvider for Gateway {
     }
 }
 
-async fn observe(gateway: Arc<Gateway>, registration: ProviderRegistration) {
+async fn observe(gateway: Arc<Gateway>, registration: ProviderRegistration, mut unavailable: bool) {
     loop {
         // The initial catalog is published before stdio serves initialize.
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let catalog = gateway.catalog().await.unwrap_or_default();
-        if registration.replace(catalog).is_err() {
+        let accepted = match gateway.catalog().await {
+            Ok(catalog) => registration.replace(catalog).is_ok(),
+            Err(()) => false,
+        };
+        if !accepted {
             let _ = registration.replace(CapabilityCatalog::default());
         }
+        report_catalog_failure(unavailable, !accepted);
+        unavailable = !accepted;
         // Discovery/catalog reads are repeatable; browser actions are never replayed.
+    }
+}
+
+fn report_catalog_failure(previously_unavailable: bool, unavailable: bool) {
+    if unavailable && !previously_unavailable {
+        let _ = writeln!(
+            std::io::stderr(),
+            "runtime-host mcp: IAB catalog unavailable"
+        );
     }
 }
 

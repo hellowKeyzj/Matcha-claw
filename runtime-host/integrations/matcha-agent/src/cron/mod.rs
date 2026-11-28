@@ -1,3 +1,4 @@
+mod history;
 mod observer;
 mod projection;
 
@@ -6,12 +7,14 @@ pub use observer::observe_receipts;
 use std::time::Duration;
 
 use ::cron::{ports::CronFuture, *};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     client::{Client, Delivery, Error},
     driver::MatchaRuntimeDriver,
+    session::model::{RunStatus, SessionId, valid_uuid},
 };
 use projection::Receipt;
 
@@ -23,21 +26,18 @@ impl CronOps for MatchaRuntimeDriver {
                     let Some(schedules) = value.get("schedules").and_then(Value::as_array) else {
                         return CronListOutcome::Protocol;
                     };
-                    // Unnamed native schedules have no product creation metadata; do not invent a UI job.
-                    let jobs = schedules
-                        .iter()
-                        .filter(|value| {
-                            value
-                                .pointer("/definition/name")
-                                .is_some_and(Value::is_string)
-                        })
-                        .cloned()
-                        .map(projection::job)
-                        .collect::<Result<Vec<_>, _>>();
-                    match jobs {
-                        Ok(jobs) => CronListOutcome::Listed(CronListView { jobs }),
-                        Err(()) => CronListOutcome::Protocol,
+                    let mut jobs = Vec::with_capacity(schedules.len());
+                    for schedule in schedules {
+                        match projection::job(schedule) {
+                            Ok(Some(job)) => jobs.push(job),
+                            Ok(None) => {}
+                            Err(()) => return CronListOutcome::Protocol,
+                        }
                     }
+                    CronListOutcome::Listed(CronListView { jobs })
+                }
+                Err(error) if (error.code(), error.kind()) == (None, "protocol") => {
+                    CronListOutcome::Protocol
                 }
                 Err(error) if rejected(&error) => CronListOutcome::Rejected,
                 Err(_) => CronListOutcome::Unavailable,
@@ -49,7 +49,7 @@ impl CronOps for MatchaRuntimeDriver {
         &'a self,
         command: &'a CronHistoryCommand,
     ) -> CronFuture<'a, Option<Result<CronHistoryView, CronRunHistoryFailure>>> {
-        Box::pin(async move { Some(load_history(self.native_client(), command).await) })
+        Box::pin(async move { Some(history::load(self.native_client(), command).await) })
     }
 
     fn cron_run_history<'a>(
@@ -58,7 +58,7 @@ impl CronOps for MatchaRuntimeDriver {
         limit: u64,
     ) -> CronFuture<'a, Result<Vec<CronRunHistoryReceipt>, CronRunHistoryFailure>> {
         Box::pin(async move {
-            let receipts = history(&self.native_client(), &job_id, limit).await?;
+            let receipts = history::receipts(&self.native_client(), &job_id, limit).await?;
             Ok(receipts
                 .into_iter()
                 .map(|receipt| {
@@ -76,24 +76,24 @@ impl CronOps for MatchaRuntimeDriver {
             let client = self.native_client();
             let value = match client.call("schedules.run", json!({"id":job_id})).await {
                 Ok(value) => value,
-                Err(error) => {
-                    return Ok(Err(if mutation_unknown(&error) {
-                        CronTriggerResult::OutcomeUnknown
-                    } else if rejected(&error) {
-                        CronTriggerResult::Rejected
-                    } else {
-                        CronTriggerResult::Unavailable
-                    }));
-                }
+                Err(error) => return Ok(Err(trigger_failure(&error))),
             };
+            if value.get("trigger").and_then(Value::as_str) != Some("manual")
+                || value.get("dueAtMs").and_then(Value::as_u64).is_none()
+            {
+                return Ok(Err(CronTriggerResult::OutcomeUnknown));
+            }
             let receipt: Receipt = serde_json::from_value(value).map_err(|_| ())?;
-            if receipt.schedule_id != job_id {
+            if receipt.schedule_id != job_id || !valid_uuid(&receipt.receipt_id) {
                 return Ok(Err(CronTriggerResult::OutcomeUnknown));
             }
             match receipt.status.as_str() {
-                "submitted" => {
-                    let run_id = receipt.run_id.ok_or(())?;
-                    let session_id = receipt.session_id.ok_or(())?;
+                "submitted" if receipt.completed_at_ms.is_none() && receipt.reason.is_none() => {
+                    let run_id = receipt.run_id.filter(|id| valid_uuid(id)).ok_or(())?;
+                    let session_id = receipt
+                        .session_id
+                        .filter(|id| SessionId::is_valid(id))
+                        .ok_or(())?;
                     CronExecutionAdmission::new(
                         run_id.clone(),
                         Waiter {
@@ -105,7 +105,20 @@ impl CronOps for MatchaRuntimeDriver {
                     .map(Ok)
                     .map_err(|_| ())
                 }
-                "rejected" => Ok(Err(CronTriggerResult::Rejected)),
+                "rejected"
+                    if receipt.run_id.is_none()
+                        && receipt.completed_at_ms.is_some()
+                        && receipt
+                            .reason
+                            .as_deref()
+                            .is_some_and(|reason| !reason.is_empty())
+                        && receipt
+                            .session_id
+                            .as_deref()
+                            .is_some_and(|id| !id.is_empty()) =>
+                {
+                    Ok(Err(CronTriggerResult::Rejected))
+                }
                 _ => Ok(Err(CronTriggerResult::OutcomeUnknown)),
             }
         })
@@ -116,10 +129,12 @@ impl CronOps for MatchaRuntimeDriver {
         command: CronCreateCommand,
     ) -> CronFuture<'a, CronJobMutationOutcome> {
         Box::pin(async move {
+            let enabled = command.enabled;
             mutation(
                 self.native_client()
                     .call("schedules.create", projection::create(command))
                     .await,
+                Some(enabled),
             )
         })
     }
@@ -130,7 +145,7 @@ impl CronOps for MatchaRuntimeDriver {
     ) -> CronFuture<'a, CronJobMutationOutcome> {
         Box::pin(async move {
             let client = self.native_client();
-            let current = match client
+            let mut current = match client
                 .call("schedules.get", json!({"id":command.job_id,"limit":0}))
                 .await
             {
@@ -143,11 +158,26 @@ impl CronOps for MatchaRuntimeDriver {
                     };
                 }
             };
-            let params = match projection::update(&current, command) {
-                Ok(params) => params,
-                Err(()) => return CronJobMutationOutcome::Rejected,
+            let Ok(revision) = projection::target_revision(&current, &command.job_id) else {
+                return CronJobMutationOutcome::Unavailable;
             };
-            mutation(client.call("schedules.update", params).await)
+            if command
+                .expected_config_revision
+                .as_deref()
+                .is_some_and(|expected| expected != revision)
+            {
+                return CronJobMutationOutcome::Rejected;
+            }
+            let revision = revision.to_owned();
+            let Some(Value::Object(definition)) = current
+                .as_object_mut()
+                .and_then(|view| view.remove("definition"))
+            else {
+                return CronJobMutationOutcome::Unavailable;
+            };
+            let enabled = command.enabled;
+            let params = projection::update(definition, revision, command);
+            mutation(client.call("schedules.update", params).await, enabled)
         })
     }
 
@@ -170,7 +200,7 @@ impl CronOps for MatchaRuntimeDriver {
                     };
                 }
             };
-            let Some(revision) = current.get("revision").and_then(Value::as_str) else {
+            let Ok(revision) = projection::target_revision(&current, &command.job_id) else {
                 return CronDeleteOutcome::Unavailable;
             };
             match client
@@ -198,11 +228,16 @@ impl CronOps for MatchaRuntimeDriver {
     }
 }
 
-fn mutation(result: Result<Value, Error>) -> CronJobMutationOutcome {
+fn mutation(result: Result<Value, Error>, enabled: Option<bool>) -> CronJobMutationOutcome {
     match result {
-        Ok(value) => match projection::job(value) {
-            Ok(job) => CronJobMutationOutcome::Applied(Box::new(job)),
-            Err(()) => CronJobMutationOutcome::OutcomeUnknown,
+        Ok(value) => match projection::job(&value) {
+            Ok(Some(job))
+                if job.config_revision.is_some()
+                    && enabled.is_none_or(|expected| job.enabled == expected) =>
+            {
+                CronJobMutationOutcome::Applied(Box::new(job))
+            }
+            _ => CronJobMutationOutcome::OutcomeUnknown,
         },
         Err(error) if mutation_unknown(&error) => CronJobMutationOutcome::OutcomeUnknown,
         Err(error) if error.kind() == "schedule_delivery_unsupported" => {
@@ -210,6 +245,23 @@ fn mutation(result: Result<Value, Error>) -> CronJobMutationOutcome {
         }
         Err(error) if rejected(&error) => CronJobMutationOutcome::Rejected,
         Err(_) => CronJobMutationOutcome::Unavailable,
+    }
+}
+
+fn trigger_failure(error: &Error) -> CronTriggerResult {
+    match error.delivery() {
+        Delivery::NotSent => CronTriggerResult::Unavailable,
+        Delivery::Unknown => CronTriggerResult::OutcomeUnknown,
+        Delivery::ResponseReceived => match (error.code(), error.kind()) {
+            (Some(-32602 | -32001 | -32002), _)
+            | (Some(-32003), "schedule_delivery_unsupported") => CronTriggerResult::Rejected,
+            (Some(-32003 | -32005 | -32601 | -32007), _) => CronTriggerResult::Unavailable,
+            (
+                Some(-32603),
+                "schedule_state_missing" | "schedule_session_missing" | "schedule_encode",
+            ) => CronTriggerResult::Unavailable,
+            _ => CronTriggerResult::OutcomeUnknown,
+        },
     }
 }
 
@@ -223,7 +275,7 @@ fn rejected(error: &Error) -> bool {
 
 fn mutation_unknown(error: &Error) -> bool {
     error.delivery() == Delivery::Unknown
-        || error.code() == Some(-32006)
+        || (error.code() == Some(-32006) && error.kind() != "config_commit_unresolved")
         || error
             .data()
             .and_then(|data| data.get("configurationCommitted"))
@@ -237,169 +289,75 @@ struct Waiter {
     session_id: String,
 }
 
+impl Waiter {
+    async fn read_terminal(&self, cancellation: &CancellationToken) -> CronExecutionTerminalStatus {
+        use CronExecutionTerminalStatus::{Cancelled, Failed, OutcomeUnknown, Succeeded};
+
+        let mut retry = true;
+        loop {
+            match self
+                .client
+                .call_cancellable("runs.get", json!({"runId":self.run_id}), cancellation)
+                .await
+            {
+                Ok(run) => {
+                    retry = true;
+                    if run.get("runId").and_then(Value::as_str) != Some(&self.run_id)
+                        || run.get("sessionId").and_then(Value::as_str) != Some(&self.session_id)
+                    {
+                        return OutcomeUnknown;
+                    }
+                    match run
+                        .get("status")
+                        .and_then(|status| RunStatus::deserialize(status).ok())
+                    {
+                        Some(RunStatus::Succeeded) => return Succeeded,
+                        Some(RunStatus::Failed) => return Failed,
+                        Some(RunStatus::Cancelled) => return Cancelled,
+                        Some(
+                            RunStatus::Queued
+                            | RunStatus::Starting
+                            | RunStatus::Running
+                            | RunStatus::CancelRequested,
+                        ) => {}
+                        Some(RunStatus::OutcomeUnknown) | None => return OutcomeUnknown,
+                    }
+                }
+                Err(error)
+                    if retry
+                        && matches!(
+                            (error.code(), error.kind()),
+                            (None, "connection_closed" | "deadline")
+                        ) =>
+                {
+                    retry = false;
+                }
+                Err(error) if error.is_cancelled() => return OutcomeUnknown,
+                Err(error) => {
+                    platform::trace::runtime_trace("matcha.cron.run.read.failed", || {
+                        json!({
+                            "runHash": platform::trace::identifier_hash(&self.run_id),
+                            "failure": format!("{error:?}"),
+                        })
+                    });
+                    return OutcomeUnknown;
+                }
+            }
+            tokio::select! {
+                _ = cancellation.cancelled() => return OutcomeUnknown,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    }
+}
+
 impl CronExecutionWaiter for Waiter {
     fn await_terminal(
         self: Box<Self>,
         cancellation: CancellationToken,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = CronExecutionTerminalStatus> + Send>>
     {
-        Box::pin(async move {
-            loop {
-                let result = self
-                    .client
-                    .call_cancellable("runs.get", json!({"runId":self.run_id}), &cancellation)
-                    .await;
-                match result {
-                    Ok(run) => {
-                        if run.get("runId").and_then(Value::as_str) != Some(&self.run_id)
-                            || run.get("sessionId").and_then(Value::as_str)
-                                != Some(&self.session_id)
-                        {
-                            return CronExecutionTerminalStatus::OutcomeUnknown;
-                        }
-                        match run.get("status").and_then(Value::as_str) {
-                            Some("succeeded") => return CronExecutionTerminalStatus::Succeeded,
-                            Some("failed") => return CronExecutionTerminalStatus::Failed,
-                            Some("cancelled") => return CronExecutionTerminalStatus::Cancelled,
-                            Some("outcomeUnknown") => {
-                                return CronExecutionTerminalStatus::OutcomeUnknown;
-                            }
-                            Some("queued" | "starting" | "running" | "cancelRequested") => {}
-                            _ => return CronExecutionTerminalStatus::OutcomeUnknown,
-                        }
-                    }
-                    // Cancelling Host observation never cancels an already submitted native Run.
-                    Err(_) => return CronExecutionTerminalStatus::OutcomeUnknown,
-                }
-                tokio::select! {
-                    _ = cancellation.cancelled() => return CronExecutionTerminalStatus::OutcomeUnknown,
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                }
-            }
-        })
+        // Cancelling the Host read never cancels the already submitted native Run.
+        Box::pin(async move { self.read_terminal(&cancellation).await })
     }
-}
-
-async fn history(
-    client: &Client,
-    id: &str,
-    limit: u64,
-) -> Result<Vec<Receipt>, CronRunHistoryFailure> {
-    let value = client
-        .call("schedules.history", json!({"id":id,"limit":limit}))
-        .await
-        .map_err(read_failure)?;
-    if value.get("id").and_then(Value::as_str) != Some(id) {
-        return Err(CronRunHistoryFailure::Protocol);
-    }
-    let receipts: Vec<Receipt> = serde_json::from_value(
-        value
-            .get("receipts")
-            .cloned()
-            .ok_or(CronRunHistoryFailure::Protocol)?,
-    )
-    .map_err(|_| CronRunHistoryFailure::Protocol)?;
-    if receipts
-        .iter()
-        .any(|receipt| receipt.schedule_id != id || receipt.receipt_id.is_empty())
-    {
-        return Err(CronRunHistoryFailure::Protocol);
-    }
-    Ok(receipts)
-}
-
-fn read_failure(error: Error) -> CronRunHistoryFailure {
-    if rejected(&error) {
-        CronRunHistoryFailure::Rejected
-    } else {
-        CronRunHistoryFailure::Unavailable
-    }
-}
-
-async fn load_history(
-    client: Client,
-    command: &CronHistoryCommand,
-) -> Result<CronHistoryView, CronRunHistoryFailure> {
-    let receipts = history(&client, command.job_id(), command.limit()).await?;
-    let mut sessions = std::collections::BTreeSet::new();
-    let mut messages = Vec::new();
-    for receipt in receipts.into_iter().rev() {
-        if matches!(receipt.status.as_str(), "missed" | "rejected") {
-            continue;
-        }
-        let Some(session_id) = receipt.session_id else {
-            continue;
-        };
-        if command
-            .run_session_id()
-            .is_some_and(|expected| expected != session_id)
-            || !sessions.insert(session_id.clone())
-        {
-            continue;
-        }
-        let session = client
-            .call(
-                "sessions.get",
-                json!({"sessionId":session_id,"history":true,"limit":command.limit()}),
-            )
-            .await
-            .map_err(read_failure)?;
-        if session.get("sessionId").and_then(Value::as_str) != Some(&session_id)
-            || session.get("agentId").and_then(Value::as_str) != Some(command.agent_id())
-        {
-            return Err(CronRunHistoryFailure::Rejected);
-        }
-        let history = session
-            .get("history")
-            .ok_or(CronRunHistoryFailure::Protocol)?;
-        let total = history
-            .get("total")
-            .and_then(Value::as_u64)
-            .ok_or(CronRunHistoryFailure::Protocol)?;
-        let latest = if total > command.limit() {
-            client.call("sessions.get", json!({"sessionId":session_id,"history":true,"offset":total-command.limit(),"limit":command.limit()})).await.map_err(read_failure)?
-        } else {
-            session
-        };
-        if latest.get("sessionId").and_then(Value::as_str) != Some(&session_id)
-            || latest.get("agentId").and_then(Value::as_str) != Some(command.agent_id())
-        {
-            return Err(CronRunHistoryFailure::Rejected);
-        }
-        let items = latest
-            .pointer("/history/messages")
-            .and_then(Value::as_array)
-            .ok_or(CronRunHistoryFailure::Protocol)?;
-        for item in items {
-            let Some(message) = item.get("message") else {
-                continue;
-            };
-            let role = match message.get("role").and_then(Value::as_str) {
-                Some("user") => CronHistoryRole::User,
-                Some("assistant") => CronHistoryRole::Assistant,
-                _ => continue,
-            };
-            let text = match message.get("content") {
-                Some(Value::String(text)) => text.clone(),
-                Some(Value::Array(blocks)) => blocks
-                    .iter()
-                    .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-                    .filter_map(|block| block.get("text").and_then(Value::as_str))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                _ => return Err(CronRunHistoryFailure::Protocol),
-            };
-            if !text.is_empty() {
-                messages.push(CronHistoryMessageView { role, text });
-            }
-        }
-    }
-    if command.run_session_id().is_some() && sessions.is_empty() {
-        return Err(CronRunHistoryFailure::Rejected);
-    }
-    let limit = usize::try_from(command.limit()).map_err(|_| CronRunHistoryFailure::Protocol)?;
-    if messages.len() > limit {
-        messages.drain(..messages.len() - limit);
-    }
-    Ok(CronHistoryView { messages })
 }

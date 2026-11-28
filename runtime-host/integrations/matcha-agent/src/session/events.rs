@@ -10,8 +10,8 @@ use super::{
 use crate::client::Event;
 use serde_json::{Value, json};
 use sessions_module::state::{
-    ItemAnchor, RuntimeIssue, RuntimeView, SessionChange, SessionContent, SessionFact, SessionItem,
-    SessionState, ToolView,
+    ItemAnchor, MAX_CHANGE_COUNT, RuntimeIssue, RuntimeView, SessionChange, SessionContent,
+    SessionFact, SessionItem, SessionState, ToolView,
 };
 
 #[derive(Clone, Eq, PartialEq)]
@@ -110,7 +110,7 @@ pub(crate) fn project(
                 let mut incoming_items = Vec::new();
                 let mut incoming_tools = projected.tools;
                 for mut message in projected.messages {
-                    if !message.retain_transcript_item(&event.payload) {
+                    if !message.retain_item {
                         incoming_tools.extend(message.tools);
                         continue;
                     }
@@ -140,30 +140,32 @@ pub(crate) fn project(
                         items: incoming_items,
                     });
                 }
-                if !incoming_tools.is_empty() {
-                    let mut tools = tools(state.tools()).to_vec();
-                    for tool in incoming_tools {
-                        let tool_id = tool.tool_call_id.clone();
-                        projection::merge_tool(&mut tools, tool).inspect_err(|error| {
-                            trace_failure(event, "native.message.tool_merge_failed", error)
-                        })?;
-                        // The Host envelope is bounded to 16 changes; the native history read
-                        // recovers additional tool facts through the existing resync path.
-                        if changes.len() == 16 {
-                            history_refresh = true;
-                            continue;
-                        }
-                        changes.push(SessionChange::ToolUpdated {
-                            tool: tools
-                                .iter()
-                                .find(|tool| tool.tool_call_id == tool_id)
-                                .ok_or(Failure::InvalidReadback)
-                                .inspect_err(|error| {
-                                    trace_failure(event, "native.message.tool_not_found", error)
-                                })?
-                                .clone(),
-                        });
+                for mut tool in incoming_tools {
+                    // The native history read recovers facts beyond the envelope limit.
+                    if changes.len() == MAX_CHANGE_COUNT {
+                        history_refresh = true;
+                        break;
                     }
+                    let previous = changes
+                        .iter()
+                        .rev()
+                        .find_map(|change| match change {
+                            SessionChange::ToolUpdated { tool: previous } => {
+                                (previous.tool_call_id == tool.tool_call_id).then_some(previous)
+                            }
+                            _ => None,
+                        })
+                        .or_else(|| {
+                            tools(state.tools())
+                                .iter()
+                                .find(|previous| previous.tool_call_id == tool.tool_call_id)
+                        });
+                    if let Some(previous) = previous {
+                        let mut merged = previous.clone();
+                        projection::merge_tool_update(&mut merged, tool);
+                        tool = merged;
+                    }
+                    changes.push(SessionChange::ToolUpdated { tool });
                 }
             }
         }

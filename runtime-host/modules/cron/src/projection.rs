@@ -1,10 +1,46 @@
+use platform::endpoint::runtime_address::RuntimeEndpoint;
+use runtime_directory::RuntimeDriverIdentity;
 use serde_json::{Map, Value};
 
-use crate::model::{CronDeliveryView, CronJobView, CronRunStatusView, CronScheduleView};
+use crate::model::{
+    CronDeliveryView, CronJobView, CronListOutcome, CronRunStatusView, CronScheduleView,
+};
 
 const MAX_PUBLIC_TEXT_BYTES: usize = 4 * 1024;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 const MAX_ISO_TIMESTAMP_MS: u64 = 253_402_300_799_999;
+
+pub(crate) enum ListResult {
+    Listed(Vec<JobResponse>),
+    Rejected,
+    Protocol,
+    Unavailable,
+}
+
+impl ListResult {
+    pub(crate) fn project(outcome: CronListOutcome, endpoint: &RuntimeEndpoint) -> Self {
+        let view = match outcome {
+            CronListOutcome::Listed(view) => view,
+            CronListOutcome::Rejected => return Self::Rejected,
+            CronListOutcome::Protocol => return Self::Protocol,
+            CronListOutcome::Unavailable => return Self::Unavailable,
+        };
+        let jobs = view
+            .jobs
+            .into_iter()
+            .filter(|job| !job.system_managed || job.enabled)
+            .map(JobResponse::try_from);
+        let matcha = RuntimeDriverIdentity::matcha_agent();
+        if endpoint.runtime_adapter_id() == matcha.runtime_adapter_id() {
+            match jobs.collect::<Result<Vec<_>, _>>() {
+                Ok(jobs) => Self::Listed(jobs),
+                Err(_) => Self::Protocol,
+            }
+        } else {
+            Self::Listed(jobs.filter_map(Result::ok).collect())
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct JobResponse {

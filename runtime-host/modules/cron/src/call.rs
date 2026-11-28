@@ -219,7 +219,7 @@ impl CronCall {
     pub async fn terminal(&mut self, status: CronExecutionTerminalStatus) {
         self.detail.execution_status = Some(status.into());
         // The call's terminal status describes this admission, never the later native run.
-        if let Err(error) = self.context.update(&self.detail).await {
+        if let Err(error) = self.context.update_final_detail(&self.detail).await {
             report_error(error);
         }
     }

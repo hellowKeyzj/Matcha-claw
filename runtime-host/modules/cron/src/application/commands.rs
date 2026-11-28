@@ -3,10 +3,10 @@ use platform::endpoint::runtime_address::RuntimeEndpoint;
 use tokio::sync::oneshot;
 
 use crate::model::{
-    CronCreateCommand, CronDeleteCommand, CronHistoryCommand, CronHistoryOutcome, CronListOutcome,
-    CronTriggerResult, CronUpdateCommand,
+    CronCreateCommand, CronDeleteCommand, CronHistoryCommand, CronHistoryOutcome, CronTriggerResult,
+    CronUpdateCommand,
 };
-use crate::{call::CronCall, ports::CronRequestAdmissionClosed};
+use crate::{call::CronCall, ports::CronRequestAdmissionClosed, projection::ListResult};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum CronOwnerKey {
@@ -65,7 +65,7 @@ pub(crate) enum CronCommand {
     Trigger {
         endpoint: RuntimeEndpoint,
         job_id: String,
-        call: Option<CronCall>,
+        call: CronCall,
         reply: oneshot::Sender<Result<CronTriggerResult, CronRequestAdmissionClosed>>,
     },
     CancelOperations {
@@ -77,7 +77,7 @@ pub(crate) enum CronQuery {
     List {
         endpoint: RuntimeEndpoint,
         call: Option<CronCall>,
-        reply: oneshot::Sender<CronListOutcome>,
+        reply: oneshot::Sender<ListResult>,
     },
     LoadHistory {
         endpoint: RuntimeEndpoint,

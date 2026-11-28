@@ -172,6 +172,7 @@ impl From<WorkspaceStatFailure> for Outcome {
     fn from(error: WorkspaceStatFailure) -> Self {
         match error {
             WorkspaceStatFailure::InvalidPath => Self::InvalidPath,
+            WorkspaceStatFailure::NotFound => Self::NotFile,
             WorkspaceStatFailure::Unavailable => Self::Unavailable,
         }
     }
@@ -219,6 +220,7 @@ impl From<WorkspaceMediaFailure> for Outcome {
             WorkspaceMediaFailure::Unavailable => Self::Unavailable,
             WorkspaceMediaFailure::NotFile => Self::NotFile,
             WorkspaceMediaFailure::TooLarge => Self::TooLarge,
+            WorkspaceMediaFailure::OutcomeUnknown => Self::OutcomeUnknown,
         }
     }
 }

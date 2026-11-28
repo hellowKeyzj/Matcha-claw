@@ -39,17 +39,11 @@ where
             control_input,
             mut control_output,
         } = app;
-        let mcp = crate::mcp::Discovery::prepare(
+        let mut mcp = crate::mcp::Discovery::prepare(
             &input.open_claw.runtime_host_mcp_state_dir,
             runtime_host_transport_port,
         )
         .map_err(|_| ControlError::Transport("MCP discovery"))?;
-        crate::mcp::project_matcha(
-            &input.matcha.storage_root,
-            &input.open_claw.runtime_host_mcp_executable,
-            &input.open_claw.runtime_host_mcp_state_dir,
-        )
-        .map_err(|_| ControlError::Transport("Matcha MCP projection"))?;
         let verifier = Arc::new(tokio::sync::Mutex::new(verifier));
         let mut runtime = match runtime::start(input, Arc::clone(&verifier)).await {
             Ok(runtime) => runtime,
@@ -78,9 +72,13 @@ where
             .await
             .is_err()
         {
-            let _ = shutdown_runtime(&mut runtime).await;
-            return Err(ControlError::Transport("provider credential resolver"));
+            return Err(shutdown_after_failure(
+                &mut runtime,
+                ControlError::Transport("provider credential resolver"),
+            )
+            .await);
         }
+        runtime.handles.wiki.start_source_watch();
         let provider_private_resolver = Arc::new(provider_private_resolver);
         if runtime
             .handles
@@ -90,8 +88,11 @@ where
             .await
             .is_err()
         {
-            let _ = shutdown_runtime(&mut runtime).await;
-            return Err(ControlError::Transport("session credential resolver"));
+            return Err(shutdown_after_failure(
+                &mut runtime,
+                ControlError::Transport("session credential resolver"),
+            )
+            .await);
         }
         if runtime
             .handles
@@ -101,14 +102,13 @@ where
             .await
             .is_err()
         {
-            let _ = shutdown_runtime(&mut runtime).await;
-            return Err(ControlError::Transport("connector credential resolver"));
+            return Err(shutdown_after_failure(
+                &mut runtime,
+                ControlError::Transport("connector credential resolver"),
+            )
+            .await);
         }
 
-        if runtime.handles.security.recover_pending().await.is_err() {
-            let _ = shutdown_runtime(&mut runtime).await;
-            return Err(ControlError::Transport("security emergency recovery"));
-        }
         let install_plan = prepare_module_install(InstallModulesInput {
             handles: &runtime.handles,
             verifier: Arc::clone(&verifier),
@@ -122,19 +122,24 @@ where
         });
         let route_snapshot = install_plan.route_snapshot();
         let router = crate::http::Router::new(route_snapshot.clone());
-        if let Err(error) = runtime
+        let route_registration = runtime
             .host_mut()
-            .register_route_effects(&route_snapshot, router.clone())
-        {
-            let _ = shutdown_runtime(&mut runtime).await;
-            return Err(ControlError::ModuleInstall(error));
+            .register_route_effects(&route_snapshot, router.clone());
+        drop(route_snapshot);
+        if let Err(error) = route_registration {
+            return Err(
+                shutdown_after_failure(&mut runtime, ControlError::ModuleInstall(error)).await,
+            );
         }
         let private_control_catalog =
             match install_plan.install(&runtime.host_mut().module_effect_registrations()) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
-                    let _ = shutdown_runtime(&mut runtime).await;
-                    return Err(ControlError::ModuleInstall(error));
+                    return Err(shutdown_after_failure(
+                        &mut runtime,
+                        ControlError::ModuleInstall(error),
+                    )
+                    .await);
                 }
             };
         let private_control = PrivateControlRegistry::from_snapshot(
@@ -147,8 +152,11 @@ where
         {
             Ok(transport) => transport,
             Err(_) => {
-                let _ = shutdown_runtime(&mut runtime).await;
-                return Err(ControlError::Transport("http server"));
+                return Err(shutdown_after_failure(
+                    &mut runtime,
+                    ControlError::Transport("http server"),
+                )
+                .await);
             }
         };
         if let Some(credentials) = runtime.handles.sealed_resource.matcha_reader_credentials() {
@@ -158,8 +166,12 @@ where
             ) {
                 Ok(source) => source,
                 Err(_) => {
-                    let _ = shutdown_runtime(&mut runtime).await;
-                    return Err(ControlError::Transport("sealed reader source"));
+                    drop(http_server);
+                    return Err(shutdown_after_failure(
+                        &mut runtime,
+                        ControlError::Transport("sealed reader source"),
+                    )
+                    .await);
                 }
             };
             if runtime
@@ -168,14 +180,31 @@ where
                 .set_sealed_reader_source(source)
                 .is_err()
             {
-                let _ = shutdown_runtime(&mut runtime).await;
-                return Err(ControlError::Transport("sealed reader source"));
+                drop(http_server);
+                return Err(shutdown_after_failure(
+                    &mut runtime,
+                    ControlError::Transport("sealed reader source"),
+                )
+                .await);
             }
         }
         runtime.spawn_owner();
-        if mcp.publish().is_err() {
-            let _ = shutdown_runtime(&mut runtime).await;
-            return Err(ControlError::Transport("MCP discovery"));
+        if let Err(error) = mcp.publish() {
+            drop(http_server);
+            let retirement = mcp.retire();
+            platform::trace::runtime_trace("host.service.result", || {
+                serde_json::json!({
+                    "resultSource": "mcp_discovery_publish",
+                    "outcome": if error.commit_unknown() { "commit_unknown" } else { "publish_failed" },
+                    "cleanupFailed": error.cleanup_failed(),
+                    "retirementFailed": retirement.is_err(),
+                })
+            });
+            return Err(shutdown_after_failure(
+                &mut runtime,
+                ControlError::Transport("MCP discovery"),
+            )
+            .await);
         }
         let (mut http_server, http_completion) = http_server.into_scoped_extension();
         runtime.http_completion = Some(http_completion);
@@ -188,14 +217,23 @@ where
         .await;
         trace_service_result("control", &result);
         http_server.dispose_all_lifo().await;
-        let http_result = match runtime.http_completion.take() {
-            Some(completion) => match completion.await {
+        let http_result = if let Some(completion) = runtime.http_completion.take() {
+            let result = match completion.await {
                 Ok(Ok(())) => Ok(()),
                 _ => Err(ControlError::Transport("http server")),
-            },
-            None => Ok(()),
+            };
+            trace_service_result("http", &result);
+            result
+        } else {
+            // Private control already observed and reported the listener exit.
+            Ok(())
         };
-        trace_service_result("http", &http_result);
+        if mcp.retire().is_err() {
+            platform::trace::runtime_trace(
+                "host.service.result",
+                || serde_json::json!({ "resultSource": "mcp_discovery_retire", "outcome": "transport" }),
+            );
+        }
         let shutdown = shutdown_runtime(&mut runtime).await;
         trace_service_result("shutdown", &shutdown);
         result.and(http_result).and(shutdown)
@@ -234,4 +272,12 @@ async fn shutdown_runtime(runtime: &mut runtime::RuntimeService) -> Result<(), C
         .as_mut()
         .expect("runtime owner must be spawned");
     shutdown_host(owner).await
+}
+
+pub(super) async fn shutdown_after_failure(
+    runtime: &mut runtime::RuntimeService,
+    primary: ControlError,
+) -> ControlError {
+    let _ = shutdown_runtime(runtime).await;
+    primary
 }

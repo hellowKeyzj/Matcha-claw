@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 use crate::api::SecurityHandle;
 
 pub mod emergency;
-mod native_policy;
+pub(crate) mod native_policy;
 pub mod policy;
 
 const SHORT_DEADLINE: Duration = Duration::from_secs(5);

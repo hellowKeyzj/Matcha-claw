@@ -310,7 +310,7 @@ fn trace_failure(step: &'static str, error: &Failure) {
             _ => match error {
                 Failure::InvalidInput => "invalid_identity",
                 Failure::InvalidReadback => "readback_mismatch",
-                Failure::Native(_) => "rpc_failed",
+                Failure::Native(_) | Failure::HistoryChanged(_) => "rpc_failed",
             },
         };
         json!({

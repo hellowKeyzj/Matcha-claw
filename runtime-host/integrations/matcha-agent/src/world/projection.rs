@@ -1,6 +1,6 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use platform::state_dir::CanonicalStateDir;
 use hmac::{Hmac, Mac};
+use platform::state_dir::{CanonicalStateDir, StateFileReplaceError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;
@@ -18,6 +18,12 @@ pub struct ProjectionError {
 impl ProjectionError {
     pub fn reason(&self) -> VerificationFailure {
         VerificationFailure::Configuration
+    }
+
+    pub fn retryable(&self) -> bool {
+        self.source
+            .downcast_ref::<StateFileReplaceError>()
+            .is_some_and(StateFileReplaceError::retryable)
     }
 
     fn caused_by(source: impl std::error::Error + Send + Sync + 'static) -> Self {
@@ -97,7 +103,9 @@ impl WorldRuntimeHost {
 
     pub fn revoke_projection(&self) -> Result<(), ProjectionError> {
         self.directory
-            .replace_regular_file_bounded(FILE_NAME, b"{}", 4096)
+            .open()
+            .map_err(ProjectionError::caused_by)?
+            .replace_regular_file_bounded_detailed(FILE_NAME, b"{}", 4096)
             .map_err(ProjectionError::caused_by)
     }
 
@@ -143,9 +151,14 @@ impl WorldRuntimeHost {
 
 pub(super) fn canonical(value: Value) -> Value {
     match value {
-        Value::Object(object) => Value::Object(object.into_iter()
-            .map(|(key, value)| (key, canonical(value)))
-            .collect::<std::collections::BTreeMap<_, _>>().into_iter().collect()),
+        Value::Object(object) => Value::Object(
+            object
+                .into_iter()
+                .map(|(key, value)| (key, canonical(value)))
+                .collect::<std::collections::BTreeMap<_, _>>()
+                .into_iter()
+                .collect(),
+        ),
         Value::Array(values) => Value::Array(values.into_iter().map(canonical).collect()),
         value => value,
     }

@@ -13,7 +13,11 @@ use std::{
 
 use windows_sys::{
     Wdk::{Foundation::OBJECT_ATTRIBUTES, Storage::FileSystem as NFS},
-    Win32::{Foundation as F, Storage::FileSystem as FS, System::IO::IO_STATUS_BLOCK},
+    Win32::{
+        Foundation as F,
+        Storage::FileSystem as FS,
+        System::IO::IO_STATUS_BLOCK,
+    },
 };
 
 use super::{StateDirError, StateFileReplaceError};
@@ -147,7 +151,8 @@ impl StateDirHandle {
                 | NFS::FILE_OPEN_REPARSE_POINT
                 | NFS::FILE_SYNCHRONOUS_IO_NONALERT,
             FS::FILE_SHARE_READ,
-        )?
+        )
+        .map_err(|_| StateDirError)?
         else {
             return Ok(None);
         };
@@ -196,6 +201,7 @@ impl StateDirHandle {
                 return Err(StateDirError);
             }
             rename_into_place(&temporary, self, &target, false)
+                .map_err(|_| StateDirError)
         })();
         match result {
             Ok(true) => Ok(true),
@@ -229,20 +235,67 @@ impl StateDirHandle {
         let mut temporary = create_temporary_file(self)?;
         if write_all(&temporary, contents).is_err()
             || unsafe { FS::FlushFileBuffers(temporary.as_raw_handle() as F::HANDLE) } == 0
-            || rename_into_place(&temporary, self, &target, true).is_err()
         {
             return Err(StateFileReplaceError {
                 commit_unknown: false,
                 cleanup_failed: remove_file(&mut temporary).is_err(),
+                retryable: false,
+            });
+        }
+        if let Err(error) = rename_into_place(&temporary, self, &target, true) {
+            let cleanup_failed = remove_file(&mut temporary).is_err();
+            return Err(StateFileReplaceError {
+                commit_unknown: false,
+                cleanup_failed,
+                retryable: !cleanup_failed
+                    && (error == F::STATUS_SHARING_VIOLATION
+                        // Legacy replacement can deny access when the destination denies DELETE sharing.
+                        || error == F::STATUS_ACCESS_DENIED
+                            && matches!(
+                                open_relative(
+                                    self.raw_handle(),
+                                    &target,
+                                    FS::DELETE | FS::SYNCHRONIZE,
+                                    NFS::FILE_NON_DIRECTORY_FILE
+                                        | NFS::FILE_OPEN_REPARSE_POINT
+                                        | NFS::FILE_SYNCHRONOUS_IO_NONALERT,
+                                    FS::FILE_SHARE_READ | FS::FILE_SHARE_WRITE | FS::FILE_SHARE_DELETE,
+                                ),
+                                Err(F::STATUS_SHARING_VIOLATION)
+                            )),
             });
         }
         if unsafe { FS::FlushFileBuffers(temporary.as_raw_handle() as F::HANDLE) } == 0 {
             return Err(StateFileReplaceError {
                 commit_unknown: true,
                 cleanup_failed: false,
+                retryable: false,
             });
         }
         Ok(())
+    }
+
+    /// Removes a non-directory entry relative to this directory, without following links.
+    pub fn remove_file(&self, name: &str) -> Result<(), StateDirError> {
+        if name.contains(['\0', ':']) {
+            return Err(StateDirError);
+        }
+        let name = relative_name(name)?;
+        let Some(mut file) = open_relative(
+            self.raw_handle(),
+            &name,
+            FS::DELETE | FS::FILE_READ_ATTRIBUTES | FS::SYNCHRONIZE,
+            NFS::FILE_NON_DIRECTORY_FILE
+                | NFS::FILE_OPEN_REPARSE_POINT
+                | NFS::FILE_SYNCHRONOUS_IO_NONALERT,
+            FS::FILE_SHARE_READ,
+        )
+        .map_err(|_| StateDirError)?
+        else {
+            return Ok(());
+        };
+        verify_regular_file(file.as_raw_handle() as F::HANDLE)?;
+        remove_file(&mut file)
     }
 
     pub fn read_regular_file_bounded(
@@ -291,7 +344,8 @@ fn open_directory_relative(
         FS::FILE_LIST_DIRECTORY | FS::FILE_READ_ATTRIBUTES | FS::SYNCHRONIZE,
         NFS::FILE_DIRECTORY_FILE | NFS::FILE_OPEN_REPARSE_POINT | NFS::FILE_SYNCHRONOUS_IO_NONALERT,
         FS::FILE_SHARE_READ | FS::FILE_SHARE_WRITE | FS::FILE_SHARE_DELETE,
-    )?
+    )
+    .map_err(|_| StateDirError)?
     else {
         return Ok(None);
     };
@@ -311,7 +365,8 @@ fn open_file_relative(
             | NFS::FILE_OPEN_REPARSE_POINT
             | NFS::FILE_SYNCHRONOUS_IO_NONALERT,
         FS::FILE_SHARE_READ | FS::FILE_SHARE_WRITE | FS::FILE_SHARE_DELETE,
-    )?
+    )
+    .map_err(|_| StateDirError)?
     else {
         return Ok(None);
     };
@@ -325,7 +380,7 @@ fn open_relative(
     access: u32,
     options: u32,
     share: u32,
-) -> Result<Option<OwnedHandle>, StateDirError> {
+) -> Result<Option<OwnedHandle>, F::NTSTATUS> {
     let mut object_name = unicode_string(name);
     let attributes = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
@@ -356,7 +411,7 @@ fn open_relative(
         return Ok(None);
     }
     if result < 0 {
-        return Err(StateDirError);
+        return Err(result);
     }
     // SAFETY: NtCreateFile returned a new owned handle.
     Ok(Some(unsafe {
@@ -500,11 +555,11 @@ fn rename_into_place(
     state_dir: &StateDirHandle,
     target: &[u16],
     replace: bool,
-) -> Result<bool, StateDirError> {
+) -> Result<bool, F::NTSTATUS> {
     let header_length = offset_of!(NFS::FILE_RENAME_INFORMATION, FileName);
     let total_length = header_length
         .checked_add(size_of_val(target))
-        .ok_or(StateDirError)?;
+        .ok_or(F::STATUS_INVALID_PARAMETER)?;
     let mut information = vec![0_u64; total_length.div_ceil(size_of::<u64>())];
     let bytes = information.as_mut_ptr().cast::<u8>();
     // SAFETY: the u64 allocation supplies adequate alignment for FILE_RENAME_INFORMATION, and
@@ -532,7 +587,7 @@ fn rename_into_place(
     if !replace && result == F::STATUS_OBJECT_NAME_COLLISION {
         Ok(false)
     } else if result < 0 {
-        Err(StateDirError)
+        Err(result)
     } else {
         Ok(true)
     }
@@ -712,7 +767,8 @@ pub(super) fn open_existing(path: &Path) -> Result<(PathBuf, StateDirIdentity), 
                 | NFS::FILE_OPEN_REPARSE_POINT
                 | NFS::FILE_SYNCHRONOUS_IO_NONALERT,
             FS::FILE_SHARE_READ | FS::FILE_SHARE_WRITE,
-        )?
+        )
+        .map_err(|_| StateDirError)?
         .ok_or(StateDirError)?;
         verify_attributes(directory.as_raw_handle() as F::HANDLE)?;
         custody.push(directory);

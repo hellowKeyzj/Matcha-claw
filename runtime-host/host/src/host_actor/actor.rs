@@ -7,11 +7,6 @@ use crate::{
 
 use super::{ActorExit, HostStatePublisher, ShutdownReply};
 
-enum Next {
-    Shutdown(ShutdownReply),
-    Event(Option<HostEvent>),
-}
-
 pub(super) async fn run(
     mut host: Host,
     mut events: HostEvents,
@@ -21,53 +16,38 @@ pub(super) async fn run(
 ) -> ActorExit {
     let mut events_open = true;
     state.publish(host.state());
-    loop {
-        let next = next(Some(&mut events), &mut events_open, &mut shutdown).await;
-        match next {
-            Next::Shutdown(reply) => {
-                return super::shutdown::requested(&mut host, reply, &mut shutdown).await;
-            }
-            Next::Event(Some(event)) => {
-                if matches!(
-                    event,
-                    HostEvent::OpenClawRuntime | HostEvent::MatchaLifecycle(_)
-                ) {
-                    state.publish(host.state());
-                }
-                tokio::select! {
-                    biased;
-                    // A consumed event may be discarded only when leaving for shutdown.
-                    Some(reply) = shutdown.recv() => {
-                        return super::shutdown::requested(&mut host, reply, &mut shutdown).await;
-                    }
-                    result = output.send(event) => {
-                        if result.is_err() {
-                            return super::shutdown::immediate(&mut host).await;
-                        }
-                    }
-                }
-            }
-            Next::Event(None) => events_open = false,
+    let reply = loop {
+        let event = tokio::select! {
+            biased;
+            Some(reply) = shutdown.recv() => break Some(reply),
+            event = events.next(), if events_open => event,
+        };
+        let Some(event) = event else {
+            events_open = false;
+            continue;
+        };
+        if matches!(
+            event,
+            HostEvent::OpenClawRuntime | HostEvent::MatchaLifecycle(_)
+        ) {
+            state.publish(host.state());
         }
-    }
-}
-
-async fn next(
-    mut events: Option<&mut HostEvents>,
-    events_open: &mut bool,
-    shutdown: &mut mpsc::Receiver<ShutdownReply>,
-) -> Next {
-    tokio::select! {
-        biased;
-        Some(reply) = shutdown.recv() => Next::Shutdown(reply),
-        event = wait_for_events(&mut events), if *events_open => Next::Event(event),
-    }
-}
-
-async fn wait_for_events(events: &mut Option<&mut HostEvents>) -> Option<HostEvent> {
-    match events.as_deref_mut() {
-        Some(events) => events.next().await,
-        None => std::future::pending().await,
+        tokio::select! {
+            biased;
+            // A consumed event may be discarded only when leaving for shutdown.
+            Some(reply) = shutdown.recv() => break Some(reply),
+            result = output.send(event) => {
+                if result.is_err() {
+                    break None;
+                }
+            }
+        }
+    };
+    // No more events can be forwarded. Unblock publishers before joining their owners.
+    drop(events);
+    match reply {
+        Some(reply) => super::shutdown::requested(&mut host, reply, &mut shutdown).await,
+        None => super::shutdown::immediate(&mut host).await,
     }
 }
 

@@ -1,10 +1,11 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{io::Write, path::PathBuf, sync::Arc, time::Duration};
 
 use platform::mcp::{
     CallToolResult, CapabilityCatalog, CapabilityProvider, ProviderRegistration,
     ReadResourceFuture, Registry, ToolCallError, ToolResultFuture,
 };
 use serde_json::{Map, Value};
+use tokio::sync::oneshot;
 
 mod gateway;
 use gateway::Gateway;
@@ -16,26 +17,21 @@ pub(super) struct AppPlugins {
 impl AppPlugins {
     pub(super) async fn attach(state_dir: PathBuf, registry: &Registry) -> Result<Self, ()> {
         let gateway = Arc::new(Gateway::new(state_dir)?);
-        let (catalog, current) = match gateway.discovery().map_err(|_| ())? {
-            Some(discovery) => {
-                let catalog = gateway.catalog(&discovery, None).await?.ok_or(())?;
-                (
-                    CapabilityCatalog {
-                        tools: catalog.tools,
-                        resources: catalog.resources,
-                    },
-                    Some((discovery.identity, catalog.revision)),
-                )
-            }
-            None => (CapabilityCatalog::default(), None),
-        };
         let registration = registry
-            .register(gateway.clone(), catalog)
-            .map_err(|error| {
-                eprintln!("runtime-host mcp: {error}");
-            })?;
-        let watch = tokio::spawn(observe(gateway, registration, current));
-        Ok(Self { watch })
+            .register(gateway.clone(), CapabilityCatalog::default())
+            .map_err(|_| ())?;
+        let (first, ready) = oneshot::channel();
+        let provider = Self {
+            watch: tokio::spawn(observe(gateway, registration, first)),
+        };
+        // Preserve the first full list when Main responds promptly without making it a startup prerequisite.
+        let _ = tokio::time::timeout(Duration::from_secs(5), ready).await;
+        Ok(provider)
+    }
+
+    pub(super) async fn close(mut self) {
+        self.watch.abort();
+        let _ = (&mut self.watch).await;
     }
 }
 
@@ -67,63 +63,58 @@ impl CapabilityProvider for Gateway {
 async fn observe(
     gateway: Arc<Gateway>,
     registration: ProviderRegistration,
-    mut current: Option<(String, String)>,
+    first: oneshot::Sender<()>,
 ) {
+    let mut first = Some(first);
+    let mut current: Option<(String, String)> = None;
     let mut reported_unavailable = false;
     loop {
-        let discovery = gateway.discovery();
-        let response = match &discovery {
+        let healthy = match gateway.discovery() {
             Ok(Some(discovery)) => {
-                let revision = current
+                if current
                     .as_ref()
-                    .filter(|(identity, _)| identity == &discovery.identity)
-                    .map(|(_, revision)| revision.as_str());
-                gateway.catalog(discovery, revision).await
-            }
-            Ok(None) | Err(_) => Err(()),
-        };
-        match (discovery, response) {
-            (Ok(Some(discovery)), Ok(Some(catalog))) => {
-                current = publish(&registration, discovery.identity, catalog);
-                reported_unavailable = false;
-            }
-            (Ok(Some(_)), Ok(None)) => {
-                reported_unavailable = false;
-                continue;
-            }
-            (Ok(None), _) if current.is_none() => {}
-            (Err(error), _)
-                if error.kind() == std::io::ErrorKind::NotFound && current.is_none() => {}
-            _ => {
-                if !reported_unavailable {
-                    eprintln!(
-                        "runtime-host mcp: app plugin catalog unavailable; dynamic capabilities withdrawn"
-                    );
-                    reported_unavailable = true;
+                    .is_some_and(|(identity, _)| identity != &discovery.identity)
+                {
+                    let _ = registration.replace(CapabilityCatalog::default());
+                    current = None;
                 }
-                let _ = registration.replace(CapabilityCatalog::default());
-                current = None;
+                let revision = current.as_ref().map(|(_, revision)| revision.as_str());
+                match gateway.catalog(&discovery, revision).await {
+                    Ok(Some(catalog)) => {
+                        let accepted = registration
+                            .replace(CapabilityCatalog {
+                                tools: catalog.tools,
+                                resources: catalog.resources,
+                            })
+                            .is_ok();
+                        if accepted {
+                            current = Some((discovery.identity, catalog.revision));
+                        }
+                        accepted
+                    }
+                    Ok(None) => continue,
+                    Err(()) => false,
+                }
             }
+            Ok(None) => current.is_none(),
+            Err(_) => false,
+        };
+        if !healthy {
+            if current.take().is_some() {
+                let _ = registration.replace(CapabilityCatalog::default());
+            }
+            if !reported_unavailable {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "runtime-host mcp: app plugin catalog unavailable; dynamic capabilities withdrawn"
+                );
+            }
+        }
+        reported_unavailable = !healthy;
+        if let Some(first) = first.take() {
+            let _ = first.send(());
         }
         // Missing/failed gateways are rediscovered; calls and their side effects are never retried.
         tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-}
-
-fn publish(
-    registration: &ProviderRegistration,
-    identity: String,
-    catalog: gateway::Catalog,
-) -> Option<(String, String)> {
-    match registration.replace(CapabilityCatalog {
-        tools: catalog.tools,
-        resources: catalog.resources,
-    }) {
-        Ok(()) => Some((identity, catalog.revision)),
-        Err(error) => {
-            eprintln!("runtime-host mcp: {error}; app plugin catalog rejected");
-            let _ = registration.replace(CapabilityCatalog::default());
-            None
-        }
     }
 }

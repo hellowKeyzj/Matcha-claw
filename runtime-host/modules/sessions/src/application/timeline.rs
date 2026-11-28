@@ -188,6 +188,20 @@ pub struct ContentChunk {
     pub complete: bool,
 }
 
+impl ContentChunk {
+    pub(crate) fn matches_request(&self, content_ref: &str, offset: u64, limit: usize) -> bool {
+        self.content_ref == content_ref
+            && self.offset == offset
+            && self.text.len() <= limit
+            && !self.text.contains('\0')
+            && offset.checked_add(self.text.len() as u64) == Some(self.next_offset)
+            && self.next_offset <= self.total_bytes
+            && self.total_bytes <= MAX_SAFE_INTEGER
+            && self.complete == (self.next_offset == self.total_bytes)
+            && (self.complete || !self.text.is_empty())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ContentOutcome {
     Complete(ContentChunk),

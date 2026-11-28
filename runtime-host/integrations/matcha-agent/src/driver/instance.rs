@@ -165,7 +165,17 @@ pub fn build_peer(
     toolchain: Arc<NativeToolchain>,
     report_diagnostic: Arc<dyn Fn(StartupDiagnosticCategory) + Send + Sync>,
 ) -> Result<MatchaPeer, ConstructionError> {
-    Ok(MatchaPeerFactory::try_new(
+    build_peer_with_mcp_preset(input, secret, toolchain, report_diagnostic, None)
+}
+
+pub fn build_peer_with_mcp_preset(
+    input: MatchaAgentInput,
+    secret: Secret,
+    toolchain: Arc<NativeToolchain>,
+    report_diagnostic: Arc<dyn Fn(StartupDiagnosticCategory) + Send + Sync>,
+    mcp_preset: Option<connectors::ports::McpPreset<'_>>,
+) -> Result<MatchaPeer, ConstructionError> {
+    Ok(MatchaPeerFactory::prepare(
         MatchaPeerInput {
             server_executable: input.server_executable,
             cli_executable: input.cli_executable,
@@ -182,6 +192,7 @@ pub fn build_peer(
             guardian_executable: input.guardian_executable,
         },
         secret,
+        mcp_preset,
     )?
     .build())
 }

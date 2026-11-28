@@ -7,7 +7,7 @@ mod iab;
 pub(crate) mod route;
 mod stdio;
 
-pub(crate) use discovery::{Discovery, project_matcha};
+pub(crate) use discovery::Discovery;
 pub use stdio::run;
 
 const MAX_BYTES: usize = 1024 * 1024;

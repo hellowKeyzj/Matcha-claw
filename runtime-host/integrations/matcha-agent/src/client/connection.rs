@@ -1,16 +1,14 @@
 use std::{
     collections::HashMap,
-    future::poll_fn,
-    pin::Pin,
     sync::{
-        Arc, Mutex as SyncMutex,
+        Arc, Mutex as SyncMutex, Weak,
         atomic::{AtomicU8, Ordering},
     },
     time::Duration,
 };
 
 use futures_util::{
-    Sink, SinkExt, StreamExt,
+    SinkExt, StreamExt,
     stream::{SplitSink, SplitStream},
 };
 use serde_json::Value;
@@ -21,20 +19,20 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::{
     Error as SocketError, Message,
-    error::ProtocolError,
+    error::{CapacityError, ProtocolError},
     protocol::{CloseFrame, frame::coding::CloseCode},
 };
-use tokio_util::{
-    sync::CancellationToken,
-    task::{AbortOnDropHandle, TaskTracker},
-};
+use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use crate::protocol::wire::{self, JsonRpcId, JsonRpcMessage, JsonRpcRequest, JsonRpcResponse};
 
-use super::{Delivery, Error, REQUEST_DEADLINE, websocket::Socket};
+use super::{
+    Delivery, Error, Inner, REQUEST_DEADLINE, session_catalog,
+    websocket::{self, Socket},
+};
 
 const QUEUED: u8 = 0;
-const SENT: u8 = 1;
+const WRITING: u8 = 1;
 const CANCELLED: u8 = 2;
 const CLOSE_DEADLINE: Duration = Duration::from_secs(1);
 
@@ -62,21 +60,29 @@ struct Outbound {
     expires_at: Instant,
 }
 
+enum SocketTask {
+    Running(JoinHandle<Result<(), Error>>),
+    Settled(Result<(), Error>),
+}
+
+#[derive(Clone)]
+pub(super) enum Notifications {
+    None,
+    Ordered(mpsc::Sender<wire::JsonRpcNotification>),
+    Catalog(mpsc::Sender<()>),
+}
+
 pub(super) struct Connection {
     output: mpsc::Sender<Outbound>,
     pending: Pending,
     stopped: CancellationToken,
     failure: Arc<SyncMutex<Option<Error>>>,
-    task: Mutex<Option<JoinHandle<Result<(), Error>>>>,
+    task: Mutex<SocketTask>,
 }
 
 impl Connection {
-    pub(super) fn new(
-        socket: Socket,
-        notifications: Option<mpsc::Sender<wire::JsonRpcNotification>>,
-        tasks: &TaskTracker,
-        stopped: CancellationToken,
-    ) -> Self {
+    pub(super) fn new(socket: Socket, notifications: Notifications, owner: &Arc<Inner>) -> Self {
+        let stopped = owner.stopped.child_token();
         let (writer, reader) = socket.split();
         let (output, queued) = mpsc::channel(1);
         let pending = Arc::new(SyncMutex::new(HashMap::new()));
@@ -86,7 +92,7 @@ impl Connection {
         let requests = pending.clone();
         let failure = Arc::new(SyncMutex::new(None));
         let failed = failure.clone();
-        let task = tasks.spawn(async move {
+        let cleanup = async move {
             let closed_notifications = notifications.clone();
             let mut reader = AbortOnDropHandle::new(tokio::spawn(read_messages(
                 reader,
@@ -147,27 +153,29 @@ impl Connection {
             {
                 return Err(Error::local("transport", Delivery::Unknown));
             }
-            // Reuniting drops any unsent SplitSink slot; SENT requests remain Unknown.
+            // Reuniting drops any unsent SplitSink slot; writing requests remain Unknown.
             let mut socket = writer
                 .reunite(reader)
                 .map_err(|_| Error::local("protocol", Delivery::Unknown))?;
             close_socket(&mut socket, read_end, expires_at).await
+        };
+        let mut receipt = CleanupReceipt(Some(Arc::downgrade(owner)));
+        let task = owner.tasks.spawn(async move {
+            let result = cleanup.await;
+            receipt.settle(result.as_ref().err());
+            result
         });
         Self {
             output,
             pending,
             stopped,
             failure,
-            task: Mutex::new(Some(task)),
+            task: Mutex::new(SocketTask::Running(task)),
         }
     }
 
     pub(super) fn is_connected(&self) -> bool {
         !self.stopped.is_cancelled()
-    }
-
-    pub(super) async fn closed(&self) {
-        self.stopped.cancelled().await;
     }
 
     pub(super) fn stop(&self) {
@@ -192,6 +200,9 @@ impl Connection {
         let request = JsonRpcRequest::new(JsonRpcId::Number(id.into()), method, Some(params));
         let text = wire::encode(&request.into())
             .map_err(|_| Error::local("protocol", Delivery::NotSent))?;
+        if text.len() > websocket::MAX_OUTBOUND_MESSAGE_BYTES {
+            return Err(Error::local("request_too_large", Delivery::NotSent));
+        }
         let expires_at = Instant::now() + REQUEST_DEADLINE;
         let progress = Arc::new(AtomicU8::new(QUEUED));
         let (response, mut receiver) = oneshot::channel();
@@ -249,16 +260,16 @@ impl Connection {
     pub(super) async fn close(&self) -> Result<(), Error> {
         self.stop();
         let mut task = self.task.lock().await;
-        match task.as_mut() {
-            Some(join) => {
+        match &mut *task {
+            SocketTask::Running(join) => {
                 let result = joined(join.await);
-                task.take();
+                *task = SocketTask::Settled(result.clone());
                 if let Err(error) = &result {
                     trace_failure("owner_join", error);
                 }
                 result
             }
-            None => Ok(()),
+            SocketTask::Settled(result) => result.clone(),
         }
     }
 }
@@ -267,6 +278,31 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.stop();
         // The owner task completes cleanup and joins both socket halves even if its handle is dropped.
+    }
+}
+
+// Publish before the owner's tracker token is dropped, even without a close waiter.
+struct CleanupReceipt(Option<Weak<Inner>>);
+
+impl CleanupReceipt {
+    fn settle(&mut self, failure: Option<&Error>) {
+        let owner = self.0.take();
+        if let Some(error) = failure
+            && let Some(owner) = owner.and_then(|owner| owner.upgrade())
+        {
+            owner.record_socket_cleanup_failure(error);
+        }
+    }
+}
+
+impl Drop for CleanupReceipt {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            self.settle(Some(&Error::local(
+                "connection_task_failed",
+                Delivery::Unknown,
+            )));
+        }
     }
 }
 
@@ -305,58 +341,52 @@ async fn write_messages(
     mut queued: mpsc::Receiver<Outbound>,
     stopped: CancellationToken,
 ) -> Result<(SplitSink<Socket, Message>, WriteEnd), Error> {
-    let result = async {
-        loop {
-            let outbound = tokio::select! {
-                biased;
-                _ = stopped.cancelled() => return Ok(WriteEnd::Stopped),
-                outbound = queued.recv() => match outbound { Some(outbound) => outbound, None => return Ok(WriteEnd::Stopped) },
-            };
-            if outbound.progress.load(Ordering::Acquire) == CANCELLED {
-                continue;
+    loop {
+        let outbound = tokio::select! {
+            biased;
+            _ = stopped.cancelled() => return Ok((writer, WriteEnd::Stopped)),
+            outbound = queued.recv() => outbound,
+        };
+        let Some(Outbound {
+            text,
+            progress,
+            expires_at,
+        }) = outbound
+        else {
+            return Ok((writer, WriteEnd::Stopped));
+        };
+        let write = async {
+            if Instant::now() >= expires_at
+                || progress
+                    .compare_exchange(QUEUED, WRITING, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+            {
+                return Ok(());
             }
-            tokio::select! {
-                biased;
-                _ = stopped.cancelled() => return Ok(WriteEnd::Stopped),
-                ready = timeout_at(outbound.expires_at, poll_fn(|cx| Sink::poll_ready(Pin::new(&mut writer), cx))) => {
-                    if let Err(error) = ready.map_err(|_| Error::local("deadline", Delivery::NotSent))? {
-                        return write_error(error, Delivery::NotSent);
-                    }
-                },
-            }
-            if outbound.progress.compare_exchange(QUEUED, SENT, Ordering::AcqRel, Ordering::Acquire).is_err() {
-                continue;
-            }
-            if let Err(error) = Sink::start_send(Pin::new(&mut writer), Message::Text(outbound.text.into())) {
-                return write_error(error, Delivery::Unknown);
-            }
-            tokio::select! {
-                biased;
-                _ = stopped.cancelled() => return Ok(WriteEnd::Stopped),
-                flushed = timeout_at(outbound.expires_at, writer.flush()) => {
-                    if let Err(error) = flushed.map_err(|_| Error::local("deadline", Delivery::Unknown))? {
-                        return write_error(error, Delivery::Unknown);
-                    }
-                },
-            }
+            websocket::send_text(&mut writer, text).await
+        };
+        let result = tokio::select! {
+            biased;
+            _ = stopped.cancelled() => return Ok((writer, WriteEnd::Stopped)),
+            result = timeout_at(expires_at, write) => result,
+        };
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(
+                SocketError::ConnectionClosed
+                | SocketError::AlreadyClosed
+                | SocketError::Protocol(ProtocolError::SendAfterClosing),
+            )) => return Ok((writer, WriteEnd::CloseObserved)),
+            Ok(Err(_)) => return Err(Error::local("transport", Delivery::Unknown)),
+            Err(_) => return Err(Error::local("deadline", Delivery::Unknown)),
         }
-    }.await;
-    result.map(|end| (writer, end))
-}
-
-fn write_error(error: SocketError, delivery: Delivery) -> Result<WriteEnd, Error> {
-    match error {
-        SocketError::ConnectionClosed
-        | SocketError::AlreadyClosed
-        | SocketError::Protocol(ProtocolError::SendAfterClosing) => Ok(WriteEnd::CloseObserved),
-        _ => Err(Error::local("transport", delivery)),
     }
 }
 
 async fn read_messages(
     mut reader: SplitStream<Socket>,
     pending: Pending,
-    notifications: Option<mpsc::Sender<wire::JsonRpcNotification>>,
+    notifications: Notifications,
     stopped: CancellationToken,
 ) -> Result<(SplitStream<Socket>, ReadEnd), Error> {
     loop {
@@ -387,16 +417,21 @@ async fn read_messages(
                             let _ = awaited.response.send(response);
                         }
                     }
-                    JsonRpcMessage::Notification(notification) => {
-                        let output = notifications
-                            .as_ref()
-                            .ok_or_else(|| Error::local("protocol", Delivery::Unknown))?;
-                        tokio::select! {
-                            biased;
-                            _ = stopped.cancelled() => return Ok((reader, ReadEnd::Stopped)),
-                            sent = output.send(notification) => sent.map_err(|_| Error::local("connection_closed", Delivery::Unknown))?,
+                    JsonRpcMessage::Notification(notification) => match &notifications {
+                        Notifications::None => {
+                            return Err(Error::local("protocol", Delivery::Unknown));
                         }
-                    }
+                        Notifications::Ordered(output) => {
+                            tokio::select! {
+                                biased;
+                                _ = stopped.cancelled() => return Ok((reader, ReadEnd::Stopped)),
+                                sent = output.send(notification) => sent.map_err(|_| Error::local("connection_closed", Delivery::Unknown))?,
+                            }
+                        }
+                        Notifications::Catalog(output) => {
+                            session_catalog::deliver_invalidation(output, notification)?;
+                        }
+                    },
                     JsonRpcMessage::Request(_) => {
                         return Err(Error::local("protocol", Delivery::Unknown));
                     }
@@ -422,6 +457,7 @@ async fn read_messages(
 
 fn read_error(error: SocketError) -> Error {
     let phase = match error {
+        SocketError::Capacity(CapacityError::MessageTooLong { .. }) => "reader_capacity",
         SocketError::Protocol(ProtocolError::ResetWithoutClosingHandshake) => {
             "reader_reset_without_close"
         }

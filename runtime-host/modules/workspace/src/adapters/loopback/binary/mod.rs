@@ -223,6 +223,7 @@ pub(crate) fn map_stat_outcome(
             mtime_ms: receipt.mtime_ms(),
         }),
         Err(WorkspaceStatFailure::InvalidPath) => WorkspaceBinaryDelivery::InvalidPath,
+        Err(WorkspaceStatFailure::NotFound) => WorkspaceBinaryDelivery::NotFile,
         Err(WorkspaceStatFailure::Unavailable) => WorkspaceBinaryDelivery::Unavailable,
     }
 }

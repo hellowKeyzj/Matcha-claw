@@ -1,5 +1,8 @@
 use foundation::execution::{OwnedTask, OwnerRuntimeConfig, OwnerRuntimeSystem};
-use platform::call::{CallContext, CallRecorder, CallReceipt, CallStatus};
+use platform::{
+    call::{CallContext, CallRecorder, CallReceipt, CallStatus},
+    module::CapabilityDescriptorProvider,
+};
 use serde_json::Value;
 
 use crate::{
@@ -16,13 +19,10 @@ use crate::{
 #[derive(Clone)]
 pub struct SecurityModule {
     pub(crate) handle: SecurityHandle,
+    pub(crate) native_policy_provider: Option<CapabilityDescriptorProvider>,
 }
 
 impl SecurityModule {
-    pub(crate) fn new(handle: SecurityHandle) -> Self {
-        Self { handle }
-    }
-
     pub fn with_call_recorder(mut self, recorder: CallRecorder) -> Self {
         self.handle.recorder = Some(recorder);
         self
@@ -32,8 +32,8 @@ impl SecurityModule {
         self.handle.apply_saved_policy_projection().await
     }
 
-    pub async fn recover_pending(&self) -> Result<(), SecurityOwnerUnavailable> {
-        self.handle.recover_pending().await
+    pub async fn settle_pending_policy_after_ready(&self) -> Result<(), SecurityOwnerUnavailable> {
+        self.handle.settle_pending_policy_after_ready().await
     }
 }
 
@@ -146,7 +146,9 @@ impl SecurityHandle {
         self.admit(command, &context, &detail).await
     }
 
-    pub(crate) async fn recover_pending(&self) -> Result<(), SecurityOwnerUnavailable> {
+    pub(crate) async fn settle_pending_policy_after_ready(
+        &self,
+    ) -> Result<(), SecurityOwnerUnavailable> {
         let (reply, reply_rx) = tokio::sync::oneshot::channel();
         self.owner.send_command(SecurityCommand::RecoverPending { reply }).await
             .map_err(|_| SecurityOwnerUnavailable)?;
@@ -248,10 +250,16 @@ pub fn spawn_owner(
     system: &OwnerRuntimeSystem,
     input: SecurityOwnerInput,
 ) -> Result<(SecurityModule, OwnedTask<()>), ()> {
+    let native_policy_provider =
+        crate::adapters::loopback::native_policy::provider(input.runtime_directory.as_ref());
     let owner = SecurityOwner::new(input)?;
     let (handle, task) = system.spawn_owner(
         owner,
         OwnerRuntimeConfig::new(64, SecurityOwner::lane_retention()),
     );
-    Ok((SecurityModule::new(SecurityHandle::new(handle)), task))
+    let module = SecurityModule {
+        handle: SecurityHandle::new(handle),
+        native_policy_provider,
+    };
+    Ok((module, task))
 }

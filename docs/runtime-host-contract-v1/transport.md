@@ -27,22 +27,22 @@ Private control command envelope is internal to Electron ↔ Rust child delivery
 { "name": "host.health" }
 ```
 
-Current Host-private command vocabulary comes from installed private-control descriptors and is limited to:
-
-- `host.health`
-- `host.runtime.snapshot`
+Current Host-private command vocabulary comes from installed private-control descriptors: Host health and runtime snapshot, World setup/storage/evaluation, and Matcha IAB lease/run control.
 
 The wire timeout max is 120s and frame max is 1MiB. The command vocabulary is not HTTP route passthrough and not a business command enum; capability list/describe/execute, session send, team runtime, skills/plugins, fleet mutation and provider rules must stay in their owning module routes/facades.
 
-Sources: [control.ts](../../electron/main/runtime-host-delivery/control.ts)、[private_control.rs](../../runtime-host/host/src/module_registry/private_control.rs)、[module.rs](../../runtime-host/platform/src/module.rs)。
+The Host budgets 32 control tasks, including tasks waiting to enqueue an outcome. Before rejecting for capacity it reaps completed tasks without waiting. Only `iab.lease.release` and `iab.run.release` may take the last slot, and both still use the same validation and dispatch. A `CAPACITY_EXHAUSTED` receipt means the command was not dispatched. The reserve does not guarantee Electron admission, stdout delivery, or native cleanup confirmation.
+
+Sources: [control.ts](../../electron/main/runtime-host-delivery/control.ts)、[control loop](../../runtime-host/host/src/control/loop.rs)、[private_control.rs](../../runtime-host/host/src/module_registry/private_control.rs)、[module.rs](../../runtime-host/platform/src/module.rs)。
 
 ## 3. loopback product transport
 
 Renderer still calls the existing Electron Host API / preload IPC surface. Electron routes either remain main-owned or call signed loopback transports into Rust installed module routes. Rust HTTP substrate rules:
 
-- one listener bound by Host service startup;
+- one loopback listener bound by Host service startup; at the 128-connection limit the listener stops accepting until a connection is reaped or shutdown begins;
+- one request per connection; the 8 KiB request-head limit includes the delimiter, not any buffered body bytes. Body framing is fixed-length: malformed `Content-Length` and any `Transfer-Encoding` return 400 before routing;
 - route registry from installed module descriptors;
-- body policy, deadline and timeout response selected from matching route descriptor;
+- incomplete request heads have a separate 10-second read budget; after route selection the descriptor provides the body policy, deadline and timeout response. Route deadlines do not cover response writes, streams or upgrades;
 - response/stream/upgrade written from `platform::loopback::RouteOutcome`;
 - unknown route returns JSON 404;
 - no legacy root endpoint special-case in router.

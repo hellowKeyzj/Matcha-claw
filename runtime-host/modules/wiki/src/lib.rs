@@ -97,11 +97,12 @@ pub use adapters::mcp::{WikiMcpFacade, is_wiki_tool};
 #[derive(Clone)]
 pub struct WikiModule {
     handle: WikiHandle,
+    source_watch: owner::source_watcher::SourceWatchControl,
 }
 
 impl WikiModule {
-    fn new(handle: WikiHandle) -> Self {
-        Self { handle }
+    pub fn start_source_watch(&self) {
+        self.source_watch.start();
     }
 
     pub fn with_call_recorder(mut self, recorder: platform::call::CallRecorder) -> Self {
@@ -144,6 +145,15 @@ pub fn spawn_owner(
     system: &OwnerRuntimeSystem,
     input: WikiOwnerInput,
 ) -> Result<(WikiModule, OwnedTask<()>), WikiFailure> {
+    let (module, task) = spawn_owner_with_deferred_source_watch(system, input)?;
+    module.start_source_watch();
+    Ok((module, task))
+}
+
+pub fn spawn_owner_with_deferred_source_watch(
+    system: &OwnerRuntimeSystem,
+    input: WikiOwnerInput,
+) -> Result<(WikiModule, OwnedTask<()>), WikiFailure> {
     let (source_watch_control, source_watch_receiver) =
         owner::source_watcher::SourceWatchControl::channel();
     let owner = WikiOwner::new(input, source_watch_control.clone())?;
@@ -153,8 +163,11 @@ pub fn spawn_owner(
         OwnerRuntimeConfig::new(32, WikiOwner::lane_retention()),
     );
     let handle = WikiHandle::new(handle, shared.clone());
-    let mut source_watch_task =
-        owner::source_watcher::spawn(handle.clone(), source_watch_control, source_watch_receiver);
+    let mut source_watch_task = owner::source_watcher::spawn(
+        handle.clone(),
+        source_watch_control.clone(),
+        source_watch_receiver,
+    );
     let workflow_handle = handle.clone();
     let (task, shutdown) = OwnedTask::spawn(|cancellation| async move {
         let failed = tokio::select! {
@@ -196,5 +209,11 @@ pub fn spawn_owner(
         };
         assert!(!failed, "Wiki managed owner shutdown failed");
     });
-    Ok((WikiModule::new(handle.with_shutdown(shutdown)), task))
+    Ok((
+        WikiModule {
+            handle: handle.with_shutdown(shutdown),
+            source_watch: source_watch_control,
+        },
+        task,
+    ))
 }

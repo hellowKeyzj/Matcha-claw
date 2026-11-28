@@ -120,8 +120,8 @@ impl Delivery {
                 state: CancellationState::OutcomeUnknown,
                 ..
             }
-            | Self::Rejected => 409,
-            Self::Unavailable => 503,
+            | Self::Unavailable => 503,
+            Self::Rejected => 409,
         }
     }
 
@@ -348,7 +348,14 @@ pub(crate) fn handle(
                     team_id: response_team_id,
                     outcome: TeamDeleteState::OutcomeUnknown,
                 },
-                Ok(Err(_)) => Delivery::Rejected,
+                Ok(Err(error)) => match crate::application::team_runtime::store_fault_status(&error) {
+                    crate::TeamRuntimeStatus::OutcomeUnknown => Delivery::TeamDeleted {
+                        team_id: response_team_id,
+                        outcome: TeamDeleteState::OutcomeUnknown,
+                    },
+                    crate::TeamRuntimeStatus::Rejected => Delivery::Rejected,
+                    crate::TeamRuntimeStatus::Unavailable => Delivery::Unavailable,
+                },
                 Err(_) => Delivery::Unavailable,
             }
         }),

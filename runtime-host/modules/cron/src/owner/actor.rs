@@ -1,14 +1,19 @@
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+use std::{
+    panic::AssertUnwindSafe,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use foundation::execution::{
     LaneRetention, ObservationSink, OperationHandle, OwnerSpec, TraceContext,
 };
+use futures_util::FutureExt;
 use platform::call::CallStatus;
 use platform::endpoint::runtime_address::RuntimeEndpoint;
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc};
+use runtime_directory::RuntimeDriverIdentity;
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use crate::{
     application::{
@@ -17,15 +22,16 @@ use crate::{
     },
     call::{CronCall, ExecutionStatus, Outcome, safe_id},
     model::{
-        CronCreateCommand, CronDeleteCommand, CronDeleteOutcome, CronExecutionTerminalEvent,
-        CronExecutionTerminalStatus, CronHistoryCommand, CronHistoryOutcome,
-        CronJobMutationOutcome, CronListOutcome, CronRunHistoryFailure, CronTriggerResult,
+        CronCreateCommand, CronDeleteCommand, CronDeleteOutcome, CronExecutionAdmission,
+        CronExecutionTerminalEvent, CronExecutionTerminalStatus, CronHistoryCommand,
+        CronHistoryOutcome, CronJobMutationOutcome, CronRunHistoryFailure, CronTriggerResult,
         CronUpdateCommand,
     },
     ports::{
         CronRequestAdmission, CronRequestAdmissionClosed, CronRuntimeDirectory,
         CronSessionHistoryFailure, CronSessionHistoryPort,
     },
+    projection::ListResult,
 };
 
 const CRON_EXECUTION_CAPACITY: usize = 32;
@@ -58,12 +64,17 @@ pub(crate) struct CronGlobalState;
 pub(crate) struct CronLaneState;
 
 struct CronExecution {
-    job_id: String,
-    run_id: String,
-    handle: Option<OperationHandle<CronExecutionTerminalStatus>>,
-    call: Option<CronCall>,
-    join_failed: bool,
-    capacity: Option<OwnedSemaphorePermit>,
+    handle: OperationHandle<()>,
+    _capacity: OwnedSemaphorePermit,
+}
+
+enum TriggerAdmission {
+    Observe {
+        admission: CronExecutionAdmission,
+        capacity: OwnedSemaphorePermit,
+        events: Option<mpsc::Sender<CronExecutionTerminalEvent>>,
+    },
+    Uncorrelated(Result<CronTriggerResult, CronRequestAdmissionClosed>),
 }
 
 pub(crate) struct CronOwner {
@@ -144,14 +155,19 @@ impl OwnerSpec for CronOwner {
             endpoint,
             command,
             mut call,
-            reply,
+            mut reply,
         } = query
         else {
             unreachable!()
         };
         let outcome = match &call {
+            _ if reply.is_closed() => CronHistoryOutcome::Unavailable,
             Some(call) if !call.running().await => CronHistoryOutcome::Unavailable,
-            _ => load_history(&shared, endpoint, command).await,
+            _ => tokio::select! {
+                biased;
+                _ = reply.closed() => CronHistoryOutcome::Unavailable,
+                outcome = load_history(&shared, endpoint, command) => outcome,
+            },
         };
         if let Some(call) = &mut call {
             let (status, detail_outcome) = match &outcome {
@@ -180,23 +196,23 @@ impl OwnerSpec for CronOwner {
                 mut call,
                 reply,
             } => {
-                let outcome = match &call {
-                    Some(call) if !call.running().await => CronListOutcome::Unavailable,
+                let result = match &call {
+                    Some(call) if !call.running().await => ListResult::Unavailable,
                     _ => list(&shared, &endpoint).await,
                 };
                 if let Some(call) = &mut call {
-                    let (status, detail_outcome) = match &outcome {
-                        CronListOutcome::Listed(view) => {
-                            call.detail.item_count = Some(view.jobs.len());
+                    let (status, outcome) = match &result {
+                        ListResult::Listed(jobs) => {
+                            call.detail.item_count = Some(jobs.len());
                             (CallStatus::Succeeded, Outcome::Listed)
                         }
-                        CronListOutcome::Rejected => (CallStatus::Rejected, Outcome::Rejected),
-                        CronListOutcome::Protocol => (CallStatus::Failed, Outcome::Protocol),
-                        CronListOutcome::Unavailable => (CallStatus::Failed, Outcome::Unavailable),
+                        ListResult::Rejected => (CallStatus::Rejected, Outcome::Rejected),
+                        ListResult::Protocol => (CallStatus::Failed, Outcome::Protocol),
+                        ListResult::Unavailable => (CallStatus::Failed, Outcome::Unavailable),
                     };
-                    call.finish(status, detail_outcome).await;
+                    call.finish(status, outcome).await;
                 }
-                let _ = reply.send(outcome);
+                let _ = reply.send(result);
             }
             CronQuery::LoadHistory { .. } => unreachable!(),
         }
@@ -251,13 +267,27 @@ async fn execute_command(shared: &CronShared, command: CronCommand) {
             mut call,
             reply,
         } => {
-            let outcome = match &call {
-                Some(call) if !call.running().await => Err(CronRequestAdmissionClosed),
-                _ => trigger(shared, &endpoint, job_id, &mut call).await,
+            let admission = if call.running().await {
+                admit_trigger(shared, &endpoint, &job_id).await
+            } else {
+                TriggerAdmission::Uncorrelated(Err(CronRequestAdmissionClosed))
             };
-            if let Some(call) = &mut call {
-                call.finish_trigger(&outcome).await;
-            }
+            let outcome = match admission {
+                TriggerAdmission::Observe {
+                    admission,
+                    capacity,
+                    events,
+                } => {
+                    let recorded =
+                        register_execution(shared, job_id, admission, capacity, events, call);
+                    let _ = recorded.await;
+                    Ok(CronTriggerResult::Accepted)
+                }
+                TriggerAdmission::Uncorrelated(outcome) => {
+                    call.finish_trigger(&outcome).await;
+                    outcome
+                }
+            };
             let _ = reply.send(outcome);
         }
         CronCommand::CancelOperations { reply } => {
@@ -267,13 +297,13 @@ async fn execute_command(shared: &CronShared, command: CronCommand) {
     }
 }
 
-async fn list(shared: &CronShared, endpoint: &RuntimeEndpoint) -> CronListOutcome {
+async fn list(shared: &CronShared, endpoint: &RuntimeEndpoint) -> ListResult {
     if shared.admission.admit_cron_request().is_err() {
-        return CronListOutcome::Unavailable;
+        return ListResult::Unavailable;
     }
     match shared.runtime_directory.cron_ops(endpoint) {
-        Some(ops) => ops.list_cron_jobs().await,
-        None => CronListOutcome::Unavailable,
+        Some(ops) => ListResult::project(ops.list_cron_jobs().await, endpoint),
+        None => ListResult::Unavailable,
     }
 }
 
@@ -374,86 +404,96 @@ async fn delete(
     }
 }
 
-async fn trigger(
+async fn admit_trigger(
     shared: &CronShared,
     endpoint: &RuntimeEndpoint,
-    job_id: String,
-    call: &mut Option<CronCall>,
-) -> Result<CronTriggerResult, CronRequestAdmissionClosed> {
-    shared.admission.admit_cron_request()?;
+    job_id: &str,
+) -> TriggerAdmission {
+    if let Err(error) = shared.admission.admit_cron_request() {
+        return TriggerAdmission::Uncorrelated(Err(error));
+    }
     let Some(ops) = shared.runtime_directory.cron_ops(endpoint) else {
-        return Ok(CronTriggerResult::Unavailable);
+        return TriggerAdmission::Uncorrelated(Ok(CronTriggerResult::Unavailable));
     };
-    reap_active_executions(shared).await;
+    reap_active_executions(shared);
     let capacity = match shared.execution_capacity.clone().try_acquire_owned() {
         Ok(capacity) => capacity,
-        Err(_) => return Ok(CronTriggerResult::Unavailable),
+        Err(_) => return TriggerAdmission::Uncorrelated(Ok(CronTriggerResult::Unavailable)),
     };
-    let Some(events) = shared.events.clone() else {
-        return Ok(CronTriggerResult::Unavailable);
+    // Only OpenClaw has the legacy per-Run event. Matcha's directory uses native receipts.
+    let events = if endpoint.runtime_adapter_id()
+        == RuntimeDriverIdentity::open_claw().runtime_adapter_id()
+    {
+        let Some(events) = shared.events.clone() else {
+            return TriggerAdmission::Uncorrelated(Ok(CronTriggerResult::Unavailable));
+        };
+        Some(events)
+    } else {
+        None
     };
-    let admission = match ops.admit_cron_execution(job_id.clone()).await {
-        Ok(Ok(admission)) => admission,
-        Ok(Err(status)) => return Ok(status),
-        Err(_) => return Ok(CronTriggerResult::OutcomeUnknown),
-    };
-    let run_id = admission.run_id().to_owned();
-    let mut execution_call = call.take();
-    if let Some(call) = &mut execution_call {
-        call.detail.run_id = safe_id(&run_id);
-        call.detail.execution_status = Some(ExecutionStatus::Waiting);
-        call.finish_trigger(&Ok(CronTriggerResult::Accepted)).await;
+    match ops.admit_cron_execution(job_id.to_owned()).await {
+        Ok(Ok(admission)) => TriggerAdmission::Observe {
+            admission,
+            capacity,
+            events,
+        },
+        Ok(Err(outcome)) => TriggerAdmission::Uncorrelated(Ok(outcome)),
+        Err(_) => TriggerAdmission::Uncorrelated(Ok(CronTriggerResult::OutcomeUnknown)),
     }
-    let mut terminal_call = execution_call.clone();
-    let event_job_id = job_id.clone();
-    let event_run_id = run_id.clone();
-    let operation = if shared.observation.is_enabled() {
+}
+
+fn register_execution(
+    shared: &CronShared,
+    job_id: String,
+    admission: CronExecutionAdmission,
+    capacity: OwnedSemaphorePermit,
+    events: Option<mpsc::Sender<CronExecutionTerminalEvent>>,
+    mut call: CronCall,
+) -> oneshot::Receiver<()> {
+    let run_id = admission.run_id().to_owned();
+    call.detail.run_id = safe_id(&run_id);
+    call.detail.execution_status = Some(ExecutionStatus::Waiting);
+    let (reply, recorded) = oneshot::channel();
+    let observe = move |cancellation| async move {
+        call.finish_trigger(&Ok(CronTriggerResult::Accepted)).await;
+        let _ = reply.send(());
+        let status = match AssertUnwindSafe(admission.await_terminal(cancellation))
+            .catch_unwind()
+            .await
+        {
+            Ok(status) => status,
+            Err(_) => {
+                eprintln!("[cron] native execution observation panicked");
+                CronExecutionTerminalStatus::OutcomeUnknown
+            }
+        };
+        // Audit backpressure must not delay the legacy event.
+        if let Some(events) = events {
+            let _ = events.try_send(CronExecutionTerminalEvent::new(job_id, run_id, status));
+        }
+        call.terminal(status).await;
+    };
+    let handle = if shared.observation.is_enabled() {
         OperationHandle::spawn_observed(
             shared.observation.clone(),
             next_cron_execution_trace(),
             CRON_EXECUTION_TRACE_NAME,
-            move |cancellation| async move {
-                let status = admission.await_terminal(cancellation).await;
-                let _ = events.try_send(CronExecutionTerminalEvent::new(
-                    event_job_id,
-                    event_run_id,
-                    status,
-                ));
-                if let Some(call) = &mut terminal_call {
-                    call.terminal(status).await;
-                }
-                status
-            },
+            observe,
         )
         .0
     } else {
-        OperationHandle::spawn(move |cancellation| async move {
-            let status = admission.await_terminal(cancellation).await;
-            let _ = events.try_send(CronExecutionTerminalEvent::new(
-                event_job_id,
-                event_run_id,
-                status,
-            ));
-            if let Some(call) = &mut terminal_call {
-                call.terminal(status).await;
-            }
-            status
-        })
-        .0
+        OperationHandle::spawn(observe).0
     };
+    // The observation owns the admitted Run even if the keyed handler loses its reply.
     shared
         .active_executions
         .lock()
         .expect("cron execution registry poisoned")
         .push(Arc::new(AsyncMutex::new(CronExecution {
-            job_id,
-            run_id,
-            handle: Some(operation),
-            call: execution_call,
-            join_failed: false,
-            capacity: Some(capacity),
+            handle,
+            _capacity: capacity,
         })));
-    Ok(CronTriggerResult::Accepted)
+    recorded
 }
 
 async fn cancel_operations(shared: &CronShared) {
@@ -463,62 +503,33 @@ async fn cancel_operations(shared: &CronShared) {
         .expect("cron execution registry poisoned")
         .clone();
     for execution in &executions {
-        let execution = execution.lock().await;
-        if let Some(handle) = &execution.handle {
-            handle.cancel();
-        }
+        execution.lock().await.handle.cancel();
     }
     for execution in executions {
-        join_execution(shared, &execution).await;
+        // Keep the handle registered until join so shutdown can resume an interrupted drain.
+        let mut operation = execution.lock().await;
+        if operation.handle.join().await.is_err() {
+            eprintln!("[cron] execution observation did not join successfully");
+        }
+        shared
+            .active_executions
+            .lock()
+            .expect("cron execution registry poisoned")
+            .retain(|active| !Arc::ptr_eq(active, &execution));
     }
 }
 
-async fn reap_active_executions(shared: &CronShared) {
-    let executions = shared
-        .active_executions
-        .lock()
-        .expect("cron execution registry poisoned")
-        .clone();
-    for execution in executions {
-        let finished = execution.try_lock().is_ok_and(|execution| {
-            execution
-                .handle
-                .as_ref()
-                .is_none_or(OperationHandle::is_finished)
-        });
-        if finished {
-            join_execution(shared, &execution).await;
-        }
-    }
-}
-
-async fn join_execution(shared: &CronShared, entry: &Arc<AsyncMutex<CronExecution>>) {
-    let mut execution = entry.lock().await;
-    if let Some(handle) = &mut execution.handle {
-        let failed = handle.join().await.is_err();
-        execution.join_failed = failed;
-        execution.handle = None;
-        drop(execution.capacity.take());
-    }
-    if execution.join_failed {
-        if let Some(call) = &mut execution.call {
-            call.terminal(CronExecutionTerminalStatus::OutcomeUnknown)
-                .await;
-        }
-        if let Some(events) = &shared.events {
-            let _ = events.try_send(CronExecutionTerminalEvent::new(
-                execution.job_id.clone(),
-                execution.run_id.clone(),
-                CronExecutionTerminalStatus::OutcomeUnknown,
-            ));
-        }
-        execution.join_failed = false;
-    }
+fn reap_active_executions(shared: &CronShared) {
+    // Completed tasks have already settled; a different job never waits for their audit.
     shared
         .active_executions
         .lock()
         .expect("cron execution registry poisoned")
-        .retain(|active| !Arc::ptr_eq(active, entry));
+        .retain(|execution| {
+            !execution
+                .try_lock()
+                .is_ok_and(|execution| execution.handle.is_finished())
+        });
 }
 
 fn next_cron_execution_trace() -> TraceContext {

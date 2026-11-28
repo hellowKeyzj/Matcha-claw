@@ -107,39 +107,21 @@ impl OwnerRuntimeTasks {
 
     pub(in crate::composition::host) async fn drain_and_join(
         &mut self,
+        terminal_failure: &mut Option<organization::OrganizationTerminalCloseError>,
     ) -> Result<(), OwnerRuntimeShutdownError> {
-        let world_closed = self
-            .world_quiesce
-            .lock()
-            .expect("world shutdown state poisoned")
-            .as_ref()
-            .is_some_and(world::QuiesceOutcome::mechanisms_closed);
-        if !world_closed {
-            let outcome = self
-                .world
-                .lock()
-                .await
-                .checked_quiesce(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
-                .await;
-            let closed = outcome.mechanisms_closed();
-            *self
-                .world_quiesce
-                .lock()
-                .expect("world shutdown state poisoned") = Some(outcome);
-            if !closed {
-                return Err(OwnerRuntimeShutdownError::World);
-            }
-            self.dispose_module_scope("world").await;
+        if self.shutdown_stage == OwnerShutdownStage::Closed {
+            return Ok(());
         }
+        if !quiesce_world(&self.world, &self.world_quiesce).await {
+            return Err(OwnerRuntimeShutdownError::World);
+        }
+        self.dispose_module_scope("world").await;
         if let Some(preparation) = &self.world_preparation {
             if preparation.shutdown().await.is_err() {
                 record_join_failure(&self.join_failures, "world-epoch-clock");
             }
         }
         self.check_joins()?;
-        if self.shutdown_stage == OwnerShutdownStage::Closed {
-            return Ok(());
-        }
         if self.shutdown_stage == OwnerShutdownStage::Running {
             self.organization_calls.shutdown_call_workflows().await;
             self.wiki_calls.shutdown_call_workflows().await;
@@ -164,10 +146,13 @@ impl OwnerRuntimeTasks {
             self.shutdown_stage = OwnerShutdownStage::SourceClosed;
         }
         if self.shutdown_stage == OwnerShutdownStage::SourceClosed {
-            self.session_terminal
-                .close_and_join_checked()
-                .await
-                .map_err(OwnerRuntimeShutdownError::OrganizationTerminal)?;
+            *terminal_failure = self.session_terminal.close_and_join_checked().await.err();
+            // Blocked retains a delivery error, not a live consumer.
+            if let Some(error) = *terminal_failure
+                && error != organization::OrganizationTerminalCloseError::Blocked
+            {
+                return Err(OwnerRuntimeShutdownError::OrganizationTerminal(error));
+            }
             self.shutdown_stage = OwnerShutdownStage::ConsumerClosed;
         }
         if self.shutdown_stage == OwnerShutdownStage::ConsumerClosed {
@@ -252,6 +237,27 @@ impl OwnerRuntimeTasks {
             scope.dispose_all_lifo().await;
         }
     }
+}
+
+async fn quiesce_world(
+    runtime: &tokio::sync::Mutex<world::WorldRuntime>,
+    settled: &Mutex<Option<world::QuiesceOutcome>>,
+) -> bool {
+    let mut runtime = runtime.lock().await;
+    if settled
+        .lock()
+        .expect("world shutdown state poisoned")
+        .as_ref()
+        .is_some_and(world::QuiesceOutcome::mechanisms_closed)
+    {
+        return true;
+    }
+    let outcome = runtime
+        .checked_quiesce(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
+        .await;
+    let closed = outcome.mechanisms_closed();
+    *settled.lock().expect("world shutdown state poisoned") = Some(outcome);
+    closed
 }
 
 fn is_runtime_dependency_scope(module_id: &'static str) -> bool {
@@ -538,9 +544,7 @@ pub(in crate::composition::host) fn spawn_runtime_owners(
                 ),
             ),
             session_delta,
-            terminal_hook: Some(
-                Arc::clone(&session_terminal) as Arc<dyn sessions_module::SessionTerminalHook>
-            ),
+            terminal_hook: Some(session_terminal.weak_hook()),
         },
     );
     let session_module = session_module.with_call_recorder(calls.clone());
@@ -623,7 +627,7 @@ pub(in crate::composition::host) fn spawn_runtime_owners(
     let vector_index =
         Arc::new(wiki::index::LanceWikiVectorIndex::new().map_err(|_| ConstructionError::Wiki)?)
             as Arc<dyn wiki::index::WikiVectorIndex>;
-    let (wiki, wiki_task) = wiki::spawn_owner(
+    let (wiki, wiki_task) = wiki::spawn_owner_with_deferred_source_watch(
         &owner_runtime_system,
         wiki::WikiOwnerInput::new(runtime_state_dir.clone())
             .with_vector_index(Some(vector_index))
@@ -802,12 +806,7 @@ pub(in crate::composition::host) fn spawn_runtime_owners(
         ScopedEffectKind::OwnerTask,
         "owner-task",
         move || async move {
-            let outcome = runtime
-                .lock()
-                .await
-                .checked_quiesce(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
-                .await;
-            *settled.lock().expect("world shutdown state poisoned") = Some(outcome);
+            quiesce_world(&runtime, &settled).await;
         },
     );
     Ok(RuntimeOwners {

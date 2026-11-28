@@ -1,16 +1,16 @@
-use super::{interaction, model::send_failure, model_selection, permission, thinking};
+use super::{catalog, interaction, model::send_failure, model_selection, permission, thinking};
 use crate::{
     client::Client,
     driver::MatchaRuntimeDriver,
     session::{
         model::{RunRecord, RunStatus, SessionId, SessionRecord, valid_agent_id, valid_uuid},
-        projection::parse_session_key,
+        projection::{parse_session_key, session_key},
         rpc::{self, Failure, FailureKind},
+        runs,
     },
 };
 use runtime_directory::RuntimeDriverIdentity;
-use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use sessions_module::{
     SessionFuture, SessionOps,
     abort::{SessionAbortCommand, SessionAbortOutcome},
@@ -26,15 +26,12 @@ use sessions_module::{
     },
     rename::{SessionRenameCommand, SessionRenameOutcome},
     send::{SessionSendCommand, SessionSendOutcome},
-    session_catalog::{
-        SessionCatalog, SessionCatalogCommand, SessionCatalogEntry, SessionCatalogOutcome,
-    },
+    session_catalog::{SessionCatalogCommand, SessionCatalogOutcome},
     session_history::{SessionHistoryCommand, SessionHistoryOutcome},
     session_permission::{SessionPermissionCommand, SessionPermissionOutcome},
     thinking::{SessionThinkingCommand, SessionThinkingOutcome},
     timeline,
 };
-use std::collections::HashSet;
 use tokio_util::sync::CancellationToken;
 
 impl SessionOps for MatchaRuntimeDriver {
@@ -54,7 +51,7 @@ impl SessionOps for MatchaRuntimeDriver {
         super::observation::prepare(self.session_handle(), self.renderer_events(), request)
     }
     fn agent_scoped_session_key(&self, agent: &str, id: &str) -> Option<String> {
-        (valid_agent_id(agent) && valid_uuid(id)).then(|| format!("matcha-agent:{agent}:{id}"))
+        (valid_agent_id(agent) && SessionId::is_valid(id)).then(|| session_key(agent, id))
     }
     fn abort_session<'a>(
         &'a self,
@@ -104,40 +101,8 @@ impl SessionOps for MatchaRuntimeDriver {
             if command.endpoint() != &identity.endpoint() {
                 return SessionCatalogOutcome::Unavailable;
             }
-            match records(&client).await {
-                Ok(records) => {
-                    SessionCatalogOutcome::Listed(SessionCatalog {
-                        sessions: records
-                            .into_iter()
-                            .map(|record| {
-                                SessionCatalogEntry {
-                            endpoint: identity.endpoint(),
-                            key: format!(
-                                "matcha-agent:{}:{}",
-                                record.agent_id,
-                                record.session_id.as_str()
-                            ),
-                            agent_id: record.agent_id,
-                            endpoint_session_id: record.session_id.as_str().to_owned(),
-                            ownership: None,
-                            label: record.title,
-                            display_name: record.display_name,
-                            model_state: record.model.as_deref().and_then(|model| {
-                                sessions_module::state::SessionModelState::selected_from_ref(model)
-                                    .ok()
-                            }).map(|mut model| {
-                                model.selection_id = record.model_selection_id;
-                                model
-                            }),
-                            updated_at: Some(record.updated_at_ms),
-                            preferred: Some(false),
-                            protocol_id: Some(identity.protocol_id().to_owned()),
-                            runtime_endpoint_id: Some(identity.endpoint_id()),
-                        }
-                            })
-                            .collect(),
-                    })
-                }
+            match catalog::load(&client, &identity).await {
+                Ok(catalog) => SessionCatalogOutcome::Listed(catalog),
                 Err(_) => SessionCatalogOutcome::Unavailable,
             }
         })
@@ -194,66 +159,72 @@ impl SessionOps for MatchaRuntimeDriver {
     ) -> SessionFuture<'a, SessionDeleteOutcome> {
         let client = self.native_client();
         Box::pin(async move {
-            let result = async {
-                if command.identity.validate().is_err()
-                    || command.identity.endpoint
-                        != sessions_module::state::SessionEndpoint::local(
-                            sessions_module::state::SessionProvider::MatchaAgent,
-                        )
-                {
-                    return Err(Failure::InvalidInput);
-                }
-                let (agent, id) = parse_session_key(&command.identity.session_key)
-                    .ok_or(Failure::InvalidInput)?;
-                if agent != command.identity.agent_id {
-                    return Err(Failure::InvalidInput);
-                }
-                let record = match rpc::get(&client, id, Some(agent)).await {
-                    Ok(record) => Some(record),
-                    Err(error) if error.native_kind() == Some("session_deleting") => Some(
-                        records(&client)
-                            .await?
-                            .into_iter()
-                            .find(|record| {
-                                record.session_id.as_str() == id && record.agent_id == agent
-                            })
-                            .ok_or(Failure::InvalidReadback)?,
-                    ),
-                    // A missing row is not proof of deletion. Only the Server's
-                    // agent-bound, completed tombstone can acknowledge a lost reply.
-                    Err(error) if error.is_not_found() => None,
-                    Err(error) => return Err(error),
-                };
-                if record.is_some_and(|record| record.status != "deleting") {
-                    let closed: SessionRecord = rpc::decode(
-                        rpc::call(&client, "sessions.close", json!({"sessionId":id})).await?,
-                    )?;
-                    if !closed.validate(id, Some(agent)) || closed.status != "closed" {
-                        return Err(Failure::InvalidReadback);
-                    }
-                }
-                let receipt = rpc::call(
-                    &client,
-                    "sessions.delete",
-                    json!({"sessionId":id,"expectedAgentId":agent}),
-                )
-                .await?;
-                if receipt.get("sessionId").and_then(|v| v.as_str()) != Some(id)
-                    || receipt.get("deleted").and_then(|v| v.as_bool()) != Some(true)
-                    || receipt.get("cleanupComplete").and_then(|v| v.as_bool()) != Some(true)
-                    || receipt.get("scope").and_then(|v| v.as_str()) != Some("session")
-                {
-                    return Err(Failure::InvalidReadback);
-                }
-                Ok(())
+            use SessionDeleteOutcome::{Succeeded, TargetRejected, Unknown};
+
+            if command.identity.validate().is_err()
+                || command.identity.endpoint
+                    != sessions_module::state::SessionEndpoint::local(
+                        sessions_module::state::SessionProvider::MatchaAgent,
+                    )
+            {
+                return TargetRejected;
             }
-            .await;
-            match result {
-                Ok(()) => SessionDeleteOutcome::Succeeded,
-                Err(error) if error.kind() == FailureKind::Rejected => {
-                    SessionDeleteOutcome::TargetRejected
+            let Some((agent, id)) = parse_session_key(&command.identity.session_key) else {
+                return TargetRejected;
+            };
+            if agent != command.identity.agent_id {
+                return TargetRejected;
+            }
+            let needs_close = match deletion_needs_close(&client, id, agent).await {
+                Ok(needs_close) => needs_close,
+                Err(error) if error.kind() == FailureKind::Rejected => return TargetRejected,
+                Err(_) => return Unknown,
+            };
+            if needs_close {
+                match rpc::call(&client, "sessions.close", json!({"sessionId":id})).await {
+                    Ok(value) => {
+                        let Ok(closed) = rpc::decode::<SessionRecord>(value) else {
+                            return Unknown;
+                        };
+                        if !closed.validate(id, Some(agent)) || closed.status != "closed" {
+                            return Unknown;
+                        }
+                    }
+                    Err(error) if error.native_kind() == Some("session_deleting") => {}
+                    Err(error) if error.is_not_found() => {
+                        // A close failure is not itself an absence readback.
+                        if !matches!(deletion_needs_close(&client, id, agent).await, Ok(false)) {
+                            return Unknown;
+                        }
+                    }
+                    Err(_) => return Unknown,
                 }
-                Err(_) => SessionDeleteOutcome::Unknown,
+            }
+            match rpc::call(
+                &client,
+                "sessions.delete",
+                json!({"sessionId":id,"expectedAgentId":agent}),
+            )
+            .await
+            {
+                Ok(receipt)
+                    if receipt["sessionId"].as_str() == Some(id)
+                        && receipt["deleted"] == true
+                        && receipt["cleanupComplete"] == true
+                        && receipt["scope"] == "session" =>
+                {
+                    Succeeded
+                }
+                Err(error)
+                    if error.kind() == FailureKind::Rejected
+                        && error
+                            .data()
+                            .and_then(|data| data.get("deleteStage"))
+                            .is_none() =>
+                {
+                    TargetRejected
+                }
+                _ => Unknown,
             }
         })
     }
@@ -434,7 +405,7 @@ impl SessionOps for MatchaRuntimeDriver {
             {
                 return Outcome::Unknown;
             }
-            let result = native.result.as_ref().filter(|result| {
+            let mut result = native.result.filter(|result| {
                 result["session_id"].as_str() == Some(record.session_id.as_str())
                     && result["input_message_id"].as_str().is_some_and(valid_uuid)
                     && match result.get("request_message_id") {
@@ -446,8 +417,9 @@ impl SessionOps for MatchaRuntimeDriver {
             });
             let measurement = if native.status.terminal() {
                 result
-                    .and_then(|result| result.get("native_measurement"))
-                    .cloned()
+                    .as_mut()
+                    .and_then(Value::as_object_mut)
+                    .and_then(|result| result.remove("native_measurement"))
                     .and_then(|value| serde_json::from_value(value).ok())
                     .map(SessionRunMeasurement::Available)
                     .unwrap_or_default()
@@ -460,9 +432,11 @@ impl SessionOps for MatchaRuntimeDriver {
                         && result["subtype"] == "success"
                         && result["is_error"] == false
                 })
-                .and_then(|result| result["result"].as_str())
-                .filter(|text| !text.is_empty())
-                .map(|text| vec![text.to_owned()])
+                .and_then(|mut result| result.as_object_mut()?.remove("result"))
+                .and_then(|value| match value {
+                    Value::String(text) if !text.is_empty() => Some(vec![text]),
+                    _ => None,
+                })
                 .unwrap_or_default();
             Outcome::Found(SessionRunRecord {
                 run_id: native.run_id,
@@ -592,92 +566,18 @@ impl SessionOps for MatchaRuntimeDriver {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CatalogPage {
-    sessions: Vec<SessionRecord>,
-    next_before_session_id: Option<String>,
-}
-async fn records(client: &Client) -> Result<Vec<SessionRecord>, Failure> {
-    let mut records = Vec::new();
-    let mut prior_page_ids = HashSet::new();
-    let mut before = None::<String>;
-    loop {
-        let mut params = json!({"limit":100});
-        if let Some(before) = &before {
-            params["beforeSessionId"] = json!(before);
+async fn deletion_needs_close(client: &Client, id: &str, agent: &str) -> Result<bool, Failure> {
+    match rpc::get(client, id, Some(agent)).await {
+        Ok(record) => Ok(record.status != "deleting"),
+        // Neither absence nor the deletion fence proves cleanup. The native
+        // delete still has to confirm it for this exact Agent and UUID.
+        Err(error) if error.is_not_found() || error.native_kind() == Some("session_deleting") => {
+            Ok(false)
         }
-        let page: CatalogPage = rpc::decode(rpc::call(client, "sessions.list", params).await?)?;
-        if page.sessions.iter().any(|record| {
-            !record.validate(record.session_id.as_str(), None)
-                || prior_page_ids.contains(&record.session_id)
-        }) {
-            return Err(Failure::InvalidReadback);
-        }
-        let next = page.next_before_session_id;
-        if next.is_some()
-            && (page
-                .sessions
-                .last()
-                .map(|record| record.session_id.as_str())
-                != next.as_deref()
-                || next == before)
-        {
-            return Err(Failure::InvalidReadback);
-        }
-        // Only earlier pages participate in duplicate checks; same-page duplicates remain accepted.
-        prior_page_ids.extend(page.sessions.iter().map(|record| record.session_id.clone()));
-        records.extend(page.sessions);
-        before = next;
-        if before.is_none() {
-            return Ok(records);
-        }
+        Err(error) => Err(error),
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct RunsPage {
-    pub runs: Vec<RunRecord>,
-    pub current_run: Option<RunRecord>,
-    pub latest_seq: u64,
-    pub next_before_run_id: Option<String>,
-}
-pub(super) async fn runs(
-    client: &Client,
-    id: &str,
-    before: Option<&str>,
-) -> Result<RunsPage, Failure> {
-    let mut params = json!({"sessionId":id,"limit":100});
-    if let Some(before) = before {
-        params["beforeRunId"] = json!(before);
-    }
-    let value = rpc::call(client, "runs.list", params).await?;
-    if value.get("currentRun").is_none() {
-        return Err(Failure::InvalidReadback);
-    }
-    let page: RunsPage = rpc::decode(value)?;
-    if page.latest_seq > sessions_module::state::MAX_SAFE_INTEGER
-        || page.runs.len() > 100
-        || page
-            .current_run
-            .as_ref()
-            .is_some_and(|run| !run.validate(id))
-        || page.runs.iter().enumerate().any(|(index, run)| {
-            !run.validate(id)
-                || page.runs[..index]
-                    .iter()
-                    .any(|prior| prior.run_id == run.run_id)
-        })
-        || (page.next_before_run_id.is_some()
-            && (page.runs.last().map(|run| run.run_id.as_str())
-                != page.next_before_run_id.as_deref()
-                || page.next_before_run_id.as_deref() == before))
-    {
-        return Err(Failure::InvalidReadback);
-    }
-    Ok(page)
-}
 async fn abort(client: &Client, command: SessionAbortCommand) -> SessionAbortOutcome {
     let result = async {
         let record = rpc::bound(
@@ -698,25 +598,9 @@ async fn abort(client: &Client, command: SessionAbortCommand) -> SessionAbortOut
                 }
                 vec![run]
             }
-            None => {
-                let mut selected = Vec::new();
-                let mut before = None;
-                loop {
-                    let page = runs(client, record.session_id.as_str(), before.as_deref()).await?;
-                    if page.runs.iter().any(|run| {
-                        selected
-                            .iter()
-                            .any(|prior: &RunRecord| prior.run_id == run.run_id)
-                    }) {
-                        return Err(Failure::InvalidReadback);
-                    }
-                    selected.extend(page.runs);
-                    before = page.next_before_run_id;
-                    if before.is_none() {
-                        break selected;
-                    }
-                }
-            }
+            None => runs::pending(client, record.session_id.as_str(), &CancellationToken::new())
+                .await?
+                .runs,
         };
         for run in selected.into_iter().filter(|run| !run.status.terminal()) {
             let returned: RunRecord =

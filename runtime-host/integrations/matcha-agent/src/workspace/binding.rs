@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
+use workspace_module::media::MAX_STAGED_MEDIA_BYTES;
 use workspace_module::{
     WorkspaceBinaryFailure, WorkspaceBinaryReceipt, WorkspaceDirectoryEntry,
     WorkspaceDirectoryFailure, WorkspaceDirectoryReceipt, WorkspaceListFailure, WorkspaceMediaFailure, WorkspaceMediaPath,
@@ -74,10 +75,10 @@ impl Binding {
         params
     }
 
-    pub async fn bytes(&self, path: &str) -> Result<Vec<u8>, WorkspaceMediaFailure> {
+    async fn bytes(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, WorkspaceMediaFailure> {
         let path = path.replace('\\', "/");
         self.client
-            .read_file(&self.agent_id, self.session_id.as_deref(), &path)
+            .read_file(&self.agent_id, self.session_id.as_deref(), &path, max_bytes)
             .await
             .map_err(media::failure)
     }
@@ -101,18 +102,16 @@ impl workspace_module::WorkspaceBinding for Binding {
             let path = relative_path.replace('\\', "/");
             let bytes = self
                 .client
-                .read_file(&self.agent_id, self.session_id.as_deref(), &path)
+                .read_file(&self.agent_id, self.session_id.as_deref(), &path, limit)
                 .await
                 .map_err(|error| match error.kind() {
                     "invalid_params"
                     | "workspace_link_forbidden"
                     | "workspace_hardlink_forbidden" => WorkspaceReadFailure::InvalidPath,
-                    "workspace_not_file" => WorkspaceReadFailure::NotFile,
+                    "workspace_not_found" | "workspace_not_file" => WorkspaceReadFailure::NotFile,
+                    "response_too_large" => WorkspaceReadFailure::TooLarge,
                     _ => WorkspaceReadFailure::Unavailable,
                 })?;
-            if bytes.len() > limit {
-                return Err(WorkspaceReadFailure::TooLarge);
-            }
             if bytes.contains(&0) {
                 return Err(WorkspaceReadFailure::Binary);
             }
@@ -131,18 +130,16 @@ impl workspace_module::WorkspaceBinding for Binding {
             let path = relative_path.replace('\\', "/");
             let bytes = self
                 .client
-                .read_file(&self.agent_id, self.session_id.as_deref(), &path)
+                .read_file(&self.agent_id, self.session_id.as_deref(), &path, limit)
                 .await
                 .map_err(|error| match error.kind() {
                     "invalid_params"
                     | "workspace_link_forbidden"
                     | "workspace_hardlink_forbidden" => WorkspaceBinaryFailure::InvalidPath,
-                    "workspace_not_file" => WorkspaceBinaryFailure::NotFile,
+                    "workspace_not_found" | "workspace_not_file" => WorkspaceBinaryFailure::NotFile,
+                    "response_too_large" => WorkspaceBinaryFailure::TooLarge,
                     _ => WorkspaceBinaryFailure::Unavailable,
                 })?;
-            if bytes.len() > limit {
-                return Err(WorkspaceBinaryFailure::TooLarge);
-            }
             let size = bytes.len() as u64;
             Ok(WorkspaceBinaryReceipt::new(name(&path), bytes, size))
         })
@@ -162,9 +159,10 @@ impl workspace_module::WorkspaceBinding for Binding {
                 )
                 .await
                 .map_err(|error| match error.kind() {
-                    "invalid_params" | "workspace_link_forbidden" => {
-                        WorkspaceStatFailure::InvalidPath
-                    }
+                    "invalid_params"
+                    | "workspace_link_forbidden"
+                    | "workspace_hardlink_forbidden" => WorkspaceStatFailure::InvalidPath,
+                    "workspace_not_found" => WorkspaceStatFailure::NotFound,
                     _ => WorkspaceStatFailure::Unavailable,
                 })?;
             if value["agentId"] != self.agent_id || value["path"] != path
@@ -319,7 +317,7 @@ impl workspace_module::WorkspaceBinding for Binding {
                 .session_id
                 .as_deref()
                 .ok_or(WorkspaceMediaFailure::Unavailable)?;
-            let bytes = self.bytes(relative_path).await?;
+            let bytes = self.bytes(relative_path, MAX_STAGED_MEDIA_BYTES).await?;
             media::stage(
                 &self.client,
                 &self.agent_id,
@@ -338,7 +336,7 @@ impl workspace_module::WorkspaceBinding for Binding {
         mime_type: &'a str,
     ) -> WorkspaceFuture<'a, WorkspaceMediaThumbnail, WorkspaceMediaFailure> {
         Box::pin(async move {
-            let bytes = self.bytes(relative_path).await?;
+            let bytes = self.bytes(relative_path, usize::MAX).await?;
             media::thumbnail(bytes, relative_path, mime_type).await
         })
     }
@@ -357,7 +355,7 @@ impl workspace_module::WorkspaceBinding for Binding {
                         relative_path,
                         mime_type,
                         ..
-                    } => match self.bytes(relative_path).await {
+                    } => match self.bytes(relative_path, usize::MAX).await {
                         Ok(bytes) => media::thumbnail(bytes, relative_path, mime_type).await,
                         Err(error) => Err(error),
                     },
@@ -394,7 +392,7 @@ impl workspace_module::WorkspaceBinding for Binding {
                     return Err(WorkspaceMediaFailure::InvalidPath);
                 };
                 prepared.push((
-                    self.bytes(relative_path).await?,
+                    self.bytes(relative_path, MAX_STAGED_MEDIA_BYTES).await?,
                     name(relative_path),
                     mime_type,
                 ));

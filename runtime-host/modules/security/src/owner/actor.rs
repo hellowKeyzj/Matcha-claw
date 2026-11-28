@@ -50,6 +50,7 @@ pub struct SecurityOwner {
 impl SecurityOwner {
     pub fn new(input: SecurityOwnerInput) -> Result<Self, ()> {
         let operation_receipts = Arc::new(SecurityOperationReceiptStore::open(&input.state_dir)?);
+        operation_receipts.recover_pending()?;
         Ok(Self {
             shared: SecurityShared {
                 runtime_directory: input.runtime_directory,
@@ -80,18 +81,19 @@ impl SecurityGlobalState {
             .map_err(|_| ())
     }
 
-    async fn recover_pending(&self, shared: &SecurityShared) -> Result<(), ()> {
-        let policy_recovery = self.serialize_effect(async {
+    async fn settle_pending_policy_after_ready(&self, shared: &SecurityShared) -> Result<(), ()> {
+        self.serialize_effect(async {
             let Some((revision, desired)) = self.policy_delivery.pending()? else {
                 return Ok(());
             };
-            let outcome = self.apply_policy_sync_effect(shared, desired).await;
+            let outcome = self
+                .sync_security_policy(shared, desired.into_policy())
+                .await
+                .unwrap_or(SecurityPolicyDeliveryOutcome::Unknown);
             self.policy_delivery
                 .settle(SecurityPolicyDeliverySettlement { revision, outcome })
         })
-        .await;
-        let operation_recovery = self.operation_receipts.recover_pending();
-        policy_recovery.and(operation_recovery)
+        .await
     }
 
     async fn replace_policy(
@@ -368,7 +370,7 @@ impl OwnerSpec for SecurityOwner {
                 }, effect).await;
             }
             SecurityCommand::RecoverPending { reply } => {
-                let _ = reply.send(state.recover_pending(&shared).await);
+                let _ = reply.send(state.settle_pending_policy_after_ready(&shared).await);
             }
             SecurityCommand::Emergency { correlation, call } => {
                 if call.running().await.is_err() {

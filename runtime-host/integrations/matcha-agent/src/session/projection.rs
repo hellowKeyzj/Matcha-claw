@@ -1,5 +1,8 @@
+use std::{borrow::Cow, io};
+
 use super::{
-    model::{valid_agent_id, valid_uuid},
+    content,
+    model::{SessionId, valid_agent_id},
     normalization::{self, UserPresentation},
     rpc::Failure,
 };
@@ -12,10 +15,16 @@ use sessions_module::state::{
 mod stream;
 pub(crate) use stream::Streaming;
 
+const SESSION_KEY_PREFIX: &str = "matcha-agent:";
+
+pub(super) fn session_key(agent: &str, id: &str) -> String {
+    format!("{SESSION_KEY_PREFIX}{agent}:{id}")
+}
+
 /// The address identifies a candidate; callers must verify Server agent ownership.
 pub fn parse_session_key(key: &str) -> Option<(&str, &str)> {
-    let (agent, id) = key.strip_prefix("matcha-agent:")?.split_once(':')?;
-    (valid_agent_id(agent) && valid_uuid(id)).then_some((agent, id))
+    let (agent, id) = key.strip_prefix(SESSION_KEY_PREFIX)?.split_once(':')?;
+    (valid_agent_id(agent) && SessionId::is_valid(id)).then_some((agent, id))
 }
 pub fn session_ownership_key(
     endpoint: RuntimeEndpoint,
@@ -30,45 +39,9 @@ pub fn session_ownership_key(
 pub(crate) struct Message {
     pub item: SessionItem,
     pub tools: Vec<ToolView>,
+    pub retain_item: bool,
 }
-impl Message {
-    pub(crate) fn retain_transcript_item(&mut self, row: &Value) -> bool {
-        let SessionItem::UserMessage {
-            item_id,
-            message_id,
-            status,
-            content,
-            ..
-        } = &mut self.item
-        else {
-            return true;
-        };
-        let pure_result = row
-            .pointer("/message/content")
-            .or_else(|| row.get("content"))
-            .and_then(Value::as_array)
-            .is_some_and(|blocks| {
-                !blocks.is_empty() && blocks.iter().all(|block| block["type"] == "tool_result")
-            });
-        if !pure_result {
-            return true;
-        }
-        content.retain(|block| !matches!(block, SessionContent::ToolResult { .. }));
-        if content.is_empty() {
-            return false;
-        }
-        self.item = SessionItem::AssistantTurn {
-            item_id: std::mem::take(item_id),
-            run_id: None,
-            message_id: message_id.take(),
-            status: *status,
-            segments: std::mem::take(content),
-            text: String::new(),
-        };
-        true
-    }
-}
-fn id(value: &str) -> Result<&str, Failure> {
+pub(super) fn id(value: &str) -> Result<&str, Failure> {
     if value.is_empty() || value.len() > MAX_ID_BYTES || value.chars().any(char::is_control) {
         Err(Failure::InvalidReadback)
     } else {
@@ -82,26 +55,41 @@ pub(crate) fn prefix(value: &str, limit: usize) -> &str {
     }
     &value[..end]
 }
-pub(crate) fn block_text(block: &Value) -> String {
-    if let Some(text) = block.as_str() {
-        return text.to_owned();
-    }
+fn append_tool_summary(block: &Value, summary: &mut String) -> bool {
     if let Some(blocks) = block.as_array() {
-        return blocks.iter().map(block_text).collect::<Vec<_>>().join("\n");
+        return blocks.iter().enumerate().all(|(index, block)| {
+            if index != 0 {
+                if summary.len() == MAX_TEXT_BYTES {
+                    return false;
+                }
+                summary.push('\n');
+            }
+            append_tool_summary(block, summary)
+        });
     }
-    block
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
+    let text = block
+        .as_str()
+        .or_else(|| block.get("text").and_then(Value::as_str))
+        .unwrap_or_default();
+    let part = prefix(text, MAX_TEXT_BYTES - summary.len());
+    summary.push_str(part);
+    part.len() == text.len()
 }
-fn text_content(text: &str, uuid: &str, index: usize, thinking: bool) -> SessionContent {
+fn text_content(
+    text: &str,
+    session_id: &str,
+    uuid: &str,
+    index: usize,
+    thinking: bool,
+) -> SessionContent {
     if text.len() > MAX_TEXT_BYTES {
+        let preview = prefix(text, MAX_TEXT_BYTES);
         SessionContent::LargeText {
-            text: prefix(text, MAX_TEXT_BYTES).to_owned(),
-            content_ref: format!("native:{uuid}:{index}"),
+            text: preview.to_owned(),
+            content_ref: content::reference(session_id, uuid, index, text, thinking),
             total_bytes: text.len() as u64,
-            loaded_bytes: prefix(text, MAX_TEXT_BYTES).len() as u64,
+            loaded_bytes: preview.len() as u64,
+            thinking,
         }
     } else if thinking {
         SessionContent::Thinking {
@@ -114,9 +102,23 @@ fn text_content(text: &str, uuid: &str, index: usize, thinking: bool) -> Session
     }
 }
 fn payload(value: &Value) -> Option<Value> {
-    serde_json::to_vec(value)
+    struct Budget(usize);
+    impl io::Write for Budget {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0 = self
+                .0
+                .checked_sub(bytes.len())
+                .filter(|_| !bytes.contains(&0))
+                .ok_or(io::ErrorKind::InvalidData)?;
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Budget(MAX_TEXT_BYTES), value)
         .ok()
-        .filter(|bytes| bytes.len() <= MAX_TEXT_BYTES && !bytes.contains(&0))
         .map(|_| value.clone())
 }
 
@@ -217,10 +219,10 @@ fn project_message(
         .or_else(|| row.pointer("/message/content"))
         .or_else(|| row.get("content"))
         .unwrap_or(&Value::Null);
-    let blocks = match body {
-        Value::Array(blocks) => blocks.clone(),
-        Value::String(text) => vec![json!({"type":"text","text":text})],
-        Value::Null => Vec::new(),
+    let blocks: Cow<'_, [Value]> = match body {
+        Value::Array(blocks) => Cow::Borrowed(blocks),
+        Value::String(text) => Cow::Owned(vec![json!({"type":"text","text":text})]),
+        Value::Null => Cow::Borrowed(&[]),
         _ => return Err(rejected(row, "message.content_invalid")),
     };
     if blocks.len() > MAX_SEGMENTS {
@@ -229,6 +231,9 @@ fn project_message(
     if normalization::is_no_response_sentinel(row) {
         return Ok(None);
     }
+    let pure_result = kind == "user"
+        && !blocks.is_empty()
+        && blocks.iter().all(|block| block["type"] == "tool_result");
     let mut content = Vec::new();
     let mut tools = Vec::new();
     let mut text = String::new();
@@ -251,19 +256,15 @@ fn project_message(
         }
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
-                let value = block
-                    .get("text")
-                    .and_then(Value::as_str)
+                let value = normalization::text_block(block)
                     .ok_or_else(|| rejected(row, "message.text_invalid"))?;
                 text.push_str(prefix(value, MAX_TEXT_BYTES.saturating_sub(text.len())));
-                content.push(text_content(value, uuid, index, false));
+                content.push(text_content(value, session_id, uuid, index, false));
             }
             Some("thinking") => {
-                let value = block
-                    .get("thinking")
-                    .and_then(Value::as_str)
+                let value = normalization::text_block(block)
                     .ok_or_else(|| rejected(row, "message.thinking_invalid"))?;
-                content.push(text_content(value, uuid, index, true));
+                content.push(text_content(value, session_id, uuid, index, true));
             }
             Some("redacted_thinking") => content.push(SessionContent::Omitted {
                 reason: OmissionReason::Thinking,
@@ -307,16 +308,19 @@ fn project_message(
                 .map_err(|_| rejected(row, "message.tool_result_id_invalid"))?
                 .to_owned();
                 let output = block.get("content").unwrap_or(&Value::Null);
-                let summary = block_text(output);
+                let mut summary = String::new();
+                append_tool_summary(output, &mut summary);
                 let error = block
                     .get("is_error")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                content.push(SessionContent::ToolResult {
-                    tool_call_id: tool.clone(),
-                    summary: Some(prefix(&summary, MAX_TEXT_BYTES).to_owned()),
-                    is_error: error,
-                });
+                if !pure_result {
+                    content.push(SessionContent::ToolResult {
+                        tool_call_id: tool.clone(),
+                        summary: Some(summary.clone()),
+                        is_error: error,
+                    });
+                }
                 tools.push(ToolView {
                     tool_call_id: tool,
                     run_id: None,
@@ -328,7 +332,7 @@ fn project_message(
                     },
                     input: None,
                     input_text: None,
-                    summary: Some(prefix(&summary, MAX_TEXT_BYTES).to_owned()),
+                    summary: Some(summary),
                     output: payload(output),
                     details: None,
                     is_error: Some(error),
@@ -336,6 +340,9 @@ fn project_message(
                 if let Some(blocks) = output.as_array() {
                     for (nested_index, block) in blocks.iter().enumerate() {
                         if matches!(block["type"].as_str(), Some("image" | "document")) {
+                            if content.len() >= MAX_SEGMENTS {
+                                return Err(rejected(row, "message.segment_limit"));
+                            }
                             content.push(super::media::project(
                                 session_id,
                                 uuid,
@@ -361,8 +368,9 @@ fn project_message(
     if content.len() > MAX_SEGMENTS {
         return Err(rejected(row, "message.segment_limit"));
     }
-    let item = match kind {
-        "assistant" => SessionItem::AssistantTurn {
+    let retain_item = !pure_result || !content.is_empty();
+    let item = match (kind, pure_result) {
+        ("assistant", _) | ("user", true) => SessionItem::AssistantTurn {
             item_id: uuid.to_owned(),
             run_id: None,
             message_id: Some(uuid.to_owned()),
@@ -370,7 +378,7 @@ fn project_message(
             segments: content,
             text,
         },
-        "user" if user_content => SessionItem::UserMessage {
+        ("user", _) if user_content => SessionItem::UserMessage {
             item_id: uuid.to_owned(),
             message_id: Some(uuid.to_owned()),
             input_ids: Vec::new(),
@@ -385,7 +393,11 @@ fn project_message(
             text,
         },
     };
-    Ok(Some(Message { item, tools }))
+    Ok(Some(Message {
+        item,
+        tools,
+        retain_item,
+    }))
 }
 
 pub(crate) fn merge_tool(tools: &mut Vec<ToolView>, incoming: ToolView) -> Result<(), Failure> {
@@ -393,29 +405,7 @@ pub(crate) fn merge_tool(tools: &mut Vec<ToolView>, incoming: ToolView) -> Resul
         .iter_mut()
         .find(|tool| tool.tool_call_id == incoming.tool_call_id)
     {
-        if incoming.name.is_some() {
-            tool.name = incoming.name;
-        }
-        if incoming.input.is_some() {
-            tool.input = incoming.input;
-        }
-        if incoming.input_text.is_some() {
-            tool.input_text = incoming.input_text;
-        }
-        if incoming.summary.is_some() {
-            tool.summary = incoming.summary;
-        }
-        if incoming.output.is_some() {
-            tool.output = incoming.output;
-        }
-        if incoming.is_error.is_some() {
-            tool.is_error = incoming.is_error;
-        }
-        if matches!(incoming.phase, ToolPhase::Completed | ToolPhase::Failed)
-            || !matches!(tool.phase, ToolPhase::Completed | ToolPhase::Failed)
-        {
-            tool.phase = incoming.phase;
-        }
+        merge_tool_update(tool, incoming);
     } else {
         if tools.len() >= MAX_TOOLS {
             return Err(Failure::InvalidReadback);
@@ -423,4 +413,30 @@ pub(crate) fn merge_tool(tools: &mut Vec<ToolView>, incoming: ToolView) -> Resul
         tools.push(incoming);
     }
     Ok(())
+}
+
+pub(super) fn merge_tool_update(tool: &mut ToolView, incoming: ToolView) {
+    if incoming.name.is_some() {
+        tool.name = incoming.name;
+    }
+    if incoming.input.is_some() {
+        tool.input = incoming.input;
+    }
+    if incoming.input_text.is_some() {
+        tool.input_text = incoming.input_text;
+    }
+    if incoming.summary.is_some() {
+        tool.summary = incoming.summary;
+    }
+    if incoming.output.is_some() {
+        tool.output = incoming.output;
+    }
+    if incoming.is_error.is_some() {
+        tool.is_error = incoming.is_error;
+    }
+    if matches!(incoming.phase, ToolPhase::Completed | ToolPhase::Failed)
+        || !matches!(tool.phase, ToolPhase::Completed | ToolPhase::Failed)
+    {
+        tool.phase = incoming.phase;
+    }
 }

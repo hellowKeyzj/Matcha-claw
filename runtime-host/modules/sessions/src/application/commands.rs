@@ -77,7 +77,7 @@ pub enum SessionIngress {
     RestoredTerminal {
         binding: SessionEventBinding,
         terminal: crate::ports::SessionTerminalRun,
-        assistant_texts: Vec<String>,
+        bodies: crate::state::TerminalBodies,
     },
 }
 

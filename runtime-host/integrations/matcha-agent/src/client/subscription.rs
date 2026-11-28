@@ -3,10 +3,15 @@ use std::{fmt, sync::Arc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::protocol::wire::{JsonRpcError, JsonRpcNotification};
 
-use super::{Client, Delivery, Error, connection::Connection, next_id};
+use super::{
+    Client, Delivery, Error,
+    connection::{Connection, Notifications},
+    next_id,
+};
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,32 +47,25 @@ pub(super) async fn open(
     client: &Client,
     session_id: &str,
     after_seq: u64,
+    cancellation: &CancellationToken,
 ) -> Result<Subscription, Error> {
     if session_id.is_empty() {
         return Err(Error::local("invalid_params", Delivery::NotSent));
     }
+    let id = next_id()?;
     let (output, notifications) = mpsc::channel(1);
     let connection = client
-        .open_session(Some(output), &tokio_util::sync::CancellationToken::new())
+        .open_content(Notifications::Ordered(output), cancellation)
         .await?;
-    let mut subscription = Subscription {
-        _client: client.clone(),
-        connection,
-        notifications,
-        session_id: session_id.to_owned(),
-        cursor: after_seq,
-        failure: None,
-    };
-    let result = subscription
-        .connection
+    let result = connection
         .call(
-            next_id()?,
+            id,
             "events.subscribe",
             json!({
                 "sessionId": session_id,
                 "afterSeq": after_seq,
             }),
-            &tokio_util::sync::CancellationToken::new(),
+            cancellation,
         )
         .await;
     match result {
@@ -81,14 +79,20 @@ pub(super) async fn open(
                 && result.get("delivery").and_then(Value::as_str)
                     == Some("durable_replay_then_live") =>
         {
-            Ok(subscription)
+            Ok(Subscription {
+                _client: client.clone(),
+                connection,
+                notifications,
+                session_id: session_id.to_owned(),
+                cursor: after_seq,
+                failure: None,
+            })
         }
         result => {
             let error = result
                 .err()
                 .unwrap_or_else(|| Error::local("protocol", Delivery::ResponseReceived));
-            let _ = subscription.connection.close().await;
-            subscription.failure = Some(error.clone());
+            let _ = connection.close().await;
             Err(error)
         }
     }

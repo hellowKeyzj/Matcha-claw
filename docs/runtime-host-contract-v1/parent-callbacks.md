@@ -11,7 +11,7 @@ content:  application/json
 version:  1
 ```
 
-The bootstrap fields are process-private and must not become Renderer API. Sources: [bootstrap.ts](../../electron/main/runtime-host-delivery/bootstrap.ts)、[parent-callback.ts](../../electron/main/runtime-host-delivery/parent-callback.ts)、[parent_callback.rs](../../runtime-host/host/src/parent_callback.rs)。
+The private bootstrap accepts only the receiver's canonical `http://127.0.0.1:<port>` origin (port 1–65535) and a nonblank dispatch token of at most 256 UTF-16 code units, without NUL. Invalid material is rejected before Host state is provisioned. These fields must not become Renderer API. Sources: [bootstrap.ts](../../electron/main/runtime-host-delivery/bootstrap.ts)、[Host bootstrap](../../runtime-host/host/src/bootstrap/config.rs)、[parent-callback.ts](../../electron/main/runtime-host-delivery/parent-callback.ts)、[parent_callback.rs](../../runtime-host/host/src/parent_callback.rs)。
 
 | Path | Method | Body | Timeout | Delivery semantics |
 | --- | --- | --- | --- | --- |

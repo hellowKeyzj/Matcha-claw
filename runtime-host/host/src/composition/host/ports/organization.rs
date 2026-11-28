@@ -85,6 +85,10 @@ impl OrganizationSessionTerminal {
         }
     }
 
+    pub(crate) fn weak_hook(self: &Arc<Self>) -> Arc<dyn SessionTerminalHook> {
+        Arc::new(WeakTerminalHook(Arc::downgrade(self)))
+    }
+
     pub(crate) fn bind_repair_session(
         &self,
         session: Arc<dyn organization::TeamMessageRepairSessionPort<SessionSourceBinding>>,
@@ -99,16 +103,21 @@ impl OrganizationSessionTerminal {
     }
 }
 
-impl SessionTerminalHook for OrganizationSessionTerminal {
+struct WeakTerminalHook(std::sync::Weak<OrganizationSessionTerminal>);
+
+impl SessionTerminalHook for WeakTerminalHook {
     fn run_terminal_async<'a>(
         &'a self,
         snapshot: SessionRunTerminalSnapshot,
         cancellation: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<(), SessionRunTerminalSnapshot>> + Send + 'a>> {
         Box::pin(async move {
+            let Some(terminal) = self.0.upgrade() else {
+                return Err(snapshot);
+            };
             let identity = snapshot.identity.clone();
             let phase = snapshot.phase;
-            self.inner
+            terminal.inner
                 .run_terminal_async(organization_terminal_snapshot(snapshot), cancellation)
                 .await
                 .map_err(|snapshot| SessionRunTerminalSnapshot {
@@ -405,15 +414,7 @@ impl SessionSendHookState for NodeContinuationSendState {
         outcome: &'a SessionSendOutcome,
     ) -> Pin<Box<dyn Future<Output = Result<(), ()>> + Send + 'a>> {
         Box::pin(async move {
-            let outcome = match outcome {
-                SessionSendOutcome::Queued { run_id } | SessionSendOutcome::Succeeded { run_id, .. } => {
-                    ActivityExecutionOutcome::accepted(self.endpoint_session_id.clone(), run_id.clone())
-                }
-                SessionSendOutcome::Rejected | SessionSendOutcome::Unsupported | SessionSendOutcome::Unavailable => {
-                    ActivityExecutionOutcome::Rejected { rejection: organization::DeliveryRejection::Permanent }
-                }
-                SessionSendOutcome::Unknown => ActivityExecutionOutcome::Unknown,
-            };
+            let outcome = activity_send_outcome(&self.endpoint_session_id, outcome);
             let observed_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
                 .as_millis().try_into().unwrap_or(u64::MAX);
             self.organization.finish_node_continuation(
@@ -422,6 +423,24 @@ impl SessionSendHookState for NodeContinuationSendState {
         })
     }
 
+}
+
+fn activity_send_outcome(
+    endpoint_session_id: &organization::EndpointSessionId,
+    outcome: &SessionSendOutcome,
+) -> ActivityExecutionOutcome {
+    match outcome {
+        SessionSendOutcome::Queued { run_id } | SessionSendOutcome::Succeeded { run_id, .. } => {
+            ActivityExecutionOutcome::accepted(endpoint_session_id.clone(), run_id.clone())
+        }
+        SessionSendOutcome::Rejected | SessionSendOutcome::Unsupported => {
+            ActivityExecutionOutcome::Rejected { rejection: organization::DeliveryRejection::Permanent }
+        }
+        SessionSendOutcome::Unavailable => {
+            ActivityExecutionOutcome::Rejected { rejection: organization::DeliveryRejection::Retryable }
+        }
+        SessionSendOutcome::Unknown => ActivityExecutionOutcome::Unknown,
+    }
 }
 
 fn team_session_lookup(
@@ -567,6 +586,7 @@ impl organization::TeamActivityExecutor for TeamSessionExecutor {
     fn inspect_cancellable(
         &self,
         request: ActivityExecutionRequest,
+        terminal_run_id: Option<String>,
         cancellation: CancellationToken,
     ) -> runtime_directory::OwnedRuntimeFuture<organization::task_execution::TaskActivityInspection> {
         let executor = self.clone();
@@ -576,12 +596,14 @@ impl organization::TeamActivityExecutor for TeamSessionExecutor {
             let Some((identity, _)) = executor.activity_session_identity(&request) else {
                 return TaskActivityInspection::Unknown;
             };
+            // OpenClaw returns the original Run even when a continuation supplies the terminal.
+            let expected_run_id = terminal_run_id.filter(|_| identity.provider() == SessionProvider::MatchaAgent);
             let request_id = request.delivery_request().idempotency_key.clone();
             let endpoint_session_id = request.binding().endpoint_session_id().as_str().to_owned();
             let Ok(command) = SessionRunReadCommand::try_new(
                 identity,
                 Some(endpoint_session_id.clone()),
-                SessionRunSelector::RequestId(request_id.clone()),
+                SessionRunSelector::RequestId(request_id),
             ) else {
                 return TaskActivityInspection::Unknown;
             };
@@ -591,7 +613,7 @@ impl organization::TeamActivityExecutor for TeamSessionExecutor {
             };
             match result {
                 Ok(SessionRunReadOutcome::Found(record)) => {
-                    if record.request_id.as_deref() != Some(request_id.as_str()) {
+                    if expected_run_id.as_ref().is_some_and(|id| id != &record.run_id) {
                         return TaskActivityInspection::Unknown;
                     }
                     TaskActivityInspection::Found {
@@ -776,22 +798,8 @@ impl organization::TeamActivityExecutor for TeamSessionExecutor {
                 "nativeReceiptObserved": matches!(&result, Ok(SessionSendOutcome::Succeeded { .. })),
             }));
             match result {
-                Ok(SessionSendOutcome::Queued { run_id })
-                | Ok(SessionSendOutcome::Succeeded { run_id, .. }) => {
-                    ActivityExecutionOutcome::accepted(
-                        binding.endpoint_session_id().clone(),
-                        run_id,
-                    )
-                }
-                Ok(SessionSendOutcome::Rejected) | Ok(SessionSendOutcome::Unsupported) => {
-                    ActivityExecutionOutcome::Rejected {
-                        rejection: organization::DeliveryRejection::Permanent,
-                    }
-                }
-                Ok(SessionSendOutcome::Unavailable) => ActivityExecutionOutcome::Rejected {
-                    rejection: organization::DeliveryRejection::Retryable,
-                },
-                Ok(SessionSendOutcome::Unknown) | Err(_) => ActivityExecutionOutcome::Unknown,
+                Ok(outcome) => activity_send_outcome(binding.endpoint_session_id(), &outcome),
+                Err(_) => ActivityExecutionOutcome::Unknown,
             }
         })
     }

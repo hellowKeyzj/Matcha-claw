@@ -63,6 +63,14 @@ impl fmt::Debug for MatchaPeerFactory {
 
 impl MatchaPeerFactory {
     pub fn try_new(input: MatchaPeerInput, secret: Secret) -> Result<Self, ConstructionError> {
+        Self::prepare(input, secret, None)
+    }
+
+    pub(crate) fn prepare(
+        input: MatchaPeerInput,
+        secret: Secret,
+        mcp_preset: Option<connectors::ports::McpPreset<'_>>,
+    ) -> Result<Self, ConstructionError> {
         let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, input.port));
         let secret = Arc::new(secret);
         let working_directory = input.working_directory.clone();
@@ -86,7 +94,7 @@ impl MatchaPeerFactory {
             #[cfg(windows)]
             git_bash: input.git_bash,
         }
-        .try_into_launch_factory()?
+        .prepare(None, mcp_preset)?
         .report_diagnostics(Arc::clone(&input.report_diagnostic));
 
         #[cfg(unix)]

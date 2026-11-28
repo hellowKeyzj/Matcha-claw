@@ -351,11 +351,16 @@ pub(super) async fn prepare_run(
         Ok(created) => created,
         Err(_) => return Err(ManualTeamCreateOutcome::Unavailable),
     };
-    if matches!(created, CreateGraphRunOutcome::ConflictingIdempotency) {
+    let conflict = match created {
+        CreateGraphRunOutcome::ExistingRun => Some(ManualTeamCreateOutcome::Rejected),
+        CreateGraphRunOutcome::ConflictingIdempotency => Some(ManualTeamCreateOutcome::Unavailable),
+        _ => None,
+    };
+    if let Some(outcome) = conflict {
         call.creation_failure(TeamCreationFailure::new(
             TeamCreationStage::InitializingSessions, TeamCreationFailureReason::StoreConflict,
         )).await;
-        return Err(ManualTeamCreateOutcome::Unavailable);
+        return Err(outcome);
     }
     call.creation(None, Ok(())).await;
     let started = platform::trace::enabled().then(Instant::now);

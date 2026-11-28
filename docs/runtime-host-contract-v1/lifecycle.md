@@ -12,7 +12,7 @@ Electron launches Rust `runtime-host` through `DirectRuntimeHost`.
 | private control | length-prefixed JSON control frames over stdin/stdout |
 | ready signal | private control `ready` message |
 | graceful shutdown | Electron ends child stdin; Rust treats EOF as control shutdown |
-| force termination | `SIGKILL` fallback |
+| force termination | explicit force path: terminate the owned Windows Job or signal the child on other platforms |
 
 Source: [direct-host.ts](../../electron/main/runtime-host-delivery/direct-host.ts)、[main.rs](../../runtime-host/host/src/main.rs)。
 
@@ -71,7 +71,7 @@ Current DirectRuntimeHost lifecycle defaults:
 
 ```text
 ready timeout:              120s
-graceful stop timeout:      5s before forceKill
+graceful stop timeout:      no per-Host timeout; the desktop quit coordinator owns the deadline
 restart:                    explicit replacement through RuntimeHostLifecycleOwner
 unexpected exit:            publish exit/unavailable; no documented retry loop
 ```
@@ -82,7 +82,9 @@ Sources: [direct-host.ts](../../electron/main/runtime-host-delivery/direct-host.
 
 ### Normal stop
 
-Electron ends the child stdin stream. Rust control observes EOF and runs Host shutdown; if the child does not exit cleanly, Electron can force-terminate with `SIGKILL`. Source: [direct-host.ts](../../electron/main/runtime-host-delivery/direct-host.ts)、[main.rs](../../runtime-host/host/src/main.rs)。
+Electron closes the child's stdin. Rust observes EOF, stops private control and HTTP, then shuts down the Host. `DirectRuntimeHost.stop()` requires exit code 0 and no signal; on Windows it also waits for the owned Job to contain no processes. A nonzero exit is a failure, not proof that a process remains. On desktop quit, the coordinator allows up to 25 seconds for the whole graceful cleanup and reserves up to 5 seconds to confirm force termination. Explicit restart instead awaits the old Host's normal stop before launching its replacement. Sources: [service.rs](../../runtime-host/host/src/app/service.rs), [direct-host.ts](../../electron/main/runtime-host-delivery/direct-host.ts), [process-scope.ts](../../electron/main/runtime-host-delivery/process-scope.ts), [quit.ts](../../electron/main/lifecycle/quit.ts), [lifecycle-owner.ts](../../electron/main/runtime-host-delivery/lifecycle-owner.ts).
+
+Matcha uses the final Shutdown receipt as the process outcome; only a confirmed `Graceful` or `Forced` Stop can supplement `NoProcess` with exit evidence. Native WebSocket cleanup is reported separately, including sockets that never reached a shared slot and independent subscription sockets. A confirmed process exit and completed join allow private projection revocation, but do not turn a transport cleanup failure into Host shutdown success. Sources: [Matcha Client](../../runtime-host/integrations/matcha-agent/src/client/mod.rs#L280), [peer confirmation and join](../../runtime-host/integrations/matcha-agent/src/peer/lifecycle.rs#L106), [Host shutdown](../../runtime-host/host/src/composition/host/shutdown.rs#L1169).
 
 ### Restart surfaces
 

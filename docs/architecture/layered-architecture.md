@@ -501,7 +501,7 @@ Sessions、Workspace、Browser 与 team.runCreate 不在此批；短查询、登
 
 `platform` 为跨 crate 调用提供 Endpoint、Capability、scope、Invocation outcome、`call` 审计记录端口、ModuleDescriptor/ModuleCatalog、loopback Response/Stream/Upgrade outcome、listener identity 与 pinned TLS 的 typed grammar。[VERIFY: runtime-host/platform/src/module.rs:31-99] [VERIFY: runtime-host/platform/src/loopback.rs:152-218]
 
-`ModuleDescriptor.effects` 是模块声明的 effect ownership 清单；`ModuleCatalog::validate_effects()` 用 `EffectRegistration` 校验 unknown module、未声明 effect 与缺失 scoped effect，其中可选 loopback descriptor 会自动计入该 module 的 scoped `Route` registration。当前 Host 安装路径由 `module_registry/install` 把 Foundation `ModuleScope` registrations 映射为 Platform effect registrations，并调用 `install_with_capabilities_and_effects()` 同时校验 capability dependency 与 scoped effects，随后派生 installed route registry、private-control snapshot 与 capability catalog projection。[VERIFY: runtime-host/platform/src/module.rs:141-204] [VERIFY: runtime-host/platform/src/module.rs:239-304] [VERIFY: runtime-host/host/src/module_registry/install.rs]
+`ModuleDescriptor.effects` 是模块声明的 effect ownership 清单；loopback descriptor 不替代 scoped `Route` 登记。Host 在绑定 HTTP 前为每条路由登记注销 disposer，`module_registry/install` 将 Foundation `ModuleScope` 的登记映射为 Platform `EffectRegistration`。`install_with_capabilities_and_effects()` 校验 capability dependency 及未知、未声明、重复或缺失的 scoped effect；通过后才启用已安装的路由、私控快照和能力投影。[VERIFY: runtime-host/host/src/app/service.rs:123-151] [VERIFY: runtime-host/host/src/composition/host/mod.rs:621-655] [VERIFY: runtime-host/host/src/module_registry/install.rs] [VERIFY: runtime-host/platform/src/module.rs:723-805]
 
 Runtime descriptor/scope 支持性由 `runtime-directory::RuntimeCapabilitySurface` 判定；Host capability catalog 仍严格验证 scope、查询 installed descriptor 后作原 `Available` veto，auth、404 与支持矩阵不变。surface 的未识别 peer/family 默认值不是授权或 grammar 校验。[VERIFY: runtime-host/modules/runtime-directory/src/domain/surface.rs:83-119] [VERIFY: runtime-host/host/src/module_registry/capability_catalog.rs:70-98] [VERIFY: runtime-host/host/src/module_registry/capability_catalog.rs:266-354]
 
@@ -790,6 +790,10 @@ begin Host shutdown admission
 → only when all slots settle, publish HostPhase::ShutDown
 ```
 
+`Detached` 只表示释放进程 custody，不证明退出；Host 保留对应 World 私有投影并报告关停失败。无进程或已取得 `Terminated(Graceful | Forced | NoProcess)` 且任务已 join，才撤销该 peer 的投影。OAuth 或 Matcha 传输清理失败不抹掉已有退出证据，也不算关停成功。只有原生 Shutdown 确认返回 `Unresolved` 时，Host 才重试该 peer 的退出确认。[VERIFY: runtime-host/host/src/composition/host/shutdown.rs:1150-1218]
+
+上游 owner 的 join 失败会阻止关闭其依赖；Host 不重放失败的 join，也不发布 `ShutDown`。不可重试时应用返回错误，生产 Host 进程非零退出；进程树归零由 Electron 的 Windows Job 单独确认，不能当作所有异步清理已完成。[VERIFY: runtime-host/host/src/composition/host/owners/runtime.rs:158-186] [VERIFY: runtime-host/host/src/app/shutdown.rs:16-53] [VERIFY: runtime-host/host/src/main.rs:21-29]
+
 Organization 内部 `OrganizationRuntime` 真正持有 actor OwnedTask disposer 与 coordinator，正式 `effect_registrations()` 将其实际 scope 登记交给 catalog；`quiesce` 先停止调度，`drain_and_join` 最后释放其 scope，Host 只决定上述跨 owner 顺序。Host 经 `quiesce_checked` 等待 coordinator join 和未结 durable settlements，失败保留原 shutdown error；actor join failure 沿原 callback 记录。未 resolved/join 的 peer 仍使 Host shutdown 保持失败，而不是假报成功。[VERIFY: runtime-host/modules/organization/src/api.rs:20-70] [VERIFY: runtime-host/host/src/composition/host/owners/runtime.rs:34-94] [VERIFY: runtime-host/host/src/composition/host/owners/runtime.rs:346-374] 由此产生两个维护规则：
 
 1. 新增长操作时，拥有该语义的 concrete owner、facade 或 coordinator 必须定义 cancellation 与 join 位置。
@@ -1022,22 +1026,16 @@ O(N+M) 仅指 ownership 批量关联，不含 Store 刷新或终态查找。原 
 
 ### 9.3 Cron：immediate admission 与 native terminal fact 不混同
 
-Cron CRUD/read-model uses the fixed Electron Cron transport and Rust OpenClaw integration. A manual trigger has two distinct facts:
+Cron 通过固定 Electron transport 调用目标 runtime 的 `CronOps`，接单与执行终态分开：
 
 ```text
-Electron capability request
-→ Cron transport/control Adapter
-→ CronHandle facade admission
-→ OpenClaw RuntimeDriver CronOps immediate receipt (accepted / skipped / outcome unknown)
-→ CronHandle bounded OperationHandle only when terminal observation is required
-→ OpenClaw native cron event or readback terminal fact
-→ cron::CronExecutionTerminalEvent → HostEvents → Root forwarding
-→ control SafeEvent::OpenClawCronExecution (wire: openclaw.cron.execution)
+Electron capability → CronHandle → Cron owner → 原生接单
+→ 确认 Run 后登记有界 OperationHandle → 对同一 Call 写接单结果
+→ 各 Integration 回读原生终态 → 仅 OpenClaw 先尝试发布原 openclaw.cron.execution 提示
+                             → 更新同一 Call 的 executionStatus
 ```
 
-terminal event 契约和有界 observation state 属于 cron 模块；Host/control 只转发并验证投影，不借用 OpenClaw session event DTO 承载 Cron 终态。[VERIFY: runtime-host/modules/cron/src/domain/model.rs:284-298] [VERIFY: runtime-host/modules/cron/src/owner/actor.rs:274-300] [VERIFY: runtime-host/host/src/composition/events.rs:9-20] [VERIFY: runtime-host/host/src/control/event_projection.rs:59-84]
-
-An accepted immediate receipt does not mean agent execution succeeded. Only `CronHandle` may retain bounded `foundation::execution::OperationHandle<T>` state for the concrete terminal observation it owns, and Host shutdown must call `CronHandle::cancel_operations()` before closing the OpenClaw session. This does not create a Root owner Cron ledger, generic Host-wide job queue, or native Cron history shadow store. OpenClaw remains the native Cron fact owner.
+Cron owner 先登记观察任务，再等待接单审计；已结束任务在新接单时同步回收，不等待其他任务的审计。32 个 permit 覆盖在途接单和观察结算，不限制原生执行并发。终态更新等待既有 CallLog writer 容量，不另建队列或写第二份事实；审计提交失败仍不等于原生 Run 失败。Host 正常关停先取消并 join 尚在观察的任务，再关闭 peer；不取消已经提交的 Run。Matcha 目录仍依赖原生耐久回执的实例级失效提示，不发 OpenClaw 事件，也不把目录快照当单次 Run 终态。[VERIFY: runtime-host/modules/cron/src/owner/actor.rs] [VERIFY: runtime-host/modules/call-log/src/lib.rs] [VERIFY: runtime-host/host/src/composition/host/shutdown.rs] [VERIFY: runtime-host/host/src/control/event_projection.rs]
 
 ### 9.4 Security：Delivery decision 与 desired/effect owner 分离
 

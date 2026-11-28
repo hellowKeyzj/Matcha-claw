@@ -6,11 +6,11 @@ use platform::endpoint::runtime_address::RuntimeEndpoint;
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::projection::{JobResponse, project_job_response};
+use crate::projection::{ListResult, project_job_response};
 
 use crate::model::{
     CronCreateCommand, CronDeleteCommand, CronDeliveryCommand, CronHistoryCommand,
-    CronHistoryOutcome, CronListOutcome, CronScheduleCommand, CronUpdateCommand,
+    CronHistoryOutcome, CronScheduleCommand, CronUpdateCommand,
 };
 
 pub const LIST_PATH: &str = "/api/cron/jobs";
@@ -228,6 +228,7 @@ enum DeliveryInput {
     Announce {
         channel: String,
         to: String,
+        #[serde(rename = "accountId")]
         account_id: String,
     },
 }
@@ -641,31 +642,27 @@ fn now_millis() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-pub fn list_body(outcome: CronListOutcome) -> (u16, Value) {
-    match outcome {
-        CronListOutcome::Listed(jobs) => {
-            let jobs = jobs
-                .jobs
-                .into_iter()
-                .filter(|job| !job.system_managed || job.enabled)
-                .filter_map(|job| JobResponse::try_from(job).ok().map(project_job_response))
-                .collect::<Vec<_>>();
-            (
-                200,
-                serde_json::json!({
-                    "success": true,
-                    "ready": true,
-                    "refreshing": false,
-                    "updatedAt": now_millis(),
-                    "error": null,
-                    "jobs": jobs,
-                }),
-            )
-        }
-        CronListOutcome::Unavailable => unavailable(),
-        CronListOutcome::Rejected => fixed(422, "Cron list was rejected"),
-        CronListOutcome::Protocol => fixed(502, "Cron list response is invalid"),
-    }
+pub(super) fn list_body(result: ListResult) -> (u16, Value) {
+    let jobs = match result {
+        ListResult::Listed(jobs) => jobs
+            .into_iter()
+            .map(project_job_response)
+            .collect::<Vec<_>>(),
+        ListResult::Unavailable => return unavailable(),
+        ListResult::Rejected => return fixed(422, "Cron list was rejected"),
+        ListResult::Protocol => return fixed(502, "Cron list response is invalid"),
+    };
+    (
+        200,
+        serde_json::json!({
+            "success": true,
+            "ready": true,
+            "refreshing": false,
+            "updatedAt": now_millis(),
+            "error": null,
+            "jobs": jobs,
+        }),
+    )
 }
 
 pub fn history_body(outcome: CronHistoryOutcome) -> (u16, Value) {
@@ -739,8 +736,10 @@ fn fixed(status: u16, error: &'static str) -> (u16, Value) {
 mod tests {
     use crate::{
         application::results::{MutationResult, ResultRead},
-        model::{CronDeleteOutcome, CronJobMutationOutcome},
+        model::{CronDeleteOutcome, CronJobMutationOutcome, CronListOutcome},
+        projection::JobResponse,
     };
+    use runtime_directory::RuntimeDriverIdentity;
     use serde_json::json;
 
     use super::*;
@@ -1001,7 +1000,9 @@ mod tests {
 
     #[test]
     fn list_projection_returns_the_legacy_snapshot_and_hides_disabled_system_jobs() {
-        let (status, snapshot) = list_body(CronListOutcome::Listed(jobs()));
+        let endpoint = RuntimeDriverIdentity::open_claw().endpoint();
+        let result = ListResult::project(CronListOutcome::Listed(jobs()), &endpoint);
+        let (status, snapshot) = list_body(result);
 
         assert_eq!(status, 200);
         let snapshot_keys = snapshot.as_object().unwrap();
@@ -1050,9 +1051,13 @@ mod tests {
         native_without_agent.agent_id = None;
         native_without_agent.message = None;
         native_without_agent.delivery = crate::model::CronDeliveryView::None;
-        let (status, snapshot) = list_body(CronListOutcome::Listed(crate::model::CronListView {
-            jobs: vec![native_without_agent],
-        }));
+        let result = ListResult::project(
+            CronListOutcome::Listed(crate::model::CronListView {
+                jobs: vec![native_without_agent],
+            }),
+            &endpoint,
+        );
+        let (status, snapshot) = list_body(result);
         assert_eq!(status, 200);
         assert_eq!(snapshot["jobs"][0]["id"], "job-native-command");
         assert!(snapshot["jobs"][0].get("agentId").is_none());
@@ -1128,11 +1133,16 @@ mod tests {
             ))),
             fixed(409, "Cron operation outcome is unknown")
         );
+        let endpoint = RuntimeDriverIdentity::open_claw().endpoint();
+        let protocol = ListResult::project(CronListOutcome::Protocol, &endpoint);
         assert_eq!(
-            list_body(CronListOutcome::Protocol),
+            list_body(protocol),
             fixed(502, "Cron list response is invalid")
         );
-        assert_eq!(list_body(CronListOutcome::Unavailable), unavailable());
+        assert_eq!(
+            list_body(ListResult::project(CronListOutcome::Unavailable, &endpoint)),
+            unavailable()
+        );
     }
 
     #[test]

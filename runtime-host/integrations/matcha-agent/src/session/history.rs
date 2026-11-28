@@ -1,9 +1,8 @@
 use super::{
     model::{SessionRecord, valid_uuid},
-    normalization,
     rpc::{self, Failure},
 };
-use crate::client::Client;
+use crate::client::{Client, Delivery};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sessions_module::{
@@ -43,6 +42,16 @@ pub(crate) async fn page(
     }
     let mut value = rpc::call(client, "sessions.get", params)
         .await
+        .map_err(|error| match error {
+            Failure::Native(error)
+                if error.delivery() == Delivery::ResponseReceived
+                    && error.code() == Some(-32002)
+                    && error.kind() == "history_source_changed" =>
+            {
+                Failure::HistoryChanged(Some(error))
+            }
+            other => other,
+        })
         .inspect_err(|error| error.trace("history.rpc", Some("sessions.get"), id))?;
     let record = SessionRecord::deserialize(&value)
         .map_err(|_| Failure::InvalidReadback)
@@ -65,8 +74,7 @@ pub(crate) async fn page(
         .ok_or(Failure::InvalidReadback)
         .inspect_err(|error| error.trace("history.pagination", Some("sessions.get"), id))?;
     if page.total as u64 > sessions_module::state::MAX_SAFE_INTEGER
-        || page.messages.len() > limit
-        || end > page.total
+        || page.messages.len() != limit.min(page.total - start)
         || page.next_offset != (end < page.total).then_some(end)
     {
         Failure::InvalidReadback.trace("history.pagination", Some("sessions.get"), id);
@@ -159,22 +167,36 @@ pub(crate) async fn window(
     offset: Option<usize>,
     input_ids: Option<&[String]>,
 ) -> Result<(Page, SessionWindow), Failure> {
-    let total = page(client, id, agent, 0, 0, None).await?.total;
-    let start = match direction {
-        Direction::Latest => total.saturating_sub(limit),
-        Direction::Older => offset.unwrap_or(total).min(total).saturating_sub(limit),
-        Direction::Newer => offset.unwrap_or(total).min(total),
+    let (requested_start, count) = if let (Direction::Newer, Some(offset)) = (direction, offset) {
+        (offset, limit)
+    } else {
+        let total = page(client, id, agent, 0, 0, None).await?.total;
+        let anchor = offset.unwrap_or(total).min(total);
+        match direction {
+            Direction::Latest => (total.saturating_sub(limit), limit),
+            Direction::Older => (anchor.saturating_sub(limit), anchor.min(limit)),
+            Direction::Newer => (anchor, limit),
+        }
     };
-    let count = match direction {
-        Direction::Older => offset.unwrap_or(total).min(total) - start,
-        _ => limit,
-    };
-    let page = page(client, id, agent, start, count, input_ids).await?;
-    // The second read is authoritative for its own window; it is not an atomic
-    // snapshot of the earlier total. A growing transcript remains visibly newer.
-    let start = start.min(page.total);
+    let page = page(client, id, agent, requested_start, count, input_ids).await?;
     let total = page.total;
+    let start = requested_start.min(total);
     let end = start + page.messages.len();
+    // Growth can leave a real newer tail. A stale offset must not present a
+    // shortened history as an empty Latest page or miss the Older anchor.
+    let fits = match direction {
+        Direction::Latest => end < total || start == total.saturating_sub(limit),
+        Direction::Older => {
+            let anchor = offset.unwrap_or(requested_start + count).min(total);
+            start == anchor.saturating_sub(limit) && end == anchor
+        }
+        Direction::Newer => true,
+    };
+    if !fits {
+        let error = Failure::HistoryChanged(None);
+        error.trace("history.window_changed", Some("sessions.get"), id);
+        return Err(error);
+    }
     let window = SessionWindow {
         total_item_count: total as u64,
         window_start_offset: start as u64,
@@ -184,52 +206,4 @@ pub(crate) async fn window(
         is_at_latest: end == total,
     };
     Ok((page, window))
-}
-
-pub(crate) async fn message(
-    client: &Client,
-    id: &str,
-    agent: &str,
-    uuid: &str,
-    index: usize,
-) -> Result<String, Failure> {
-    let mut offset = 0;
-    loop {
-        let page = page(client, id, agent, offset, 200, None).await?;
-        for raw in &page.messages {
-            let managed_input = raw.get("uuid").and_then(Value::as_str).is_some_and(|uuid| {
-                page.managed_input_message_ids
-                    .iter()
-                    .any(|input| input == uuid)
-            });
-            for message in normalization::messages(raw, managed_input)
-                .inspect_err(|error| error.trace("history.normalize", None, id))?
-            {
-                if message.row.get("uuid").and_then(Value::as_str) != Some(uuid) {
-                    continue;
-                }
-                let block = message
-                    .source
-                    .block(index)
-                    .inspect_err(|error| error.trace("history.content_source", None, id))?;
-                return block
-                    .as_str()
-                    .or_else(|| {
-                        block
-                            .get("text")
-                            .or_else(|| block.get("thinking"))
-                            .and_then(Value::as_str)
-                    })
-                    .map(str::to_owned)
-                    .ok_or(Failure::InvalidInput);
-            }
-        }
-        match page.next_offset {
-            Some(next) if next > offset => offset = next,
-            _ => {
-                Failure::InvalidReadback.trace("history.message_missing", Some("sessions.get"), id);
-                return Err(Failure::InvalidReadback);
-            }
-        }
-    }
 }

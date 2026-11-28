@@ -379,6 +379,7 @@ pub enum WorkspaceBinaryFailure {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorkspaceStatFailure {
     InvalidPath,
+    NotFound,
     Unavailable,
 }
 
@@ -405,4 +406,5 @@ pub enum WorkspaceMediaFailure {
     Unavailable,
     NotFile,
     TooLarge,
+    OutcomeUnknown,
 }

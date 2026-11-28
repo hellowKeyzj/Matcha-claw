@@ -53,23 +53,33 @@ impl StateDirHandle {
     /// The returned file holds an exclusive lock until dropped; the name is never removed.
     pub fn lock_regular_file(&self, name: &str) -> Result<std::fs::File, StateDirError> {
         let name = relative_name(name)?;
-        let descriptor = unsafe {
-            libc::openat(
-                self._descriptor.as_raw_fd(),
-                name.as_ptr(),
-                libc::O_RDWR
-                    | libc::O_CREAT
-                    | libc::O_NONBLOCK
-                    | libc::O_NOFOLLOW
-                    | libc::O_CLOEXEC,
-                TEMPORARY_MODE as libc::c_uint,
-            )
-        };
+        let parent = self._descriptor.as_raw_fd();
+        let flags = libc::O_RDWR | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let open = || unsafe { libc::openat(parent, name.as_ptr(), flags) };
+        let mut descriptor = open();
+        let mut created = false;
+        if descriptor == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+            descriptor = unsafe {
+                libc::openat(
+                    parent,
+                    name.as_ptr(),
+                    flags | libc::O_CREAT | libc::O_EXCL,
+                    TEMPORARY_MODE as libc::c_uint,
+                )
+            };
+            created = descriptor >= 0;
+            if !created && io::Error::last_os_error().raw_os_error() == Some(libc::EEXIST) {
+                descriptor = open();
+            }
+        }
         if descriptor == -1 {
             return Err(StateDirError);
         }
         // SAFETY: openat returned a new owned descriptor without following links.
         let file = unsafe { std::fs::File::from_raw_fd(descriptor) };
+        if created && unsafe { libc::fchmod(file.as_raw_fd(), TEMPORARY_MODE) } == -1 {
+            return Err(StateDirError);
+        }
         verify_owner_only(file.as_raw_fd(), libc::S_IFREG, TEMPORARY_MODE)?;
         if metadata(file.as_raw_fd())?.st_nlink != 1 {
             return Err(StateDirError);
@@ -161,7 +171,7 @@ impl StateDirHandle {
             Ok(published)
         })();
         if !published {
-            remove_temporary(self, &temporary_name)?;
+            unlink_file(self, &temporary_name)?;
         }
         result
     }
@@ -210,9 +220,15 @@ impl StateDirHandle {
             Ok(()) => Ok(()),
             Err(_) => Err(StateFileReplaceError {
                 commit_unknown: published,
-                cleanup_failed: !published && remove_temporary(self, &temporary_name).is_err(),
+                cleanup_failed: !published && unlink_file(self, &temporary_name).is_err(),
+                retryable: false,
             }),
         }
+    }
+
+    /// Removes a non-directory entry relative to this directory, without following links.
+    pub fn remove_file(&self, name: &str) -> Result<(), StateDirError> {
+        unlink_file(self, &relative_name(name)?)
     }
 
     pub fn read_regular_file_bounded(
@@ -361,6 +377,9 @@ fn write_and_replace(
     contents: &[u8],
     published: &mut bool,
 ) -> Result<(), StateDirError> {
+    if unsafe { libc::fchmod(temporary.as_raw_fd(), TEMPORARY_MODE) } == -1 {
+        return Err(StateDirError);
+    }
     write_all(temporary, contents)?;
     if unsafe { libc::fsync(temporary.as_raw_fd()) } != 0 {
         return Err(StateDirError);
@@ -432,7 +451,7 @@ fn write_all(file: &OwnedFd, contents: &[u8]) -> Result<(), StateDirError> {
     Ok(())
 }
 
-fn remove_temporary(directory: &StateDirHandle, name: &CString) -> Result<(), StateDirError> {
+fn unlink_file(directory: &StateDirHandle, name: &CString) -> Result<(), StateDirError> {
     if unsafe { libc::unlinkat(directory._descriptor.as_raw_fd(), name.as_ptr(), 0) } == 0
         || io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
     {

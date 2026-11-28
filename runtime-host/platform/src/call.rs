@@ -222,6 +222,8 @@ pub struct CallAppend {
 pub trait CallLog: Send + Sync {
     fn begin(&self, call: CallBegin) -> CallFuture<CallId>;
     fn append(&self, change: CallAppend) -> CallFuture<()>;
+    /// Wait for writer capacity for a bounded owner's final detail, without changing CallStatus.
+    fn update_final_detail(&self, call_id: CallId, detail: ErasedCallDetail) -> CallFuture<()>;
     /// Relinquish the last context; the audit owner retains any already submitted terminal.
     fn abandon(&self, call_id: &CallId);
 }
@@ -320,6 +322,13 @@ impl<D: CallDetail> CallContext<D> {
 
     pub async fn update(&self, detail: &D) -> Result<(), CallLogError> {
         self.append(None, Some(ErasedCallDetail::from_detail(detail)?))
+            .await
+    }
+
+    pub async fn update_final_detail(&self, detail: &D) -> Result<(), CallLogError> {
+        self.custody
+            .log
+            .update_final_detail(self.id().clone(), ErasedCallDetail::from_detail(detail)?)
             .await
     }
 

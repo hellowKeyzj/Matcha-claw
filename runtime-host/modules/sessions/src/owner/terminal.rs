@@ -11,32 +11,16 @@ use super::actor::{SessionLane, SessionShared};
 use crate::{
     command::SessionCommand,
     terminal_hook::SessionTerminalCloseError,
-    state::{ItemStatus, OmissionReason, SessionContent, SessionFact, SessionItem, TerminalBodies},
+    state::{OmissionReason, SessionContent, SessionFact, SessionItem, TerminalBodies},
     timeline::{ContentCommand, ContentOutcome},
 };
 
 impl TerminalBodies {
-    pub(crate) fn capture(items: &SessionFact<Vec<SessionItem>>, endpoint_session_id: Option<&str>, run_id: &str) -> Self {
-        let items = match items {
-            SessionFact::Complete(items) | SessionFact::Incomplete { facts: items, .. } => items.as_slice(),
-            SessionFact::Unknown | SessionFact::Unavailable => &[],
-        };
-        Self::Items {
-            endpoint_session_id: endpoint_session_id.map(str::to_owned),
-            items: items.iter().filter(|item| matches!(item,
-                SessionItem::AssistantTurn { run_id: Some(owner), status: ItemStatus::Final, .. } if owner == run_id
-            )).cloned().collect(),
-        }
-    }
-
-    pub(crate) fn texts(&self) -> Vec<String> {
-        match self {
-            Self::Complete(texts) => texts.clone(),
-            Self::Items { items, .. } => items.iter().filter_map(|item| match item {
-                SessionItem::AssistantTurn { text, .. } => Some(text.clone()),
-                _ => None,
-            }).collect(),
-        }
+    pub(crate) fn previews(&self) -> Vec<String> {
+        self.items.iter().filter_map(|item| match item {
+            SessionItem::AssistantTurn { text, .. } => Some(text.clone()),
+            _ => None,
+        }).collect()
     }
 }
 
@@ -152,10 +136,7 @@ impl TerminalDelivery {
 
 impl SessionShared {
     async fn complete_terminal_texts(&self, identity: &crate::state::SessionIdentity, bodies: TerminalBodies) -> Option<Vec<String>> {
-        let (endpoint_session_id, items) = match bodies {
-            TerminalBodies::Complete(texts) => return Some(texts),
-            TerminalBodies::Items { endpoint_session_id, items } => (endpoint_session_id, items),
-        };
+        let TerminalBodies { endpoint_session_id, items } = bodies;
         let mut texts = Vec::new();
         // Keep the existing maximum run text allocation; LargeText is not limited to one preview.
         let mut remaining = crate::state::MAX_ITEMS * crate::state::MAX_TEXT_BYTES;
@@ -164,46 +145,48 @@ impl SessionShared {
             if segments.iter().any(|segment| matches!(segment, SessionContent::Omitted { reason: OmissionReason::Unknown })) {
                 return None;
             }
-            if !segments.iter().any(|segment| matches!(segment, SessionContent::LargeText { .. })) {
+            if !segments.iter().any(|segment| matches!(segment, SessionContent::LargeText { thinking: false, .. })) {
                 remaining = remaining.checked_sub(text.len())?;
                 texts.push(text);
                 continue;
             }
+            // Verify the bounded aggregate and reserve the full byte budget before reading any tails.
+            let mut observed = 0;
             for segment in &segments {
-                let bytes = match segment {
-                    SessionContent::Text { text } => text.len(),
-                    SessionContent::LargeText { total_bytes, .. } => usize::try_from(*total_bytes).ok()?,
-                    _ => 0,
+                let (preview, bytes) = match segment {
+                    SessionContent::Text { text } => (text, text.len()),
+                    SessionContent::LargeText { text, total_bytes, loaded_bytes, thinking: false, .. } => {
+                        if text.len() as u64 != *loaded_bytes || loaded_bytes > total_bytes { return None; }
+                        (text, usize::try_from(*total_bytes).ok()?)
+                    }
+                    _ => continue,
                 };
                 remaining = remaining.checked_sub(bytes)?;
+                let end = preview.floor_char_boundary(crate::state::MAX_TEXT_BYTES - observed);
+                if text.get(observed..observed + end)? != &preview[..end] { return None; }
+                observed += end;
             }
-            let mut observed = String::new();
+            if observed != text.len() { return None; }
             let mut complete = String::new();
             for segment in segments {
                 match segment {
-                    SessionContent::Text { text } => { observed.push_str(&text); complete.push_str(&text); }
-                    SessionContent::LargeText { text, content_ref, total_bytes, loaded_bytes } => {
-                        if text.len() as u64 != loaded_bytes || loaded_bytes > total_bytes { return None; }
-                        observed.push_str(&text);
-                        let mut full = text;
-                        while (full.len() as u64) < total_bytes {
-                            let offset = full.len() as u64;
+                    SessionContent::Text { text } => complete.push_str(&text),
+                    SessionContent::LargeText { text, content_ref, total_bytes, loaded_bytes, thinking: false } => {
+                        complete.push_str(&text);
+                        let mut offset = loaded_bytes;
+                        while offset < total_bytes {
                             let command = ContentCommand::new(
                                 identity.clone(), endpoint_session_id.clone(), content_ref.clone(), offset, 64 * 1024,
                             )?;
                             let ContentOutcome::Complete(chunk) = self.handle_content(command).await else { return None };
-                            if chunk.content_ref != content_ref || chunk.offset != offset || chunk.total_bytes != total_bytes
-                                || chunk.text.is_empty() || offset.checked_add(chunk.text.len() as u64)? != chunk.next_offset
-                                || chunk.next_offset > total_bytes || chunk.complete != (chunk.next_offset == total_bytes)
-                            { return None; }
-                            full.push_str(&chunk.text);
+                            if chunk.total_bytes != total_bytes { return None; }
+                            offset = chunk.next_offset;
+                            complete.push_str(&chunk.text);
                         }
-                        complete.push_str(&full);
                     }
                     _ => {},
                 }
             }
-            if observed != text { return None; }
             texts.push(complete);
         }
         Some(texts)
@@ -236,7 +219,7 @@ impl SessionShared {
         use crate::execution::SessionRunReadOutcome;
         use crate::state::RuntimeIssue;
         let outcome = tokio::select! {
-            outcome = tokio::time::timeout(std::time::Duration::from_secs(30), self.read_run(command, true)) =>
+            outcome = tokio::time::timeout(std::time::Duration::from_secs(30), self.read_run(command)) =>
                 outcome.map_err(|_| RuntimeIssue::Timeout)?,
             _ = cancellation.cancelled() => return Err(RuntimeIssue::Unavailable),
         };
@@ -259,10 +242,7 @@ impl SessionShared {
         let collect_request = openclaw && (snapshot.native_request_id.is_some() || snapshot.delivery_context.is_some()
             || snapshot.execution_context.is_some() || self.observed_run(&snapshot.identity, &snapshot.native_run_id));
         if collect_request && terminal_read != crate::state::TerminalRead::Complete {
-            let endpoint_session_id = match &bodies {
-                TerminalBodies::Items { endpoint_session_id, .. } => endpoint_session_id.clone(),
-                TerminalBodies::Complete(_) => None,
-            };
+            let endpoint_session_id = bodies.endpoint_session_id.clone();
             let selector = snapshot.native_request_id.clone().map(crate::execution::SessionRunSelector::RequestId)
                 .unwrap_or_else(|| crate::execution::SessionRunSelector::RunId(snapshot.native_run_id.clone()));
             let Ok(read) = crate::execution::SessionRunReadCommand::try_new(
@@ -334,11 +314,12 @@ impl SessionShared {
             snapshot = pending.snapshot.clone();
         } else if !collect_request {
             let collected = tokio::select! {
-                texts = self.complete_terminal_texts(&snapshot.identity, bodies) => texts,
+                texts = tokio::time::timeout(std::time::Duration::from_secs(30), self.complete_terminal_texts(&snapshot.identity, bodies)) => texts.ok().flatten(),
                 _ = cancellation.cancelled() => return TerminalDeliveryOutcome::Failed,
             };
-            let use_native_texts = collected.as_ref().is_some_and(Vec::is_empty);
-            snapshot.assistant_texts = Ok(collected.unwrap_or_default());
+            let use_native_texts = !openclaw && collected.as_ref().is_some_and(Vec::is_empty);
+            // An empty display window still needs the native result before it can be settled.
+            snapshot.assistant_texts = if use_native_texts { Err(()) } else { collected.ok_or(()) };
             let read = crate::execution::SessionRunReadCommand::try_new(
                 snapshot.identity.clone(), None,
                 crate::execution::SessionRunSelector::RunId(snapshot.native_run_id.clone()),
@@ -348,10 +329,10 @@ impl SessionShared {
                     .is_some_and(|state| state.run_execution_contexts.contains_key(&snapshot.native_run_id));
             if !openclaw && (needs_execution_facts || use_native_texts) && let Ok(read) = read {
                 let outcome = tokio::select! {
-                    outcome = self.handle_read_run(read) => Some(outcome),
+                    outcome = self.read_run(read) => outcome,
                     _ = cancellation.cancelled() => return TerminalDeliveryOutcome::Failed,
                 };
-                if let Some(crate::execution::SessionRunReadOutcome::Found(record)) = outcome
+                if let crate::execution::SessionRunReadOutcome::Found(record) = outcome
                     && record.phase == snapshot.phase && crate::state::terminal_run_phase(record.phase)
                     && snapshot.native_request_id.as_ref().is_none_or(|expected| record.request_id.as_ref() == Some(expected))
                     && snapshot.native_message_id.as_ref().is_none_or(|expected| expected == &record.message_id)
@@ -651,7 +632,7 @@ impl SessionLane {
         let mut permit = permit.lock().expect("session terminal permit lock");
         let Some(permit) = permit.as_mut().filter(|permit| permit.num_permits() >= terminals.len()) else { return false; };
         for terminal in terminals {
-            let bodies = TerminalBodies::capture(state.items(), state.native_session_id(), &terminal.native_run_id);
+            let bodies = state.terminal_bodies_for_run(&terminal.native_run_id);
             let permit = Arc::new(Mutex::new(permit.split(1)));
             state.pending_terminals.push(crate::state::PendingTerminal {
                 snapshot: terminal.clone(), bodies, read: crate::state::TerminalRead::Pending,

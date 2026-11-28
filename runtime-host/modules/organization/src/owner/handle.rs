@@ -670,7 +670,7 @@ impl OrganizationHandle {
                     read_failure = Some(TaskExecutionState::Unknown);
                     break;
                 }
-                inspected = executor.inspect_cancellable(request.clone(), self.cancellation.clone()) => inspected,
+                inspected = executor.inspect_cancellable(request.clone(), None, self.cancellation.clone()) => inspected,
             };
             match inspected {
                 TaskActivityInspection::Found { mut execution, phase, .. } => {
@@ -1771,7 +1771,7 @@ impl OrganizationHandle {
                     if recheck { return Ok(Err(StoreFault::InvalidFacts)); }
                     assistant_texts = retained;
                     let Some(executor) = self.activity_executor.get() else { return Ok(Err(StoreFault::InvalidFacts)); };
-                    let inspected = executor.inspect_cancellable(request.clone(), self.cancellation.clone()).await;
+                    let inspected = executor.inspect_cancellable(request.clone(), Some(native_run_id.clone()), self.cancellation.clone()).await;
                     let crate::task_execution::TaskActivityInspection::Found { execution, phase, .. } = inspected else {
                         return Ok(Err(StoreFault::InvalidFacts));
                     };

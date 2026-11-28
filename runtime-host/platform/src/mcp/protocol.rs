@@ -77,28 +77,39 @@ pub enum RequestId {
 }
 
 pub fn detect_framing(input: &[u8]) -> Result<Option<Framing>, DecodeError> {
-    let Some(first) = input
+    Ok(framing_start(input)?.map(|(framing, _)| framing))
+}
+
+// The offset skips leading whitespace for JSONL or the entire header for Content-Length.
+pub(super) fn framing_start(input: &[u8]) -> Result<Option<(Framing, usize)>, DecodeError> {
+    match input
         .iter()
         .copied()
-        .find(|byte| !byte.is_ascii_whitespace())
-    else {
-        return Ok(None);
-    };
-    if first == b'{' {
-        return Ok(Some(Framing::JsonLines));
+        .take(MAX_HEADER_BYTES)
+        .enumerate()
+        .find(|(_, byte)| !byte.is_ascii_whitespace())
+    {
+        Some((offset, b'{')) => Ok(Some((Framing::JsonLines, offset))),
+        Some(_) => content_length(input),
+        None if input.len() >= MAX_HEADER_BYTES => Err(DecodeError::HeaderTooLarge),
+        None => Ok(None),
     }
+}
 
-    let Some(header_end) = input.windows(4).position(|window| window == b"\r\n\r\n") else {
-        return if input.len() > MAX_HEADER_BYTES {
+fn content_length(input: &[u8]) -> Result<Option<(Framing, usize)>, DecodeError> {
+    let Some(header_end) = input
+        .get(..MAX_HEADER_BYTES)
+        .unwrap_or(input)
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+    else {
+        return if input.len() >= MAX_HEADER_BYTES {
             Err(DecodeError::HeaderTooLarge)
         } else {
             Ok(None)
         };
     };
     let header_bytes = header_end + 4;
-    if header_bytes > MAX_HEADER_BYTES {
-        return Err(DecodeError::HeaderTooLarge);
-    }
 
     let header =
         std::str::from_utf8(&input[..header_end]).map_err(|_| DecodeError::MalformedHeader)?;
@@ -121,7 +132,7 @@ pub fn detect_framing(input: &[u8]) -> Result<Option<Framing>, DecodeError> {
     if body_bytes > MAX_BODY_BYTES {
         return Err(DecodeError::BodyTooLarge);
     }
-    Ok(Some(Framing::ContentLength { body_bytes }))
+    Ok(Some((Framing::ContentLength { body_bytes }, header_bytes)))
 }
 
 pub fn decode_request(payload: &[u8]) -> Result<Request, DecodeError> {

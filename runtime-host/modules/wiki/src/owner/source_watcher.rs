@@ -22,8 +22,13 @@ const LINUX_RESCAN_INTERVAL_MS: u64 = 10_000;
 
 #[derive(Clone)]
 pub(crate) struct SourceWatchControl {
-    project: watch::Sender<Result<Option<WatchedProject>, ()>>,
+    project: watch::Sender<SourceWatchState>,
     generation: Arc<AtomicU64>,
+}
+
+pub(crate) struct SourceWatchState {
+    started: bool,
+    project: Result<Option<WatchedProject>, ()>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -34,8 +39,11 @@ pub(crate) struct WatchedProject {
 }
 
 impl SourceWatchControl {
-    pub(crate) fn channel() -> (Self, watch::Receiver<Result<Option<WatchedProject>, ()>>) {
-        let (project, receiver) = watch::channel(Ok(None));
+    pub(crate) fn channel() -> (Self, watch::Receiver<SourceWatchState>) {
+        let (project, receiver) = watch::channel(SourceWatchState {
+            started: false,
+            project: Ok(None),
+        });
         (
             Self {
                 project,
@@ -45,9 +53,13 @@ impl SourceWatchControl {
         )
     }
 
+    pub(crate) fn start(&self) {
+        self.project
+            .send_if_modified(|state| !std::mem::replace(&mut state.started, true));
+    }
+
     pub(crate) fn watch_project(&self, project_id: String, root_path: String, auto_ingest: bool) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        let _ = self.project.send(Ok(Some(WatchedProject {
+        self.set_project(Ok(Some(WatchedProject {
             project_id,
             root_path: PathBuf::from(root_path),
             auto_ingest,
@@ -55,13 +67,16 @@ impl SourceWatchControl {
     }
 
     pub(crate) fn clear(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        let _ = self.project.send(Ok(None));
+        self.set_project(Ok(None));
     }
 
     pub(crate) fn retry_initialization(&self) {
+        self.set_project(Err(()));
+    }
+
+    fn set_project(&self, project: Result<Option<WatchedProject>, ()>) {
         self.generation.fetch_add(1, Ordering::SeqCst);
-        let _ = self.project.send(Err(()));
+        self.project.send_modify(|state| state.project = project);
     }
 
     fn generation(&self) -> u64 {
@@ -72,9 +87,18 @@ impl SourceWatchControl {
 pub(crate) fn spawn(
     wiki: WikiHandle,
     control: SourceWatchControl,
-    mut receiver: watch::Receiver<Result<Option<WatchedProject>, ()>>,
+    mut receiver: watch::Receiver<SourceWatchState>,
 ) -> OwnedTask<()> {
     OwnedTask::spawn(|cancellation| async move {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return,
+            ready = receiver.wait_for(|state| state.started) => {
+                if ready.is_err() {
+                    return;
+                }
+            }
+        }
         let mut failed = false;
         let mut generation = control.generation();
         let (mut current, mut initialization_failed) = match initial_project(&wiki).await {
@@ -101,7 +125,7 @@ pub(crate) fn spawn(
                         }
                         break;
                     }
-                    (current, initialization_failed) = match receiver.borrow().clone() {
+                    (current, initialization_failed) = match receiver.borrow().project.clone() {
                         Ok(project) => (project, false),
                         Err(()) => (None, true),
                     };

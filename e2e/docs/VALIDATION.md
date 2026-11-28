@@ -1,5 +1,21 @@
 # 本地验证记录
 
+## 2026-11-28：工作区改名旧条目的真实 Electron 回归通过
+
+- 现有 `workspace-stale-file.spec.ts` 在隔离 Windows 桌面和专用 licensed Profile 中真实执行 1/1，未新增或修改 E2E 源码。磁盘改名后点击旧条目不误开，公开 `files.stat` 返回 HTTP 422／`notFile`，两次 CallLog 均为 rejected；刷新后新名可打开，47 字节正文与独立磁盘 SHA-256 `01f0577dc35cf2da8d44a2636a750f0189951b914fad8b035e73afff6d836336` 相同。原草稿及原生事实恢复。
+- Host 构建与桌面实际加载 Host SHA-256 均为 `025814819de910c7c26d36c362d2de0a9d314609e0b0f3e8da58a309e010780e`；Main、preload、renderer 指纹分别为 `81114581902849ab93b549f0b4db72606379790c00c877b04593b0ac4ad7afb4`、`7cb8f01d7d087759dec9ee52d27f176b0fccccaf251137d40238c6571484b304`、`d5b8a7b7a4aac4a2ee27e9e7451c68c108fad70c839cabd8ba67ea7b5a8802d5`。Playwright 整轮 54.6 秒、用例 22.0 秒，无失败、跳过、重试或 worker error；Electron 与受管 runner exit 0，Host process scope 归零并 graceful，Job 0／无强杀，专用 Profile 锁释放。
+- 保留[Playwright 结果](../.scratch/runtime-host-arch-l1-410_66zz/workspace-point-read-desktop-b683o3zd/matcha-history/test-results/results.json)、[拒绝回执](../.scratch/runtime-host-arch-l1-410_66zz/workspace-point-read-desktop-b683o3zd/matcha-history/test-results/shared-electron-0/workspace-stale-file-rejected.json)、[恢复回执](../.scratch/runtime-host-arch-l1-410_66zz/workspace-point-read-desktop-b683o3zd/matcha-history/test-results/shared-electron-0/workspace-stale-file-recovered.json)、[公开 CallLog](../.scratch/runtime-host-arch-l1-410_66zz/workspace-point-read-desktop-b683o3zd/matcha-history/test-results/shared-electron-0/workspace-stale-file-audit.json)、[加载工件指纹](../.scratch/runtime-host-arch-l1-410_66zz/workspace-point-read-desktop-b683o3zd/matcha-history/test-results/shared-electron-0/artifacts.json)、[Electron 退出记录](../.scratch/runtime-host-arch-l1-410_66zz/workspace-point-read-desktop-b683o3zd/matcha-history/test-results/shared-electron-0/exit.json)及 [Host 构建与 Job 回执](../.scratch/runtime-host-arch-l1-410_66zz/workspace-point-read-win-s_mmp90e/host-build.log)。该普通场景没有独立记录 peer drain 阶段，不当作 EOF／peer 专项验收；TeamRun、硬链接、大小边界与取消不在覆盖内。
+
+## 2026-11-26：只读系统事实确认F卷需完整修复，实机暂停
+
+- Windows卷查询返回F盘exFAT／Warning／Full Repair Needed，分区映射Disk1；06:45Z以后66条disk事件7明确记录Harddisk1存在不正确区块，与两处目录创建CRC失败同窗。Disk对象虽为Online／Healthy，不能反证实际I/O错误或卷故障；不把事件进一步推定为已确诊盘体损坏。仅查询系统事实并将原输出保全到E2E证据目录，没有写F、修盘、换盘、构建或启动应用。[系统原始事实](../.cache/e2e-workspace-tab-drag-20261124/storage-blocker-20261126T074006916889Z/windows-storage-state.stdout.json)／[观察与SHA](../.cache/e2e-workspace-tab-drag-20261124/storage-blocker-20261126T074006916889Z/observation.json)
+- 当前专用Profile无锁、相关构建／runner进程为空；继承serenity-report未接管或删除。没有新增实机成绩；会话改绑、用量看板与原三项均待可用F盘及重新冻结后的完整最新应用，不把全页目标改成静态交付或使用旧app。[资源只读核对](../.cache/e2e-workspace-tab-drag-20261124/resource-fence-crc-blocked-followup-20261126.json)
+
+## 2026-11-26：逐页功能与可核原件对账，停止用场景文件数表示进度
+
+- 新增[逐页覆盖总账](COVERAGE.md)，按当前源码列16个固定业务路由、10个常规设置区、开发提示词、账号入口和Teams／文件／IAB／Board／反馈等嵌入式页面；World条件与动态插件范围另列，未宣称最终功能分母完整。正式仅发现licensed198文件／268项、unlicensed2项，跨模式269项不同测试；没有启动应用，列表中的skipped不算真实跳过或失败。
+- 本次将268项测试按完整身份关联历史execution：7项仍具完整原件闭环、1项业务通过但原整轮false、1项有保留原件的真实失败、59项历史verified但raw／报告不完整、7项历史执行未verified且raw不完整、193项未匹配当前保留execution。后193项不是“从未执行”，7项也仅为原版本，不是当前源码通过率。六轮保留原件的manifest／业务rawFiles／场景／报告与前后快照逐SHA复核通过；当前无匹配完整应用，261项仍需补证或复验，未写场景的功能缺口另列。[逐测试证据索引](../.cache/e2e-workspace-tab-drag-20261124/coverage-current-20261126/registered-case-evidence.json)／[原件复核](../.cache/e2e-workspace-tab-drag-20261124/coverage-current-20261126/retained-evidence-integrity.json)
+
 ## 2026-11-26：第166轮仅在F盘构建，两处CRC错误阻塞最新应用
 
 - 遵照用户最新要求，新增原生构建、复用target、TEMP与依赖实复制全部落F盘，不再于E／D盘启动构建。16份冻结输入开编前逐SHA一致；Cargo创建临时目录报数据错误（循环冗余检查，os error23），exit101／Job0／无强停，磁盘最低仍有1714.051GiB。另一独立依赖复制在创建node_modules时也报WinError23；两份原始输出保留，不把错误归因为空间不足、Rust源码、内存上限或权限拒绝。[166失败证据](../.cache/e2e-workspace-tab-drag-20261124/run166-build-failure.json)

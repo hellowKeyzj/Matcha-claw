@@ -1,8 +1,8 @@
-use std::sync::atomic::{AtomicU8, Ordering, compiler_fence};
+use std::sync::atomic::{Ordering, compiler_fence};
 
 use serde_json::Value;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpStream,
     time::timeout,
 };
@@ -10,23 +10,28 @@ use tokio_util::sync::CancellationToken;
 
 use crate::protocol::wire::JsonRpcError;
 
-use super::{Client, Delivery, Error, REQUEST_DEADLINE};
+use super::{Client, Delivery, Error, MAX_CONTROL_BYTES, REQUEST_DEADLINE};
 
 const HEADER_LIMIT: usize = 16 * 1024;
-const NOT_SENT: u8 = 0;
-const UNKNOWN: u8 = 1;
-const RECEIVED: u8 = 2;
 
 impl Client {
-    pub async fn read_file(
+    pub(crate) async fn read_file(
         &self,
         agent_id: &str,
         session_id: Option<&str>,
         path: &str,
+        max_bytes: usize,
     ) -> Result<Vec<u8>, Error> {
         let target = file_target(agent_id, session_id, path)?;
-        self.http("GET", &target, &[], None, &CancellationToken::new())
-            .await
+        self.http(
+            "GET",
+            &target,
+            &[],
+            None,
+            max_bytes,
+            &CancellationToken::new(),
+        )
+        .await
     }
 
     pub async fn write_file(
@@ -42,20 +47,21 @@ impl Client {
             &target,
             bytes,
             Some("application/octet-stream"),
+            usize::MAX,
             &CancellationToken::new(),
         )
         .await?;
         Ok(())
     }
 
-    pub async fn upload_media(
+    pub(crate) async fn upload_media(
         &self,
         agent_id: &str,
         session_id: &str,
         file_name: &str,
         mime_type: &str,
         bytes: &[u8],
-    ) -> Result<Value, Error> {
+    ) -> Result<Vec<u8>, Error> {
         if mime_type.is_empty()
             || !mime_type
                 .bytes()
@@ -70,24 +76,23 @@ impl Client {
             encode(file_name),
             encode(mime_type)
         );
-        let body = self
-            .http(
-                "PUT",
-                &target,
-                bytes,
-                Some(mime_type),
-                &CancellationToken::new(),
-            )
-            .await?;
-        serde_json::from_slice(&body)
-            .map_err(|_| Error::local("protocol", Delivery::ResponseReceived))
+        self.http(
+            "PUT",
+            &target,
+            bytes,
+            Some(mime_type),
+            MAX_CONTROL_BYTES,
+            &CancellationToken::new(),
+        )
+        .await
     }
 
-    pub async fn take_media(
+    pub(crate) async fn take_media(
         &self,
         agent_id: &str,
         session_id: &str,
         reference: &str,
+        max_bytes: usize,
     ) -> Result<Vec<u8>, Error> {
         let target = format!(
             "/media/{}/{}/{}",
@@ -95,8 +100,15 @@ impl Client {
             segment(session_id)?,
             segment(reference)?
         );
-        self.http("POST", &target, &[], None, &CancellationToken::new())
-            .await
+        self.http(
+            "POST",
+            &target,
+            &[],
+            None,
+            max_bytes,
+            &CancellationToken::new(),
+        )
+        .await
     }
 
     pub(super) async fn http_json(
@@ -104,7 +116,9 @@ impl Client {
         target: &str,
         cancellation: &CancellationToken,
     ) -> Result<Value, Error> {
-        let body = self.http("GET", target, &[], None, cancellation).await?;
+        let body = self
+            .http("GET", target, &[], None, usize::MAX, cancellation)
+            .await?;
         serde_json::from_slice(&body)
             .map_err(|_| Error::local("protocol", Delivery::ResponseReceived))
     }
@@ -115,19 +129,19 @@ impl Client {
         target: &str,
         bytes: &[u8],
         content_type: Option<&str>,
+        max_bytes: usize,
         cancellation: &CancellationToken,
     ) -> Result<Vec<u8>, Error> {
         let _operation = self.operation()?;
-        let progress = AtomicU8::new(NOT_SENT);
-        let result = tokio::select! {
+        let mut delivery = Delivery::NotSent;
+        tokio::select! {
             biased;
-            _ = cancellation.cancelled() => Err(Error::local("cancelled", delivery(&progress))),
-            _ = self.inner.stopped.cancelled() => Err(Error::local("client_shutdown", delivery(&progress))),
-            response = timeout(REQUEST_DEADLINE, self.http_exchange(method, target, bytes, content_type, &progress)) => {
-                response.unwrap_or_else(|_| Err(Error::local("deadline", delivery(&progress))))
+            _ = cancellation.cancelled() => Err(Error::local("cancelled", delivery)),
+            _ = self.inner.stopped.cancelled() => Err(Error::local("client_shutdown", delivery)),
+            response = timeout(REQUEST_DEADLINE, self.http_exchange(method, target, bytes, content_type, max_bytes, &mut delivery)) => {
+                response.unwrap_or_else(|_| Err(Error::local("deadline", delivery)))
             },
-        };
-        result
+        }
     }
 
     async fn http_exchange(
@@ -136,7 +150,8 @@ impl Client {
         target: &str,
         bytes: &[u8],
         content_type: Option<&str>,
-        progress: &AtomicU8,
+        max_bytes: usize,
+        delivery: &mut Delivery,
     ) -> Result<Vec<u8>, Error> {
         let mut stream = TcpStream::connect(self.inner.address)
             .await
@@ -155,46 +170,56 @@ impl Client {
             bytes.len(),
         ));
         drop(token);
-        progress.store(UNKNOWN, Ordering::Release);
+        *delivery = Delivery::Unknown;
         stream
             .write_all(request.0.as_bytes())
             .await
-            .map_err(|_| Error::local("transport", delivery(progress)))?;
+            .map_err(|_| Error::local("transport", Delivery::Unknown))?;
         drop(request);
-        stream
-            .write_all(bytes)
-            .await
-            .map_err(|_| Error::local("transport", delivery(progress)))?;
-        let headers = read_headers(&mut stream)
-            .await
-            .map_err(|error| error.with_delivery(delivery(progress)))?;
-        let response =
-            parse_headers(&headers).map_err(|error| error.with_delivery(delivery(progress)))?;
-        let body = read_body(&mut stream, response.length)
-            .await
-            .map_err(|error| error.with_delivery(Delivery::Unknown))?;
-        progress.store(RECEIVED, Ordering::Release);
-        if (200..300).contains(&response.status) {
-            return Ok(body);
+
+        let (reader, mut writer) = stream.split();
+        let mut reader = BufReader::new(reader);
+        let response = read_response(&mut reader, max_bytes);
+        if bytes.is_empty() {
+            return response.await;
         }
-        let response: Value = serde_json::from_slice(&body)
-            .map_err(|_| Error::local("http_rejected", Delivery::ResponseReceived))?;
-        let error = response
-            .get("error")
-            .and_then(Value::as_object)
-            .ok_or_else(|| Error::local("http_rejected", Delivery::ResponseReceived))?;
-        let code = error
-            .get("code")
-            .and_then(Value::as_i64)
-            .ok_or_else(|| Error::local("protocol", Delivery::ResponseReceived))?;
-        if !error.get("message").is_some_and(Value::is_string) {
-            return Err(Error::local("protocol", Delivery::ResponseReceived));
+        tokio::pin!(response);
+        tokio::select! {
+            biased;
+            result = &mut response => result,
+            // A failed upload may still have a complete rejection on the read half.
+            _ = writer.write_all(bytes) => response.await,
         }
-        Err(Error::remote(JsonRpcError::remote(
-            code,
-            error.get("data").cloned(),
-        )))
     }
+}
+
+async fn read_response(
+    reader: &mut (impl AsyncRead + Unpin),
+    max_bytes: usize,
+) -> Result<Vec<u8>, Error> {
+    let headers = read_headers(reader).await?;
+    let response = parse_headers(&headers)?;
+    if (200..300).contains(&response.status) {
+        return read_body(reader, response.length, max_bytes).await;
+    }
+    let body = read_body(reader, response.length, usize::MAX).await?;
+    let response: Value = serde_json::from_slice(&body)
+        .map_err(|_| Error::local("http_rejected", Delivery::ResponseReceived))?;
+    let error = response
+        .get("error")
+        .and_then(Value::as_object)
+        .ok_or_else(|| Error::local("http_rejected", Delivery::ResponseReceived))?;
+    let code = error
+        .get("code")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| Error::local("protocol", Delivery::ResponseReceived))?;
+    if !error.get("message").is_some_and(Value::is_string) {
+        return Err(Error::local("protocol", Delivery::ResponseReceived));
+    }
+    Err(Error::remote(JsonRpcError::remote(
+        code,
+        error.get("data").cloned(),
+    )))
 }
 
 struct Response {
@@ -208,7 +233,7 @@ enum BodyLength {
     UntilEof,
 }
 
-async fn read_headers(stream: &mut TcpStream) -> Result<Vec<u8>, Error> {
+async fn read_headers(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>, Error> {
     let mut headers = Vec::with_capacity(512);
     while !headers.ends_with(b"\r\n\r\n") {
         if headers.len() == HEADER_LIMIT {
@@ -266,26 +291,25 @@ fn parse_headers(headers: &[u8]) -> Result<Response, Error> {
     Ok(Response { status, length })
 }
 
-async fn read_body(stream: &mut TcpStream, length: BodyLength) -> Result<Vec<u8>, Error> {
-    let transport = || Error::local("transport", Delivery::ResponseReceived);
+async fn read_body(
+    stream: &mut (impl AsyncRead + Unpin),
+    length: BodyLength,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Error> {
+    let transport = || Error::local("transport", Delivery::Unknown);
+    let protocol = || Error::local("protocol", Delivery::Unknown);
     let mut body = Vec::new();
     match length {
-        BodyLength::Exact(length) => {
-            // Read incrementally; an untrusted Content-Length must not allocate arbitrary memory upfront.
-            let read = (&mut *stream)
-                .take(length as u64)
-                .read_to_end(&mut body)
-                .await
-                .map_err(|_| transport())?;
-            if read != length {
-                return Err(transport());
-            }
-        }
+        BodyLength::Exact(length) => append_exact(stream, &mut body, length, max_bytes).await?,
         BodyLength::UntilEof => {
             stream
+                .take(max_bytes.saturating_add(1) as u64)
                 .read_to_end(&mut body)
                 .await
                 .map_err(|_| transport())?;
+            if body.len() > max_bytes {
+                return Err(Error::local("response_too_large", Delivery::Unknown));
+            }
         }
         BodyLength::Chunked => loop {
             let line = read_line(stream).await?;
@@ -293,14 +317,14 @@ async fn read_body(stream: &mut TcpStream, length: BodyLength) -> Result<Vec<u8>
             let size = std::str::from_utf8(size)
                 .ok()
                 .and_then(|size| usize::from_str_radix(size, 16).ok())
-                .ok_or_else(|| Error::local("protocol", Delivery::ResponseReceived))?;
+                .ok_or_else(protocol)?;
             if size == 0 {
                 let mut trailer_bytes = 0;
                 loop {
                     let trailer = read_line(stream).await?;
                     trailer_bytes += trailer.len() + 2;
                     if trailer_bytes > HEADER_LIMIT {
-                        return Err(Error::local("protocol", Delivery::ResponseReceived));
+                        return Err(protocol());
                     }
                     if trailer.is_empty() {
                         break;
@@ -308,46 +332,51 @@ async fn read_body(stream: &mut TcpStream, length: BodyLength) -> Result<Vec<u8>
                 }
                 break;
             }
-            let start = body.len();
-            (&mut *stream)
-                .take(size as u64)
-                .read_to_end(&mut body)
-                .await
-                .map_err(|_| transport())?;
-            if body.len() - start != size {
-                return Err(transport());
-            }
+            append_exact(stream, &mut body, size, max_bytes).await?;
             if stream.read_u16().await.map_err(|_| transport())? != 0x0d0a {
-                return Err(Error::local("protocol", Delivery::ResponseReceived));
+                return Err(protocol());
             }
         },
     }
     Ok(body)
 }
 
-async fn read_line(stream: &mut TcpStream) -> Result<Vec<u8>, Error> {
+async fn append_exact(
+    stream: &mut (impl AsyncRead + Unpin),
+    body: &mut Vec<u8>,
+    length: usize,
+    max_bytes: usize,
+) -> Result<(), Error> {
+    if length > max_bytes - body.len() {
+        return Err(Error::local("response_too_large", Delivery::Unknown));
+    }
+    let transport = || Error::local("transport", Delivery::Unknown);
+    let read = stream
+        .take(length as u64)
+        .read_to_end(body)
+        .await
+        .map_err(|_| transport())?;
+    if read != length {
+        return Err(transport());
+    }
+    Ok(())
+}
+
+async fn read_line(stream: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>, Error> {
     let mut line = Vec::new();
     while !line.ends_with(b"\r\n") {
         if line.len() == HEADER_LIMIT {
-            return Err(Error::local("protocol", Delivery::ResponseReceived));
+            return Err(Error::local("protocol", Delivery::Unknown));
         }
         line.push(
             stream
                 .read_u8()
                 .await
-                .map_err(|_| Error::local("transport", Delivery::ResponseReceived))?,
+                .map_err(|_| Error::local("transport", Delivery::Unknown))?,
         );
     }
     line.truncate(line.len() - 2);
     Ok(line)
-}
-
-fn delivery(progress: &AtomicU8) -> Delivery {
-    match progress.load(Ordering::Acquire) {
-        NOT_SENT => Delivery::NotSent,
-        RECEIVED => Delivery::ResponseReceived,
-        _ => Delivery::Unknown,
-    }
 }
 
 fn file_target(agent_id: &str, session_id: Option<&str>, path: &str) -> Result<String, Error> {

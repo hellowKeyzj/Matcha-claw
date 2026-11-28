@@ -8,7 +8,13 @@ pub struct SessionId(String);
 impl SessionId {
     pub fn try_new(value: impl Into<String>) -> Result<Self, InvalidId> {
         let value = value.into();
-        valid_uuid(&value).then_some(Self(value)).ok_or(InvalidId)
+        Self::is_valid(&value)
+            .then_some(Self(value))
+            .ok_or(InvalidId)
+    }
+    pub(crate) fn is_valid(value: &str) -> bool {
+        // The App Server indexes Session IDs by their original spelling.
+        value.len() == 36 && uuid::Uuid::try_parse(value).is_ok()
     }
     pub fn as_str(&self) -> &str {
         &self.0
@@ -84,8 +90,12 @@ pub struct SessionRecord {
 impl SessionRecord {
     pub(crate) fn validate(&self, id: &str, agent: Option<&str>) -> bool {
         self.session_id.as_str() == id
-            && valid_agent_id(&self.agent_id)
             && agent.is_none_or(|agent| agent == self.agent_id)
+            && self.valid_fields()
+    }
+
+    pub(super) fn valid_fields(&self) -> bool {
+        valid_agent_id(&self.agent_id)
             && !self.cwd.contains('\0')
             && std::path::Path::new(&self.cwd).is_absolute()
             && matches!(self.status.as_str(), "open" | "closed" | "deleting")
@@ -169,13 +179,9 @@ impl RunRecord {
             input_message_id: Some(self.message_id.clone()),
         })
     }
-    pub(crate) fn update_timing(&self, timings: &mut Vec<sessions_module::state::RunTiming>) {
+    pub(crate) fn update_timing(&self, view: &mut sessions_module::state::SessionView) {
         if let Some(timing) = self.timing() {
-            if let Some(current) = timings.iter_mut().find(|item| item.run_id == self.run_id) {
-                *current = timing;
-            } else {
-                timings.push(timing);
-            }
+            view.record_run_timing(&timing);
         }
     }
 }

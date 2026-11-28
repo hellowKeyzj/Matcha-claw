@@ -1,5 +1,5 @@
 use super::*;
-use crate::{RoleId, RoleSessionReceipt, RoleSessionRef, StoreFault, application::team_runtime::RoleSessionCreateScope};
+use crate::{RoleId, RoleSessionReceipt, RoleSessionRef, RunRuntimeReceipt, StoreFault, application::team_runtime::RoleSessionCreateScope};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RoleSessionPhase {
@@ -59,6 +59,18 @@ impl GraphRunFacts {
         bindings
     }
 
+    pub(super) fn reserve_initial_role_sessions(&mut self, receipt: &RunRuntimeReceipt) {
+        self.role_session_intents.extend(receipt.bindings().iter().enumerate().map(|(ordinal, binding)| {
+            (format!("initial:{ordinal:020}"), RoleSessionIntent {
+                binding: binding.clone(), phase: RoleSessionPhase::Reserved,
+            })
+        }));
+    }
+
+    pub(crate) fn has_run_resources(&self) -> bool {
+        self.runtime().is_some() || self.workspace().is_some() || !self.role_session_intents.is_empty()
+    }
+
     pub(crate) fn restore_role_session_intents(
         &mut self,
         intents: BTreeMap<String, RoleSessionIntent>,
@@ -74,7 +86,14 @@ impl GraphRunFacts {
 
     pub(super) fn validate_role_session_intents(&self) -> Result<(), OrganizationFactsError> {
         if self.role_session_intents.is_empty() { return Ok(()); }
-        if self.runtime().is_none() && self.workspace().is_none() { return Err(OrganizationFactsError::RuntimeRunMissing); }
+        if self.runtime().is_none() && self.workspace().is_none()
+            && !self.role_session_intents.keys().all(|key| {
+                let ordinal = key.strip_prefix("initial:").unwrap_or_default();
+                ordinal.len() == 20 && ordinal.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        {
+            return Err(OrganizationFactsError::RuntimeRunMissing);
+        }
         let mut slots = BTreeSet::new();
         for (key, intent) in &self.role_session_intents {
             let binding = &intent.binding;
@@ -117,6 +136,29 @@ impl GraphRunFacts {
 }
 
 impl crate::OrganizationStore {
+    pub(crate) fn seed_initial_role_session_intents(
+        &mut self,
+        receipt: &RunRuntimeReceipt,
+    ) -> Result<(), StoreFault> {
+        self.transact(|facts| {
+            let run = facts.run(receipt.team_run()).ok_or(StoreFault::InvalidFacts)?;
+            if run.workspace().is_some()
+                || !matches!(run.lifecycle().state(), GraphRunLifecycleState::Active)
+                || facts.team(run.team()).is_none_or(|team| team.tombstoned())
+                || run.initial_runtime_receipt(facts.materialization(run.team()).ok_or(StoreFault::InvalidFacts)?)
+                    .map_err(|_| StoreFault::InvalidFacts)? != *receipt
+            {
+                return Err(StoreFault::InvalidFacts);
+            }
+            if run.runtime().is_none() && run.role_session_intents.is_empty() {
+                facts.touch_run(receipt.team_run().as_str());
+                facts.runs.get_mut(receipt.team_run().as_str()).expect("validated run")
+                    .reserve_initial_role_sessions(receipt);
+            }
+            Ok(())
+        })
+    }
+
     pub(crate) fn reserve_role_session(
         &mut self,
         team: &TeamId,

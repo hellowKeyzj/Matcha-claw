@@ -6,32 +6,35 @@ use tokio_util::sync::CancellationToken;
 
 use crate::protocol::wire::JsonRpcNotification;
 
-use super::{Client, Delivery, Error, connection::Connection, next_id};
+use super::{
+    Client, Delivery, Error,
+    connection::{Connection, Notifications},
+    next_id,
+};
 
 pub struct SessionCatalogSubscription {
     _client: Client,
     connection: Arc<Connection>,
-    notifications: mpsc::Receiver<JsonRpcNotification>,
-    failure: Option<Error>,
+    notifications: mpsc::Receiver<()>,
 }
 
-pub(super) async fn open(client: &Client) -> Result<SessionCatalogSubscription, Error> {
+pub(super) async fn open(
+    client: &Client,
+    cancellation: &CancellationToken,
+) -> Result<SessionCatalogSubscription, Error> {
+    let id = next_id()?;
     let (output, notifications) = mpsc::channel(1);
-    let connection = client.open(Some(output), &CancellationToken::new()).await?;
+    let connection = client
+        .open(Notifications::Catalog(output), cancellation)
+        .await?;
     let subscription = SessionCatalogSubscription {
         _client: client.clone(),
         connection,
         notifications,
-        failure: None,
     };
     let result = subscription
         .connection
-        .call(
-            next_id()?,
-            "sessions.subscribeCatalog",
-            json!({}),
-            &CancellationToken::new(),
-        )
+        .call(id, "sessions.subscribeCatalog", json!({}), cancellation)
         .await;
     match result {
         Ok(result) if result == json!({"delivery": "live_invalidation"}) => Ok(subscription),
@@ -45,30 +48,34 @@ pub(super) async fn open(client: &Client) -> Result<SessionCatalogSubscription, 
     }
 }
 
+pub(super) fn deliver_invalidation(
+    output: &mpsc::Sender<()>,
+    notification: JsonRpcNotification,
+) -> Result<(), Error> {
+    if notification.method != "sessions.catalogChanged"
+        || !notification
+            .params
+            .as_ref()
+            .and_then(Value::as_object)
+            .is_some_and(|params| params.is_empty())
+    {
+        return Err(Error::local("protocol", Delivery::ResponseReceived));
+    }
+    // One pending invalidation already requires a fresh directory read.
+    match output.try_send(()) {
+        Ok(()) | Err(mpsc::error::TrySendError::Full(())) => Ok(()),
+        Err(mpsc::error::TrySendError::Closed(())) => {
+            Err(Error::local("connection_closed", Delivery::Unknown))
+        }
+    }
+}
+
 impl SessionCatalogSubscription {
     pub async fn recv(&mut self) -> Result<(), Error> {
-        if let Some(error) = &self.failure {
-            return Err(error.clone());
-        }
-        let result = match self.notifications.recv().await {
-            Some(notification)
-                if notification.method == "sessions.catalogChanged"
-                    && notification
-                        .params
-                        .as_ref()
-                        .and_then(Value::as_object)
-                        .is_some_and(|params| params.is_empty()) =>
-            {
-                Ok(())
-            }
-            Some(_) => Err(Error::local("protocol", Delivery::ResponseReceived)),
-            None => Err(self.connection.failure()),
-        };
-        if let Err(error) = &result {
-            self.connection.stop();
-            self.failure = Some(error.clone());
-        }
-        result
+        self.notifications
+            .recv()
+            .await
+            .ok_or_else(|| self.connection.failure())
     }
 
     pub async fn close(self) -> Result<(), Error> {

@@ -141,6 +141,7 @@ impl std::error::Error for StateDirError {}
 pub struct StateFileReplaceError {
     commit_unknown: bool,
     cleanup_failed: bool,
+    retryable: bool,
 }
 
 impl StateFileReplaceError {
@@ -151,6 +152,10 @@ impl StateFileReplaceError {
     pub const fn cleanup_failed(&self) -> bool {
         self.cleanup_failed
     }
+
+    pub const fn retryable(&self) -> bool {
+        self.retryable
+    }
 }
 
 impl From<StateDirError> for StateFileReplaceError {
@@ -158,6 +163,7 @@ impl From<StateDirError> for StateFileReplaceError {
         Self {
             commit_unknown: false,
             cleanup_failed: false,
+            retryable: false,
         }
     }
 }

@@ -255,10 +255,12 @@ pub trait OrganizationRuntimeDirectory: Send + Sync {
 }
 
 pub trait TeamActivityExecutor: Send + Sync {
-    /// Reads only the original delivery request. A missing result never authorizes resubmission.
+    /// Reads only the original delivery request, checking a supplied terminal Run against the
+    /// runtime's execution semantics. A missing result never authorizes resubmission.
     fn inspect_cancellable(
         &self,
         _request: ActivityExecutionRequest,
+        _terminal_run_id: Option<String>,
         _cancellation: tokio_util::sync::CancellationToken,
     ) -> OwnedRuntimeFuture<crate::task_execution::TaskActivityInspection> {
         Box::pin(async { crate::task_execution::TaskActivityInspection::Unavailable })

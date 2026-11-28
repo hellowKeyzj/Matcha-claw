@@ -1,27 +1,36 @@
 use std::{
-    fs,
-    path::{Path, PathBuf},
+    fs::File,
+    io::{self, Read as _},
+    path::Path,
 };
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::SigningKey;
-use foundation::storage::{PrivateMode, provision_private_directory, set_private_mode};
-use platform::capability::CapabilityDecisionVerifier;
-use serde::{Deserialize, Serialize};
-use serde_json::json;
+use platform::{
+    capability::CapabilityDecisionVerifier,
+    state_dir::{CanonicalStateDir, StateDirError, StateDirHandle, StateFileReplaceError},
+};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
+
+const DIRECTORY: &str = "mcp-private";
+const RECORD: &str = "mcp.json";
+const MAX_RECORD_BYTES: usize = 4096;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Metadata {
-    pub port: u16,
-    pub signing_key: String,
+struct Metadata {
+    port: u16,
+    #[serde(deserialize_with = "deserialize_key", serialize_with = "serialize_key")]
+    signing_key: Zeroizing<String>,
 }
 
 pub(crate) struct Discovery {
-    path: PathBuf,
+    directory: StateDirHandle,
+    _writer_lock: File,
     metadata: Zeroizing<Vec<u8>>,
     verifier: CapabilityDecisionVerifier,
+    needs_retirement: bool,
 }
 
 impl Discovery {
@@ -29,8 +38,11 @@ impl Discovery {
         if !state_dir.is_absolute() || port == 0 {
             return Err(());
         }
-        let private_dir = state_dir.join("mcp-private");
-        provision_private_directory(&private_dir).map_err(|_| ())?;
+        let directory = CanonicalStateDir::provision_private(state_dir.join(DIRECTORY))
+            .and_then(|directory| directory.open())
+            .map_err(|_| ())?;
+        // Hold publication custody until shutdown and retirement finish.
+        let writer_lock = directory.lock_regular_file("mcp.lock").map_err(|_| ())?;
         let mut secret = Zeroizing::new([0_u8; 32]);
         getrandom::fill(secret.as_mut()).map_err(|_| ())?;
         let signing_key = SigningKey::from_bytes(&secret);
@@ -40,17 +52,18 @@ impl Discovery {
         public_key.extend_from_slice(signing_key.verifying_key().as_bytes());
         let verifier = CapabilityDecisionVerifier::try_new(&URL_SAFE_NO_PAD.encode(public_key))
             .map_err(|_| ())?;
-        let mut metadata = Metadata {
+        let metadata = Metadata {
             port,
-            signing_key: URL_SAFE_NO_PAD.encode(secret.as_ref()),
+            signing_key: Zeroizing::new(URL_SAFE_NO_PAD.encode(secret.as_ref())),
         };
-        let bytes = Zeroizing::new(serde_json::to_vec(&metadata).map_err(|_| ())?);
-        use zeroize::Zeroize;
-        metadata.signing_key.zeroize();
+        let mut bytes = Zeroizing::new(Vec::with_capacity(128));
+        serde_json::to_writer(&mut *bytes, &metadata).map_err(|_| ())?;
         Ok(Self {
-            path: private_dir.join("mcp.json"),
+            directory,
+            _writer_lock: writer_lock,
             metadata: bytes,
             verifier,
+            needs_retirement: false,
         })
     }
 
@@ -64,53 +77,83 @@ impl Discovery {
         super::route::descriptor(org, self.verifier.clone(), resolver, wiki, maintenance)
     }
 
-    pub(crate) fn publish(&self) -> Result<(), ()> {
-        write_private(&self.path, &self.metadata)
+    pub(crate) fn publish(&mut self) -> Result<(), StateFileReplaceError> {
+        let result = self.directory.replace_regular_file_bounded_detailed(
+            RECORD,
+            &self.metadata,
+            MAX_RECORD_BYTES,
+        );
+        self.needs_retirement = match &result {
+            Ok(()) => true,
+            Err(error) => error.commit_unknown(),
+        };
+        result
+    }
+
+    pub(crate) fn retire(&mut self) -> Result<(), StateDirError> {
+        if self.needs_retirement {
+            let mut current = Zeroizing::new([0_u8; MAX_RECORD_BYTES + 1]);
+            if let Some(length) = read_record(&self.directory, &mut current)?
+                && &current[..length] == self.metadata.as_slice()
+            {
+                self.directory.remove_file(RECORD)?;
+            }
+            self.needs_retirement = false;
+        }
+        Ok(())
     }
 }
 
 impl Drop for Discovery {
     fn drop(&mut self) {
-        // Only retire the projection owned by this Host startup, never a newer Host's discovery.
-        if fs::read(&self.path).is_ok_and(|current| current == *self.metadata) {
-            let _ = fs::remove_file(&self.path);
+        let _ = self.retire();
+    }
+}
+
+pub(super) fn read_signer(state_dir: &Path) -> Result<(u16, SigningKey), ()> {
+    let directory = CanonicalStateDir::open_existing(state_dir.join(DIRECTORY))
+        .and_then(|directory| directory.open())
+        .map_err(|_| ())?;
+    let mut bytes = Zeroizing::new([0_u8; MAX_RECORD_BYTES + 1]);
+    let length = read_record(&directory, &mut bytes)
+        .map_err(|_| ())?
+        .ok_or(())?;
+    let metadata: Metadata = serde_json::from_slice(&bytes[..length]).map_err(|_| ())?;
+    let mut key = Zeroizing::new([0_u8; 32]);
+    if metadata.port == 0
+        || URL_SAFE_NO_PAD
+            .decode_slice(metadata.signing_key.as_bytes(), key.as_mut())
+            .map_err(|_| ())?
+            != key.len()
+    {
+        return Err(());
+    }
+    Ok((metadata.port, SigningKey::from_bytes(&key)))
+}
+
+fn read_record(
+    directory: &StateDirHandle,
+    bytes: &mut [u8; MAX_RECORD_BYTES + 1],
+) -> Result<Option<usize>, StateDirError> {
+    let Some(mut file) = directory.open_regular_file_readonly(RECORD)? else {
+        return Ok(None);
+    };
+    let mut length = 0;
+    while length < bytes.len() {
+        match file.read(&mut bytes[length..]) {
+            Ok(0) => return Ok(Some(length)),
+            Ok(read) => length += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err(StateDirError),
         }
     }
+    Err(StateDirError)
 }
 
-pub(crate) fn project_matcha(
-    storage_root: &Path,
-    executable: &Path,
-    state_dir: &Path,
-) -> Result<(), ()> {
-    if !storage_root.is_absolute() || !executable.is_absolute() || !state_dir.is_absolute() {
-        return Err(());
-    }
-    provision_private_directory(storage_root).map_err(|_| ())?;
-    let body = serde_json::to_vec(&json!({
-        "command": executable.to_str().ok_or(())?,
-        "args": ["mcp", "--state-dir", state_dir.to_str().ok_or(())?],
-    }))
-    .map_err(|_| ())?;
-    write_private(&storage_root.join("matcha-mcp.json"), &body)
+fn deserialize_key<'de, D: Deserializer<'de>>(decoder: D) -> Result<Zeroizing<String>, D::Error> {
+    String::deserialize(decoder).map(Zeroizing::new)
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), ()> {
-    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-    fs::write(&temporary, bytes).map_err(|_| ())?;
-    if set_private_mode(&temporary, PrivateMode::File).is_err() {
-        let _ = fs::remove_file(&temporary);
-        return Err(());
-    }
-    fs::rename(&temporary, path).map_err(|_| ())
-}
-
-pub(super) fn read(state_dir: &Path) -> Result<Metadata, ()> {
-    let path = state_dir.join("mcp-private/mcp.json");
-    let bytes = Zeroizing::new(fs::read(&path).map_err(|_| ())?);
-    let metadata: Metadata = serde_json::from_slice(&bytes).map_err(|_| ())?;
-    if metadata.port == 0 {
-        return Err(());
-    }
-    Ok(metadata)
+fn serialize_key<S: Serializer>(value: &Zeroizing<String>, encoder: S) -> Result<S::Ok, S::Error> {
+    encoder.serialize_str(value)
 }

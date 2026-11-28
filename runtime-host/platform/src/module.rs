@@ -362,20 +362,18 @@ impl CapabilityCatalogSnapshot {
     }
 
     pub fn describe_capability(&self, id: &str, scope: &Value) -> CapabilityDescribeOutcome {
-        let mut known = false;
-        for provider in self.providers.iter().copied() {
-            if provider
-                .listed()
-                .iter()
-                .any(|descriptor| descriptor.get("id") == Some(&Value::String(id.to_owned())))
-            {
-                known = true;
-            }
+        for provider in &self.providers {
             if let Some(descriptor) = provider.describe(id, scope) {
                 return CapabilityDescribeOutcome::Available(descriptor);
             }
         }
-        if known {
+        if self
+            .providers
+            .iter()
+            .copied()
+            .flat_map(CapabilityDescriptorProvider::listed)
+            .any(|descriptor| descriptor.get("id").and_then(Value::as_str) == Some(id))
+        {
             CapabilityDescribeOutcome::ScopeNotAvailable
         } else {
             CapabilityDescribeOutcome::UnknownCapability

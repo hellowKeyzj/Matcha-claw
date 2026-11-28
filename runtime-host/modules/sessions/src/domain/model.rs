@@ -287,6 +287,9 @@ pub enum SessionContent {
         content_ref: String,
         total_bytes: u64,
         loaded_bytes: u64,
+        // Keep reasoning out of final answer assembly without changing the preview wire.
+        #[serde(skip)]
+        thinking: bool,
     },
     ToolUse {
         name: String,
@@ -329,9 +332,23 @@ pub(crate) struct PendingTerminal {
 }
 
 #[derive(Clone, Debug)]
-pub enum TerminalBodies {
-    Complete(Vec<String>),
-    Items { endpoint_session_id: Option<String>, items: Vec<SessionItem> },
+pub struct TerminalBodies {
+    pub(crate) endpoint_session_id: Option<String>,
+    pub(crate) items: Vec<SessionItem>,
+}
+
+impl TerminalBodies {
+    pub(crate) fn capture(items: &SessionFact<Vec<SessionItem>>, endpoint_session_id: Option<&str>, run_id: &str) -> Self {
+        Self {
+            endpoint_session_id: endpoint_session_id.map(str::to_owned),
+            items: items_fact_slice(items).into_iter().flatten().filter(|item| final_assistant_text(item, run_id).is_some()).cloned().collect(),
+        }
+    }
+
+    pub(crate) fn valid_for_run(&self, run_id: &str) -> bool {
+        self.items.len() <= MAX_ITEMS
+            && self.items.iter().all(|item| final_assistant_text(item, run_id).is_some() && valid_item(item))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -799,6 +816,10 @@ impl<'de> Deserialize<'de> for SessionView {
 }
 
 impl SessionView {
+    pub fn record_run_timing(&mut self, timing: &RunTiming) {
+        update_run_timing(&mut self.run_timings, timing);
+    }
+
     pub fn session_key(&self) -> &str {
         &self.session_key
     }
@@ -1625,8 +1646,12 @@ impl SessionState {
         }
     }
 
-    pub fn assistant_texts_for_run_id(&self, run_id: &str) -> Vec<String> {
+    pub(crate) fn assistant_texts_for_run_id(&self, run_id: &str) -> Vec<String> {
         assistant_texts_for_run_id(&self.items, run_id)
+    }
+
+    pub fn terminal_bodies_for_run(&self, run_id: &str) -> TerminalBodies {
+        TerminalBodies::capture(&self.items, self.native_session_id(), run_id)
     }
 
     pub(crate) fn sync_terminal_changes(&self, before: &Self) -> SyncTerminalChanges {
@@ -2875,11 +2900,15 @@ impl SessionState {
 }
 
 fn assistant_texts_for_run_id(fact: &SessionFact<Vec<SessionItem>>, run_id: &str) -> Vec<String> {
-    items_fact_slice(fact).into_iter().flatten().filter_map(|item| match item {
+    items_fact_slice(fact).into_iter().flatten().filter_map(|item| final_assistant_text(item, run_id).cloned()).collect()
+}
+
+fn final_assistant_text<'a>(item: &'a SessionItem, run_id: &str) -> Option<&'a String> {
+    match item {
         SessionItem::AssistantTurn { run_id: Some(candidate_run), status: ItemStatus::Final, text, .. }
-            if candidate_run == run_id => Some(text.clone()),
+            if candidate_run == run_id => Some(text),
         _ => None,
-    }).collect()
+    }
 }
 
 fn update_assistant_turn_status_for_run(
@@ -3548,9 +3577,10 @@ fn assistant_text_cache(segments: &[SessionContent]) -> String {
         match segment {
             SessionContent::Text { text: segment_text }
             | SessionContent::LargeText {
-                text: segment_text, ..
+                text: segment_text, thinking: false, ..
             } => text.push_str(segment_text),
             SessionContent::Thinking { .. }
+            | SessionContent::LargeText { thinking: true, .. }
             | SessionContent::ToolUse { .. }
             | SessionContent::ToolResult { .. }
             | SessionContent::Media { .. }
@@ -4158,6 +4188,7 @@ fn valid_content(content: &SessionContent) -> bool {
             content_ref,
             total_bytes,
             loaded_bytes,
+            ..
         } => {
             valid_payload_text(text, MAX_TEXT_BYTES)
                 && valid_id_with_limit(content_ref, MAX_CONTENT_REF_BYTES)

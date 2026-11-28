@@ -37,6 +37,31 @@ pub enum TeamRuntimeStatus {
     OutcomeUnknown,
 }
 
+pub(crate) fn store_fault_status(error: &StoreFault) -> TeamRuntimeStatus {
+    match error {
+        StoreFault::CommitOutcomeUnknown(_) | StoreFault::RecoveryRequired => {
+            TeamRuntimeStatus::OutcomeUnknown
+        }
+        StoreFault::InvalidFacts
+        | StoreFault::Design(_)
+        | StoreFault::GraphPatchInput(_)
+        | StoreFault::RuntimeReceipt(_)
+        | StoreFault::Evidence(_)
+        | StoreFault::ActivityTransition(_)
+        | StoreFault::DeliveryRequest(_)
+        | StoreFault::DeliveryReceipt(_)
+        | StoreFault::TriggerFire(_)
+        | StoreFault::TerminalObservation(_)
+        | StoreFault::NativeRunOutputResolution(_)
+        | StoreFault::AuthorizedGraphResolution(_)
+        | StoreFault::AgentNodeEventResolution(_)
+        | StoreFault::GraphPatch(_)
+        | StoreFault::EventLedger(_)
+        | StoreFault::ControlNodeResolution(_) => TeamRuntimeStatus::Rejected,
+        _ => TeamRuntimeStatus::Unavailable,
+    }
+}
+
 pub(crate) enum RoleSessionCreateScope {
     Runtime(organization::RuntimeEndpointReference),
     Design { epoch: String, generation: String },

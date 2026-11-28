@@ -1,5 +1,8 @@
 use super::{Message, id, message_with_event, payload, prefix, rejected, trace_shape};
-use crate::{client::Event, session::rpc::Failure};
+use crate::{
+    client::Event,
+    session::{content, normalization, rpc::Failure},
+};
 use serde_json::{Value, json};
 use sessions_module::state::{
     ItemStatus, MAX_ITEMS, MAX_SEGMENTS, MAX_TEXT_BYTES, MAX_TOOLS, SessionContent, SessionItem,
@@ -17,6 +20,8 @@ struct Block {
     input_text: Arc<String>,
     item_id: String,
     open: bool,
+    overflow: Option<Arc<Sha256>>,
+    input_truncated: bool,
     published: bool,
     tool_preview: Option<Arc<Message>>,
 }
@@ -33,10 +38,12 @@ impl Block {
         }
     }
     fn covered_by(&self, segment: &SessionContent) -> bool {
-        match segment {
-            SessionContent::Text { text } if self.body["type"] == "text" =>
+        match (&self.overflow, segment) {
+            (Some(digest), SessionContent::LargeText { content_ref, .. }) =>
+                content::matches_digest(content_ref, digest),
+            (None, SessionContent::Text { text }) if self.body["type"] == "text" =>
                 self.body["text"].as_str() == Some(text.as_str()),
-            SessionContent::Thinking { text } if self.body["type"] == "thinking" =>
+            (None, SessionContent::Thinking { text }) if self.body["type"] == "thinking" =>
                 self.body["thinking"].as_str() == Some(text.as_str()),
             _ => false,
         }
@@ -143,6 +150,9 @@ impl Streaming {
             || stream.rebuilding
             || !stream.blocks.get(&index).is_some_and(|block| !block.open)
             || !stream.blocks.values().all(|block| {
+                if block.overflow.is_some() {
+                    return true;
+                }
                 let field = match block.body["type"].as_str() {
                     Some("text") => "text",
                     Some("thinking") => "thinking",
@@ -477,6 +487,9 @@ impl Streaming {
             let body = event
                 .get("content_block")
                 .ok_or_else(|| self.rejected(native, "stream.block_missing"))?;
+            let overflow = normalization::text_block(body)
+                .filter(|text| text.len() > MAX_TEXT_BYTES)
+                .map(|text| Arc::new(content::text_digest(text, body["type"] == "thinking")));
             let body = preview_body(body, native)?;
             let stream = Arc::make_mut(&mut self.streams[stream_index]);
             stream.blocks.insert(
@@ -486,6 +499,8 @@ impl Streaming {
                     input_text: Arc::default(),
                     item_id: format!("stream:{}:{index}", stream.identity),
                     open: true,
+                    overflow,
+                    input_truncated: false,
                     published: false,
                     tool_preview: None,
                 },
@@ -524,19 +539,36 @@ impl Streaming {
             let value = value
                 .and_then(Value::as_str)
                 .ok_or_else(|| self.rejected(native, "stream.delta_value_invalid"))?;
-            let current = if field == "input" {
-                block.input_text.as_str()
-            } else {
-                block.body[field].as_str().unwrap_or("")
-            };
-            let suffix = prefix(value, MAX_TEXT_BYTES.saturating_sub(current.len()));
-            if suffix.is_empty() {
+            if value.is_empty() || (field == "input" && block.input_truncated) {
                 return Ok(None);
             }
             let block = Arc::make_mut(&mut self.streams[stream_index])
                 .blocks
                 .get_mut(&index)
                 .unwrap();
+            if let Some(digest) = &mut block.overflow {
+                Arc::make_mut(digest).update(value.as_bytes());
+                return Ok(None);
+            }
+            let current = if field == "input" {
+                block.input_text.as_str()
+            } else {
+                block.body[field].as_str().unwrap_or("")
+            };
+            let suffix = prefix(value, MAX_TEXT_BYTES.saturating_sub(current.len()));
+            if suffix.len() < value.len() {
+                // Preserve the contiguous preview; only the digest sees the remaining text.
+                if field == "input" {
+                    block.input_truncated = true;
+                } else {
+                    let mut digest = content::text_digest(current, field == "thinking");
+                    digest.update(value.as_bytes());
+                    block.overflow = Some(Arc::new(digest));
+                }
+            }
+            if suffix.is_empty() {
+                return Ok(None);
+            }
             if field == "input" {
                 Arc::make_mut(&mut block.input_text).push_str(suffix);
                 // Input fragments cannot change this block's published display position.

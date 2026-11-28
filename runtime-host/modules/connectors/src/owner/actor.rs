@@ -209,7 +209,12 @@ impl OwnerSpec for ConnectorOwner {
             }
             ConnectorCommand::ConfigurePrivateResolver { resolver, reply } => {
                 global.private_resolver = resolver;
-                let _ = reconcile_connector_projection(&shared, global).await;
+                // OpenClaw writes to disk here; the Matcha peer owner replays after process start.
+                let openclaw = platform::endpoint::runtime_address::RuntimeEndpoint::try_new(
+                    "openclaw", "local",
+                )
+                .expect("fixed OpenClaw address");
+                let _ = apply_connector_projection_for_endpoint(&shared, global, &openclaw).await;
                 let _ = reply.send(());
             }
             ConnectorCommand::ReprojectPrivateProjection { endpoint, reply } => {

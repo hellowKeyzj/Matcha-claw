@@ -279,19 +279,20 @@ fn map_delete(
                 receipt: RoleSessionDeleteReceipt::new(session),
             }
         }
+        // The Gateway can report UNAVAILABLE after the SQLite deletion commits.
+        Ok(InvocationOutcome::TargetRejected(failure))
+            if failure
+                .peer_rejection()
+                .is_some_and(|error| error.code() == "UNAVAILABLE") =>
+        {
+            RoleSessionDeleteOutcome::OutcomeUnknown
+        }
         Ok(InvocationOutcome::TargetRejected(_)) => RoleSessionDeleteOutcome::Failed {
             failure: NativeEffectFailure::Rejected,
         },
-        Ok(InvocationOutcome::Cancelled | InvocationOutcome::Unknown) => {
+        Ok(InvocationOutcome::Cancelled | InvocationOutcome::Unknown) | Err(_) => {
             RoleSessionDeleteOutcome::OutcomeUnknown
         }
-        Err(OpenClawSessionError::TargetRejected) => RoleSessionDeleteOutcome::Failed {
-            failure: NativeEffectFailure::Rejected,
-        },
-        Err(OpenClawSessionError::SessionConnection) => RoleSessionDeleteOutcome::Failed {
-            failure: NativeEffectFailure::Unavailable,
-        },
-        Err(_) => RoleSessionDeleteOutcome::OutcomeUnknown,
     }
 }
 

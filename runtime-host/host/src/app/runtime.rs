@@ -34,13 +34,10 @@ pub(crate) async fn start(
     input: HostInput,
     verifier: crate::module_registry::CapabilityVerifier,
 ) -> Result<RuntimeService, ControlError> {
-    let (mut host, events, handles) = Host::new(input, verifier).map_err(ControlError::Construction)?;
+    let (host, events, handles) = Host::new(input, verifier).map_err(ControlError::Construction)?;
     let gateway_auto_start = handles.settings.gateway_auto_start().await;
     let peer_autostart = handles.peer.prepare_peer_autostart(gateway_auto_start);
-    host.start_admission_only()
-        .await
-        .map_err(|error| ControlError::Start(error.to_string()))?;
-    Ok(RuntimeService {
+    let mut runtime = RuntimeService {
         host: Some(host),
         events: Some(events),
         owner: None,
@@ -49,7 +46,15 @@ pub(crate) async fn start(
         http_completion: None,
         gateway_auto_start,
         peer_autostart: Some(peer_autostart),
-    })
+    };
+    if let Err(error) = runtime.host_mut().start_admission_only().await {
+        return Err(super::service::shutdown_after_failure(
+            &mut runtime,
+            ControlError::Start(error.to_string()),
+        )
+        .await);
+    }
+    Ok(runtime)
 }
 
 impl RuntimeService {
@@ -121,6 +126,7 @@ where
     let mcp_verifier = verifier.clone();
     let verifier = Arc::new(tokio::sync::Mutex::new(verifier));
     let mut runtime = start(input, Arc::clone(&verifier)).await?;
+    runtime.handles.wiki.start_source_watch();
     let webhook_token =
         organization::WebhookToken::try_new(TEST_WEBHOOK_TOKEN)
             .expect("test webhook token");
@@ -142,21 +148,21 @@ where
         .host_mut()
         .register_route_effects(&route_snapshot, router)
     {
-        runtime.spawn_owner();
-        if let Some(owner) = runtime.owner.as_mut() {
-            let _ = super::shutdown::shutdown_host(owner).await;
-        }
-        return Err(ControlError::ModuleInstall(error));
+        return Err(super::service::shutdown_after_failure(
+            &mut runtime,
+            ControlError::ModuleInstall(error),
+        )
+        .await);
     }
     let private_control_catalog =
         match install_plan.install(&runtime.host_mut().module_effect_registrations()) {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                runtime.spawn_owner();
-                if let Some(owner) = runtime.owner.as_mut() {
-                    let _ = super::shutdown::shutdown_host(owner).await;
-                }
-                return Err(ControlError::ModuleInstall(error));
+                return Err(super::service::shutdown_after_failure(
+                    &mut runtime,
+                    ControlError::ModuleInstall(error),
+                )
+                .await);
             }
         };
     let private_control = PrivateControlRegistry::from_snapshot(

@@ -32,7 +32,7 @@ cron = { version = "0.1.0", path = "../../modules/cron" }
 usage = { version = "0.1.0", path = "../../modules/usage" }
 clawhub = { version = "0.1.0", path = "../../external/clawhub" }
 sha2.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["serde"] }
 zeroize.workspace = true
 qrcode.workspace = true
 image.workspace = true

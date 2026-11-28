@@ -138,6 +138,24 @@ impl SupervisorLifecycleHandle {
     }
 
     pub async fn confirm_shutdown(&self) -> Result<ShutdownOutcome, SupervisorShutdownFailureKind> {
+        let (gateway, oauth_reaped) = self.shutdown_receipts().await;
+        if oauth_reaped {
+            gateway
+        } else {
+            Err(SupervisorShutdownFailureKind::CompletionFailed)
+        }
+    }
+
+    /// The Host joins the owner separately; that join reports an unconfirmed OAuth child.
+    pub async fn confirm_gateway_shutdown(
+        &self,
+    ) -> Result<ShutdownOutcome, SupervisorShutdownFailureKind> {
+        self.shutdown_receipts().await.0
+    }
+
+    async fn shutdown_receipts(
+        &self,
+    ) -> (Result<ShutdownOutcome, SupervisorShutdownFailureKind>, bool) {
         let process = platform::trace::enabled()
             .then(|| self.handle.snapshot().process())
             .flatten();
@@ -152,11 +170,6 @@ impl SupervisorLifecycleHandle {
         });
         let oauth_reaped = self.mcp_oauth.close_and_join().await;
         let result = self.stop_and_shutdown().await;
-        let result = if oauth_reaped {
-            result
-        } else {
-            Err(SupervisorShutdownFailureKind::CompletionFailed)
-        };
         platform::trace::runtime_trace("openclaw.shutdown.confirm", || {
             use foundation::process::TerminationOutcome;
 
@@ -189,6 +202,7 @@ impl SupervisorLifecycleHandle {
                     platform::trace::identifier_hash(&format!("{:?}", process.identity()))
                 }),
                 "outcome": outcome,
+                "oauthReaped": oauth_reaped,
                 "reason": reason,
                 "exitCode": exit.and_then(|exit| exit.exit_code()),
                 "signal": exit.and_then(|exit| exit.signal()),
@@ -196,10 +210,10 @@ impl SupervisorLifecycleHandle {
         });
         self.logs.append(
             LogStream::Stdout,
-            format!("[gateway] shutdown result={result:?}").as_bytes(),
+            format!("[gateway] shutdown result={result:?} oauth_reaped={oauth_reaped}").as_bytes(),
         );
         self.logs.flush().await;
-        result
+        (result, oauth_reaped)
     }
 
     async fn stop_and_shutdown(&self) -> Result<ShutdownOutcome, SupervisorShutdownFailureKind> {
@@ -243,8 +257,8 @@ impl SupervisorLifecycleHandle {
                     .expect("stop confirmation recorded")
                 {
                     Ok(Some(outcome)) => Ok(ShutdownOutcome::Terminated(outcome.clone())),
+                    Err(SupervisorShutdownFailureKind::Busy) | Ok(None) => shutdown,
                     Err(error) => Err(*error),
-                    Ok(None) => shutdown,
                 }
             }
             _ => shutdown,

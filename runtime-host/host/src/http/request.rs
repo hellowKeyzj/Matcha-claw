@@ -14,19 +14,23 @@ pub(super) struct RequestParts {
 pub(super) async fn read_head(
     stream: &mut TcpStream,
 ) -> io::Result<Result<RequestParts, Response>> {
-    let mut bytes = Vec::with_capacity(1024);
-    let mut buffer = [0_u8; 8192];
+    let mut bytes = [0_u8; MAX_HEADER_BYTES];
+    let mut filled = 0;
     let header_end = loop {
-        let read = stream.read(&mut buffer).await?;
+        if filled == bytes.len() {
+            return Ok(Err(Response::bad_request()));
+        }
+        let read = stream.read(&mut bytes[filled..]).await?;
         if read == 0 {
             return Ok(Err(Response::bad_request()));
         }
-        if bytes.len() + read > MAX_HEADER_BYTES {
-            return Ok(Err(Response::bad_request()));
-        }
-        bytes.extend_from_slice(&buffer[..read]);
-        if let Some(end) = bytes.windows(4).position(|value| value == b"\r\n\r\n") {
-            break end + 4;
+        let scan_from = filled.saturating_sub(3);
+        filled += read;
+        if let Some(end) = bytes[scan_from..filled]
+            .windows(4)
+            .position(|value| value == b"\r\n\r\n")
+        {
+            break scan_from + end + 4;
         }
     };
     let header = match std::str::from_utf8(&bytes[..header_end]) {
@@ -37,37 +41,51 @@ pub(super) async fn read_head(
     let Some(start) = lines.next() else {
         return Ok(Err(Response::bad_request()));
     };
-    let mut start = start.split_whitespace();
-    let (Some(method), Some(path), Some(version), None) =
+    let mut start = start.split(' ');
+    let (Some(method), Some(path), Some("HTTP/1.1"), None) =
         (start.next(), start.next(), start.next(), start.next())
     else {
         return Ok(Err(Response::bad_request()));
     };
-    if version != "HTTP/1.1" {
+    if !is_token(method)
+        || path.is_empty()
+        || path
+            .chars()
+            .any(|ch| ch.is_ascii_control() || ch.is_whitespace())
+    {
         return Ok(Err(Response::bad_request()));
     }
     let mut headers = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
+    let mut content_length = None;
+    for line in lines.take_while(|line| !line.is_empty()) {
         let Some((name, value)) = line.split_once(':') else {
             return Ok(Err(Response::bad_request()));
         };
-        let name = name.trim().to_ascii_lowercase();
-        let value = value.trim().to_owned();
-        if name.is_empty()
+        if !is_token(name)
             || headers.len() == MAX_HEADERS
-            || headers.iter().any(|(existing, _)| existing == &name)
+            || value
+                .bytes()
+                .any(|byte| byte.is_ascii_control() && byte != b'\t')
         {
             return Ok(Err(Response::bad_request()));
         }
-        headers.push((name, value));
+        let name = name.to_ascii_lowercase();
+        if headers.iter().any(|(existing, _)| existing == &name) {
+            return Ok(Err(Response::bad_request()));
+        }
+        let value = value.trim_matches([' ', '\t']);
+        match name.as_str() {
+            "content-length" if value.bytes().all(|byte| byte.is_ascii_digit()) => {
+                let Ok(length) = value.parse() else {
+                    return Ok(Err(Response::bad_request()));
+                };
+                content_length = Some(length);
+            }
+            "content-length" | "transfer-encoding" => return Ok(Err(Response::bad_request())),
+            _ => {}
+        }
+        headers.push((name, value.to_owned()));
     }
-    let content_length = headers
-        .iter()
-        .find(|(name, _)| name == "content-length")
-        .and_then(|(_, value)| value.parse::<usize>().ok());
     let websocket = has_websocket_upgrade(&headers);
     let websocket_key = headers
         .iter()
@@ -82,7 +100,7 @@ pub(super) async fn read_head(
             websocket_key,
             content_length,
         ),
-        buffered_body: bytes[header_end..].to_vec(),
+        buffered_body: bytes[header_end..filled].to_vec(),
     }))
 }
 
@@ -116,6 +134,13 @@ pub(super) async fn finish_request(
         head: parts.head,
         body: parts.buffered_body,
     }))
+}
+
+fn is_token(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
 }
 
 fn has_websocket_upgrade(headers: &[(String, String)]) -> bool {

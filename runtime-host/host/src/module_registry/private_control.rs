@@ -40,6 +40,8 @@ const WORLD_EVALUATION_INSTALL: &str = "world.evaluation.install";
 const WORLD_EVALUATION_STATUS: &str = "world.evaluation.status";
 const WORLD_TRANSFER_PREPARE: &str = "world.storage.transfer.prepare";
 const WORLD_TRANSFER: &str = "world.storage.transfer";
+const IAB_LEASE_RELEASE: &str = "iab.lease.release";
+const IAB_RUN_RELEASE: &str = "iab.run.release";
 const INVALID_INPUT_MESSAGE: &str = "Runtime Host command input is invalid.";
 const HOST_HEALTH_DESCRIPTOR: PrivateControlDescriptor =
     PrivateControlDescriptor::new(HOST_HEALTH, false);
@@ -59,9 +61,9 @@ const COMMANDS: &[PrivateControlDescriptor] = &[
     PrivateControlDescriptor::new(WORLD_TRANSFER, true),
     PrivateControlDescriptor::new("iab.lease.acquire", true),
     PrivateControlDescriptor::new("iab.lease.wait", true),
-    PrivateControlDescriptor::new("iab.lease.release", true),
+    PrivateControlDescriptor::new(IAB_LEASE_RELEASE, true),
     PrivateControlDescriptor::new("iab.run.wait", true),
-    PrivateControlDescriptor::new("iab.run.release", true),
+    PrivateControlDescriptor::new(IAB_RUN_RELEASE, true),
 ];
 
 #[derive(Clone)]
@@ -87,6 +89,10 @@ impl PrivateControlRegistry {
             world_storage,
             iab: matcha_agent::iab::Leases::default(),
         }
+    }
+
+    pub(crate) fn is_drain_command(name: &str) -> bool {
+        matches!(name, IAB_LEASE_RELEASE | IAB_RUN_RELEASE)
     }
 
     pub(crate) async fn execute(
@@ -116,7 +122,7 @@ impl PrivateControlRegistry {
                 };
                 iab_outcome(self.iab.wait(input).await)
             }
-            "iab.lease.release" => {
+            IAB_LEASE_RELEASE => {
                 let Some(input) = command.input().and_then(|input| serde_json::from_value::<matcha_agent::iab::Release>(input.0.clone()).ok()) else {
                     return invalid_input();
                 };
@@ -128,7 +134,7 @@ impl PrivateControlRegistry {
                 };
                 iab_outcome(self.iab.run_wait(input).await)
             }
-            "iab.run.release" => {
+            IAB_RUN_RELEASE => {
                 let Some(input) = command.input().and_then(|input| serde_json::from_value::<matcha_agent::iab::RunRelease>(input.0.clone()).ok()) else {
                     return invalid_input();
                 };

@@ -1,13 +1,31 @@
-use std::{fmt, path::Path};
+use std::{fmt, io::Read, path::Path, sync::Arc};
 
-use platform::state_dir::{CanonicalStateDir, StateFileReplaceError};
+use connectors::ports::McpPreset;
+use platform::state_dir::{CanonicalStateDir, StateDirHandle, StateFileReplaceError};
 use serde_json::{Value, json};
 
-use super::{APP_SERVER_HOST, APP_SERVER_TOKEN_ENV, LaunchFactoryInput};
+use super::{APP_SERVER_HOST, APP_SERVER_TOKEN_ENV, LaunchError, LaunchFactoryInput};
 
 const CONFIG_FILE: &str = "matcha-agent.json";
+const MCP_PRESET_FILE: &str = "matcha-mcp.json";
 const LOCK_FILE: &str = "matcha-agent.lock";
 const CONFIG_BYTES: usize = usize::MAX;
+
+pub(super) fn encode_mcp_preset(preset: McpPreset<'_>) -> Result<Arc<[u8]>, LaunchError> {
+    fn literal(path: &Path) -> Result<&str, LaunchError> {
+        path.to_str()
+            .filter(|value| path.is_absolute() && !value.contains('\0') && !value.contains("${"))
+            .ok_or(LaunchError::InvalidInput)
+    }
+    let command = literal(preset.runtime_host_mcp_executable())?;
+    let state_dir = literal(preset.runtime_host_mcp_state_dir())?;
+    serde_json::to_vec(&json!({
+        "command": command,
+        "args": ["mcp", "--state-dir", state_dir],
+    }))
+    .map(Arc::from)
+    .map_err(|_| LaunchError::InvalidInput)
+}
 
 pub(super) fn prepare(
     home: &CanonicalStateDir,
@@ -19,7 +37,10 @@ pub(super) fn prepare(
     let lock = directory
         .lock_regular_file(LOCK_FILE)
         .map_err(|_| FailureKind::LockUnavailable)?;
-    let result = patch(&directory, input);
+    let result = patch(&directory, input).and_then(|()| match &input.mcp_preset {
+        Some(preset) => publish_mcp_preset(&directory, preset),
+        None => Ok(()),
+    });
     match (result, lock.unlock()) {
         (Ok(()), Ok(())) => Ok(()),
         (Ok(()), Err(_)) => Err(ConfigFailure {
@@ -34,10 +55,26 @@ pub(super) fn prepare(
     }
 }
 
-fn patch(
-    directory: &platform::state_dir::StateDirHandle,
-    input: &LaunchFactoryInput,
-) -> Result<(), ConfigFailure> {
+fn publish_mcp_preset(directory: &StateDirHandle, preset: &[u8]) -> Result<(), ConfigFailure> {
+    if let Some(file) = directory
+        .open_regular_file_readonly(MCP_PRESET_FILE)
+        .map_err(|_| FailureKind::ReadFailed)?
+    {
+        // One extra byte distinguishes a longer, stale preset without reading it all.
+        let mut stored = Vec::new();
+        file.take(preset.len() as u64 + 1)
+            .read_to_end(&mut stored)
+            .map_err(|_| FailureKind::ReadFailed)?;
+        if stored == preset {
+            return Ok(());
+        }
+    }
+    directory
+        .replace_regular_file_bounded_detailed(MCP_PRESET_FILE, preset, preset.len())
+        .map_err(|error| FailureKind::WriteFailed(error).into())
+}
+
+fn patch(directory: &StateDirHandle, input: &LaunchFactoryInput) -> Result<(), ConfigFailure> {
     let stored = directory
         .read_regular_file_bounded(CONFIG_FILE, CONFIG_BYTES)
         .map_err(|_| FailureKind::ReadFailed)?;

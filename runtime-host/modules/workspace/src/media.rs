@@ -4,6 +4,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 use crate::WorkspaceMediaFailure;
 
+pub const MAX_STAGED_MEDIA_BYTES: usize = 50 * 1024 * 1024;
+
 pub fn normalized_mime_type(
     requested: &str,
     relative_path: &str,

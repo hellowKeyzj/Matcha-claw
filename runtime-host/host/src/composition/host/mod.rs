@@ -4,7 +4,7 @@ use sessions_module::command::SessionIngressEvent;
 use tokio::sync::mpsc;
 
 use crate::composition::runtime_ports::{RuntimeDriver, RuntimeDriverIdentity};
-use matcha_agent::driver::{MatchaAgentInstance, MatchaRuntimeDriver, build_peer};
+use matcha_agent::driver::{MatchaAgentInstance, MatchaRuntimeDriver, build_peer_with_mcp_preset};
 use openclaw::driver::OpenClawDriver;
 
 use crate::{http::Router, parent_callback::ParentCallbackClient};
@@ -185,11 +185,15 @@ fn build_peer_runtime_stage(
         &openclaw_state_root,
         prepared.sealed_runtime_token,
     )?;
-    let matcha = build_peer(
+    let matcha = build_peer_with_mcp_preset(
         prepared.matcha_input,
         prepared.matcha_secret,
         Arc::clone(&prepared.toolchain),
         report_matcha_diagnostic,
+        Some(connectors::ports::McpPreset::new(
+            &prepared.runtime_host_mcp_executable,
+            &prepared.runtime_host_mcp_state_dir,
+        )),
     )
     .map_err(ConstructionError::Matcha)?;
     let fleet_private_root = resources::provision_fleet_private_root(

@@ -47,6 +47,20 @@ fn body(row: &Value) -> Option<&Value> {
         .or_else(|| row.get("content"))
 }
 
+pub(super) fn split_uuid_base(uuid: &str) -> &str {
+    uuid.char_indices()
+        .nth(24)
+        .map_or(uuid, |(end, _)| &uuid[..end])
+}
+
+pub(super) fn text_block(block: &Value) -> Option<&str> {
+    match block["type"].as_str()? {
+        "text" => block["text"].as_str(),
+        "thinking" => block["thinking"].as_str(),
+        _ => None,
+    }
+}
+
 fn invalid(raw: &Value, reason: &'static str) -> Failure {
     platform::trace::runtime_trace(
         "matcha.session.history.normalization_rejected",
@@ -330,7 +344,7 @@ pub(crate) fn messages(raw: &Value, managed_input: bool) -> Result<Vec<Message<'
     let mut messages = Vec::new();
     for (index, block) in blocks.into_iter().enumerate() {
         let uuid = if split {
-            format!("{}{index:012x}", uuid.chars().take(24).collect::<String>())
+            format!("{}{index:012x}", split_uuid_base(uuid))
         } else {
             uuid.to_owned()
         };

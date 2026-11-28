@@ -83,6 +83,7 @@ pub enum TeamMessageRepairSessionOutcome {
 pub enum OrganizationTerminalCloseError {
     Join,
     Unsettled,
+    Blocked,
 }
 
 impl std::fmt::Display for OrganizationTerminalCloseError {
@@ -90,6 +91,7 @@ impl std::fmt::Display for OrganizationTerminalCloseError {
         formatter.write_str(match self {
             Self::Join => "organization terminal consumer join failed",
             Self::Unsettled => "organization terminal deliveries remain unsettled",
+            Self::Blocked => "organization terminal settlement cannot advance after close",
         })
     }
 }
@@ -107,6 +109,20 @@ struct TerminalDelivery<SourceBinding> {
 }
 
 impl<SourceBinding: Clone> TerminalDelivery<SourceBinding> {
+    fn can_resume(&self, retry_pending: bool, cancellation: &CancellationToken) -> bool {
+        if cancellation.is_cancelled() && matches!(&self.repair, Some((_, TeamMessageRepairSessionOutcome::NotDelivered))) {
+            return false;
+        }
+        if let Some(repair) = &self.awaiting_repair {
+            let flight = repair.lock().expect("repair flight mutex poisoned");
+            if flight.active { return false; }
+            if flight.associated { return true; }
+            // An unknown send does not authorize replay of an ignored terminal.
+            if self.ignored { return false; }
+        }
+        retry_pending
+    }
+
     fn new(snapshot: OrganizationRunTerminalSnapshot<SourceBinding>, permit: OwnedSemaphorePermit) -> Self {
         let repair_flight = Arc::new(Mutex::new(RepairInFlight {
             identity: snapshot.identity.clone(),
@@ -124,8 +140,8 @@ impl<SourceBinding: Clone> TerminalDelivery<SourceBinding> {
 
 /// Consumes sessions run-terminal snapshots for the organization owner.
 ///
-/// `run_terminal_async` acknowledges consumer admission, not durable settlement. Every settlement
-/// call happens on the task started by [`OrganizationSessionTerminal::start`].
+/// `run_terminal_async` acknowledges consumer admission, not durable settlement. Closing joins
+/// the consumer; later close attempts can retry owner settlement, but never native dispatch.
 pub struct OrganizationSessionTerminal<SourceBinding> {
     repair_session: Arc<Mutex<Option<Arc<dyn TeamMessageRepairSessionPort<SourceBinding>>>>>,
     snapshots: Mutex<Option<mpsc::Sender<TerminalDelivery<SourceBinding>>>>,
@@ -267,25 +283,28 @@ where
             return Err(OrganizationTerminalCloseError::Join);
         }
         let mut retained = self.retained.lock().await;
-        if joined {
-            return self.check_settled(retained.is_empty()).await;
+        if !joined {
+            resume_pending(&mut retained, &self.organization, &self.resolver, &self.repair_session, &self.cancellation, &self.observation, true);
+            while retained.iter().any(|slot| matches!(slot, TerminalWork::Running { .. })) {
+                let (index, pending) = next_delivery(&mut retained).await;
+                retain_completion(&mut retained, index, pending);
+                resume_pending(&mut retained, &self.organization, &self.resolver, &self.repair_session, &self.cancellation, &self.observation, false);
+            }
         }
-        resume_pending(&mut retained, &self.organization, &self.resolver, &self.repair_session, &self.cancellation, &self.observation, true);
-        while retained.iter().any(|slot| matches!(slot, TerminalWork::Running { .. })) {
-            let (index, pending) = next_delivery(&mut retained).await;
-            retain_completion(&mut retained, index, pending);
-            resume_pending(&mut retained, &self.organization, &self.resolver, &self.repair_session, &self.cancellation, &self.observation, false);
-        }
-        self.check_settled(retained.is_empty()).await
+        let retryable = retained.iter().any(|slot| matches!(slot,
+            TerminalWork::Pending(delivery) if delivery.can_resume(true, &self.cancellation)
+        ));
+        self.check_settled(retained.is_empty(), retryable).await
     }
 
-    async fn check_settled(&self, deliveries_settled: bool) -> Result<(), OrganizationTerminalCloseError> {
-        if deliveries_settled && matches!(self.organization.has_pending_team_message_repairs().await, Ok(false)) {
-            self.closed_successfully.store(true, std::sync::atomic::Ordering::Release);
-            Ok(())
-        } else {
-            Err(OrganizationTerminalCloseError::Unsettled)
-        }
+    async fn check_settled(&self, deliveries_settled: bool, retryable: bool) -> Result<(), OrganizationTerminalCloseError> {
+        let pending_repairs = self.organization.has_pending_team_message_repairs().await
+            .map_err(|_| OrganizationTerminalCloseError::Blocked)?;
+        if retryable { return Err(OrganizationTerminalCloseError::Unsettled); }
+        // The source is drained and the consumer joined: no new terminal can settle a repair.
+        if !deliveries_settled || pending_repairs { return Err(OrganizationTerminalCloseError::Blocked); }
+        self.closed_successfully.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
     }
 }
 
@@ -353,11 +372,7 @@ fn resume_pending<SourceBinding: Clone + PartialEq + Send + 'static>(
 ) {
     for slot in work {
         let TerminalWork::Pending(delivery) = slot else { continue; };
-        if let Some(repair) = &delivery.awaiting_repair {
-            let flight = repair.lock().expect("repair flight mutex poisoned");
-            // An unknown repair retains the snapshot, not permission to retry an ignored terminal.
-            if flight.active || (delivery.ignored && !flight.associated) { continue; }
-        } else if !all { continue; }
+        if !delivery.can_resume(all, cancellation) { continue; }
         let TerminalWork::Pending(mut delivery) = std::mem::replace(slot, TerminalWork::Vacant) else { unreachable!() };
         delivery.ignored = false;
         *slot = delivery_work(organization.clone(), Arc::clone(resolver), Arc::clone(repair_session), delivery, cancellation.clone(), observation.clone());
@@ -634,6 +649,7 @@ async fn schedule_repair<SourceBinding>(
         .lock()
         .expect("session repair handle mutex poisoned")
         .clone();
+    if cancellation.is_cancelled() { return TeamMessageRepairSessionOutcome::NotDelivered; }
     let Some(session) = session else {
         runtime_trace("runtime.team_run.repair.dispatch", || json!({
             "nativeRunHash": identifier_hash(dispatch.requested_run_id()),
@@ -641,9 +657,6 @@ async fn schedule_repair<SourceBinding>(
         }));
         return TeamMessageRepairSessionOutcome::Rejected;
     };
-    if cancellation.is_cancelled() {
-        return TeamMessageRepairSessionOutcome::NotDelivered;
-    }
     runtime_trace("runtime.team_run.repair.dispatch", || json!({
         "nativeRunHash": identifier_hash(dispatch.requested_run_id()),
         "attempt": dispatch.attempt(), "outcome": "sending",
@@ -655,7 +668,7 @@ async fn schedule_repair<SourceBinding>(
             endpoint_session_id: repair.endpoint_session_id,
             requested_run_id: dispatch.requested_run_id().to_owned(),
             prompt: dispatch.prompt().to_owned(),
-        }, cancellation.clone())
+        }, cancellation.child_token())
         .await
     {
         TeamMessageRepairSessionOutcome::Queued { native_run_id } => {

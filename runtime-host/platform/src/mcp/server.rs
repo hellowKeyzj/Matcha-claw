@@ -8,7 +8,7 @@ use tokio::{
 
 use super::arguments::{require_exact_keys, required_string, strict_object};
 use super::registry::CatalogRevision;
-use super::transport::{extract_request_id, next_message, write_message};
+use super::transport::{FrameDecoder, extract_request_id, write_message};
 use super::{
     DecodeError, Framing, Registry, Request, RequestId, ResourceReadError, ToolCallError,
     ToolCatalog, decode_request, encode_error, encode_result,
@@ -51,7 +51,7 @@ struct Server {
 }
 
 struct PendingCall {
-    request_id: Option<RequestId>,
+    request_id: RequestId,
     framing: Framing,
     task: AbortHandle,
 }
@@ -63,7 +63,7 @@ impl Server {
         output: &mut W,
         calls: &mut JoinSet<Option<Vec<u8>>>,
     ) -> io::Result<()> {
-        let mut buffer = Vec::new();
+        let mut decoder = FrameDecoder::default();
         let mut pending = Vec::new();
         let mut eof = false;
         let mut initialized_framing = None;
@@ -73,39 +73,45 @@ impl Server {
             while let Some(completed) = calls.try_join_next_with_id() {
                 complete_call(completed, &mut pending, output).await?;
             }
-            if let Some((framing, payload, consumed)) = next_message(&buffer, eof) {
-                buffer.drain(..consumed);
-                let response = match payload {
-                    Ok(payload) => self.handle_payload(
-                        payload,
-                        framing.clone(),
+            match decoder.next(eof) {
+                Ok(Some(frame)) => {
+                    let response = self.handle_payload(
+                        frame.payload,
+                        frame.framing.clone(),
                         calls,
                         &mut pending,
                         &mut initialized_framing,
-                    ),
-                    Err(error) => encode_error(
+                    );
+                    if let Some(response) = response {
+                        write_message(output, frame.framing, &response).await?;
+                    }
+                    continue;
+                }
+                Ok(None) if eof => break,
+                Ok(None) => {}
+                Err((framing, error)) => {
+                    if let Some(response) = encode_error(
                         Some(&RequestId::Null),
                         error.json_rpc_error_code(),
                         decode_message(error),
-                    ),
-                };
-                if let Some(response) = response {
-                    write_message(output, framing, &response).await?;
+                    ) {
+                        write_message(output, framing, &response).await?;
+                    }
+                    // Stop admitting frames rather than guessing the next boundary.
+                    if !eof {
+                        return Ok(());
+                    }
+                    break;
                 }
-                continue;
-            }
-            if eof {
-                while let Some(completed) = calls.join_next_with_id().await {
-                    complete_call(completed, &mut pending, output).await?;
-                }
-                return Ok(());
             }
             let mut chunk = [0_u8; 8192];
             tokio::select! {
                 read = input.read(&mut chunk) => {
                     let read = read?;
                     eof = read == 0;
-                    buffer.extend_from_slice(&chunk[..read]);
+                    if !eof {
+                        decoder.extend(&chunk[..read]);
+                    }
                 }
                 Some(completed) = calls.join_next_with_id(), if !calls.is_empty() => {
                     complete_call(completed, &mut pending, output).await?;
@@ -120,21 +126,31 @@ impl Server {
                 }
             }
         }
+        drop(decoder);
+        while let Some(completed) = calls.join_next_with_id().await {
+            complete_call(completed, &mut pending, output).await?;
+        }
+        Ok(())
     }
 
     fn handle_payload(
         &self,
-        payload: Vec<u8>,
+        payload: &[u8],
         framing: Framing,
         calls: &mut JoinSet<Option<Vec<u8>>>,
         pending: &mut Vec<PendingCall>,
         initialized_framing: &mut Option<Framing>,
     ) -> Option<Vec<u8>> {
-        let request = match decode_request(&payload) {
+        let request = match decode_request(payload) {
             Ok(request) => request,
             Err(error) => {
+                let id = if error == DecodeError::MalformedJson {
+                    Some(RequestId::Null)
+                } else {
+                    extract_request_id(payload)
+                };
                 return encode_error(
-                    extract_request_id(&payload).as_ref(),
+                    id.as_ref(),
                     error.json_rpc_error_code(),
                     decode_message(error),
                 );
@@ -144,18 +160,17 @@ impl Server {
             if let Some(request_id) = cancellation_id(request.params()) {
                 if let Some(index) = pending
                     .iter()
-                    .position(|call| call.request_id.as_ref() == Some(&request_id))
+                    .position(|call| call.request_id == request_id)
                 {
                     pending.swap_remove(index).task.abort();
                 }
             }
             return None;
         }
-        if request.id().is_some_and(|id| {
-            pending
-                .iter()
-                .any(|call| call.request_id.as_ref() == Some(id))
-        }) {
+        if request
+            .id()
+            .is_some_and(|id| pending.iter().any(|call| &call.request_id == id))
+        {
             return encode_error(request.id(), -32600, INVALID_REQUEST);
         }
         let result = match request.method() {
@@ -168,11 +183,12 @@ impl Server {
             "tools/list" => Ok(json!({ "tools": self.registry.tools() })),
             "resources/list" => Ok(json!({ "resources": self.registry.resources() })),
             "tools/call" | "resources/read" => {
+                let id = request.id()?;
                 if calls.len() == MAX_IN_FLIGHT {
-                    return encode_error(request.id(), -32000, "Server busy");
+                    return encode_error(Some(id), -32000, "Server busy");
                 }
                 let registry = self.registry.clone();
-                let request_id = request.id().cloned();
+                let request_id = id.clone();
                 let task = calls.spawn(async move {
                     match execute(&registry, &request).await {
                         Ok(response) => response,
@@ -212,7 +228,11 @@ async fn execute(
     }
     require_exact_keys(params, &["name", "arguments", "_meta"]).map_err(|_| invalid_params())?;
     let name = required_string(params, "name").map_err(|_| invalid_params())?;
-    let arguments = strict_object(params.get("arguments")).map_err(|_| invalid_params())?;
+    let empty_arguments = serde_json::Map::new();
+    let arguments = match params.get("arguments") {
+        Some(value) => value.as_object().ok_or_else(invalid_params)?,
+        None => &empty_arguments,
+    };
     let meta = params
         .get("_meta")
         .map(|meta| strict_object(Some(meta)))
@@ -271,7 +291,7 @@ async fn complete_call<W: AsyncWrite + Unpin>(
     let response = match completed {
         Ok((_, response)) => response,
         Err(error) if error.is_cancelled() => None,
-        Err(_) => encode_error(call.request_id.as_ref(), -32603, INTERNAL_ERROR),
+        Err(_) => encode_error(Some(&call.request_id), -32603, INTERNAL_ERROR),
     };
     if let Some(response) = response {
         write_message(output, call.framing, &response).await?;

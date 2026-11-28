@@ -1,4 +1,4 @@
-use std::{io, sync::Arc};
+use std::{io, sync::Arc, time::Duration};
 
 use foundation::{execution::OwnedTask, lifecycle::ModuleScope};
 use platform::loopback::RouteDeadline;
@@ -6,7 +6,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::oneshot,
     task::JoinSet,
-    time::{Instant, timeout_at},
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -17,6 +17,8 @@ use super::{
 
 const HOST_HTTP_EXTENSION_SCOPE_ID: &str = "host.http";
 const HTTP_LISTENER_EFFECT_ID: &str = "http.listener";
+const MAX_CONNECTIONS: usize = 128;
+const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub(crate) struct Server {
     listener: TcpListener,
@@ -55,8 +57,10 @@ impl Server {
         let mut connections = JoinSet::new();
         let result = loop {
             tokio::select! {
+                biased;
                 _ = cancellation.cancelled() => break Ok(()),
-                accepted = listener.accept() => {
+                Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                accepted = listener.accept(), if connections.len() < MAX_CONNECTIONS => {
                     let (stream, _) = match accepted {
                         Ok(accepted) => accepted,
                         Err(error) if matches!(
@@ -73,9 +77,9 @@ impl Server {
                         let _ = serve(stream, router).await;
                     });
                 }
-                Some(_) = connections.join_next(), if !connections.is_empty() => {}
             }
         };
+        drop(listener);
         connections.abort_all();
         while connections.join_next().await.is_some() {}
         result
@@ -91,7 +95,7 @@ impl Server {
 }
 
 async fn serve(mut stream: TcpStream, router: Arc<Router>) -> io::Result<()> {
-    let mut parts = match read_head(&mut stream).await? {
+    let mut parts = match timeout(HEAD_READ_TIMEOUT, read_head(&mut stream)).await?? {
         Ok(parts) => parts,
         Err(response) => return RouteOutcome::Response(response).write(stream).await,
     };

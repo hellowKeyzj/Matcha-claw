@@ -22,7 +22,7 @@ pub(super) fn decode_message(value: Value) -> Result<JsonRpcMessage, DecodeError
         return decode_call(&object, id);
     }
 
-    decode_response_object(&object, id).map(JsonRpcMessage::Response)
+    decode_response_object(object, id).map(JsonRpcMessage::Response)
 }
 
 pub(super) fn decode_response(value: Value) -> Result<JsonRpcResponse, DecodeError> {
@@ -30,7 +30,7 @@ pub(super) fn decode_response(value: Value) -> Result<JsonRpcResponse, DecodeErr
     let id = request_id(&object);
     require_exact_fields(&object, &["jsonrpc", "id", "result", "error"], id.clone())?;
     require_version(&object, id.clone())?;
-    decode_response_object(&object, id)
+    decode_response_object(object, id)
 }
 
 fn decode_call(
@@ -61,19 +61,19 @@ fn decode_call(
 }
 
 fn decode_response_object(
-    object: &Map<String, Value>,
+    mut object: Map<String, Value>,
     id: Option<JsonRpcId>,
 ) -> Result<JsonRpcResponse, DecodeError> {
     if object.contains_key("method") || object.contains_key("params") {
         return Err(invalid(id, "response must not contain method or params"));
     }
 
-    match (object.contains_key("result"), object.contains_key("error")) {
-        (true, false) => {
+    match (object.remove("result"), object.contains_key("error")) {
+        (Some(result), false) => {
             let id = id.ok_or_else(|| invalid(None, "response id must be string or number"))?;
-            Ok(JsonRpcResponse::success(id, object["result"].clone()))
+            Ok(JsonRpcResponse::success(id, result))
         }
-        (false, true) => {
+        (None, true) => {
             if !object.contains_key("id") {
                 return Err(invalid(None, "error response must contain id"));
             }
@@ -115,10 +115,10 @@ fn object(
     id: Option<JsonRpcId>,
     reason: &'static str,
 ) -> Result<Map<String, Value>, DecodeError> {
-    value
-        .as_object()
-        .cloned()
-        .ok_or_else(|| invalid(id, reason))
+    match value {
+        Value::Object(object) => Ok(object),
+        _ => Err(invalid(id, reason)),
+    }
 }
 
 fn require_version(object: &Map<String, Value>, id: Option<JsonRpcId>) -> Result<(), DecodeError> {

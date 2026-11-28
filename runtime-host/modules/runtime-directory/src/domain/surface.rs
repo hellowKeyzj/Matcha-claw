@@ -89,37 +89,33 @@ impl RuntimeCapabilitySurface {
     }
 
     pub fn supports_descriptor_for_scope(descriptor_id: &str, scope: &Value) -> bool {
-        let Some(identity) = runtime_identity_for_scope(scope) else {
+        let Some(endpoint) = native_endpoint_for_scope(scope) else {
             return true;
         };
-        Self::for_identity(identity)
-            .availability_for_descriptor(descriptor_id)
-            .is_none_or(|availability| availability.is_supported())
-    }
-}
-
-fn runtime_identity_for_scope(scope: &Value) -> Option<crate::RuntimeDriverIdentity> {
-    match scope.get("kind").and_then(Value::as_str)? {
-        "runtime-instance" | "agent" | "workspace" | "team-run" => {
-            runtime_identity_for_endpoint(scope.get("endpoint")?)
+        let adapter = endpoint.get("runtimeAdapterId").and_then(Value::as_str);
+        let instance = endpoint.get("runtimeInstanceId").and_then(Value::as_str);
+        let identity = crate::HostRuntimeDirectory::declared_driver_identities()
+            .into_iter()
+            .find(|identity| {
+                adapter == Some(identity.runtime_adapter_id())
+                    && instance == Some(identity.runtime_instance_id())
+            });
+        match identity {
+            Some(identity) => Self::for_identity(identity)
+                .availability_for_descriptor(descriptor_id)
+                .is_none_or(RuntimeFamilyAvailability::is_supported),
+            None => RuntimeCapabilityFamily::for_descriptor(descriptor_id).is_none(),
         }
-        "session" => runtime_identity_for_endpoint(scope.get("identity")?.get("endpoint")?),
-        _ => None,
     }
 }
 
-fn runtime_identity_for_endpoint(endpoint: &Value) -> Option<crate::RuntimeDriverIdentity> {
-    let object = endpoint.as_object()?;
-    if object.get("kind").and_then(Value::as_str)? != "native-runtime" {
-        return None;
-    }
-    let adapter = object.get("runtimeAdapterId").and_then(Value::as_str)?;
-    let instance = object.get("runtimeInstanceId").and_then(Value::as_str)?;
-    platform::endpoint::runtime_address::RuntimeEndpoint::try_new(adapter, instance).ok()?;
-    [
-        crate::RuntimeDriverIdentity::open_claw(),
-        crate::RuntimeDriverIdentity::matcha_agent(),
-    ].into_iter().find(|identity| adapter == identity.runtime_adapter_id())
+fn native_endpoint_for_scope(scope: &Value) -> Option<&Value> {
+    let endpoint = match scope.get("kind")?.as_str()? {
+        "runtime-instance" | "agent" | "workspace" | "team-run" => scope.get("endpoint")?,
+        "session" => scope.get("identity")?.get("endpoint")?,
+        _ => return None,
+    };
+    (endpoint.get("kind")?.as_str()? == "native-runtime").then_some(endpoint)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

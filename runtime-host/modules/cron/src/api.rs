@@ -9,8 +9,9 @@ use crate::{
         results::{MutationResults, ResultRead, ResultSubject},
     },
     call::{CronCall, CronCallDetail, Outcome},
-    model::{CronHistoryCommand, CronHistoryOutcome, CronListOutcome, CronTriggerResult},
+    model::{CronHistoryCommand, CronHistoryOutcome, CronTriggerResult},
     ports::CronRequestAdmissionClosed,
+    projection::ListResult,
 };
 
 #[derive(Clone)]
@@ -37,7 +38,7 @@ impl CronHandle {
         self
     }
 
-    pub(crate) async fn list(&self, endpoint: RuntimeEndpoint) -> Result<CronListOutcome, ()> {
+    pub(crate) async fn list(&self, endpoint: RuntimeEndpoint) -> Result<ListResult, ()> {
         let call = CronCall::begin(self.recorder.as_ref(), "list", CronCallDetail::default()).await;
         self.request_query(call.clone(), |reply| CronQuery::List {
             endpoint,
@@ -115,39 +116,42 @@ impl CronHandle {
         endpoint: RuntimeEndpoint,
         job_id: String,
     ) -> Result<Result<CronTriggerResult, CronRequestAdmissionClosed>, ()> {
-        let call = CronCall::begin(
+        let mut call = CronCall::begin(
             self.recorder.as_ref(),
             "trigger",
             CronCallDetail::job(&job_id),
         )
-        .await;
-        self.request_command(call.clone(), |reply| CronCommand::Trigger {
-            endpoint,
-            job_id,
-            call,
-            reply,
-        })
         .await
+        .ok_or(())?;
+        let (reply, response) = oneshot::channel();
+        if self
+            .owner
+            .send_command(CronCommand::Trigger {
+                endpoint,
+                job_id,
+                call: call.clone(),
+                reply,
+            })
+            .await
+            .is_err()
+        {
+            call.finish(CallStatus::Rejected, Outcome::Unavailable)
+                .await;
+            return Err(());
+        }
+        drop(call);
+        // After enqueue, losing the reply cannot establish that the Run was not submitted.
+        Ok(response
+            .await
+            .unwrap_or(Ok(CronTriggerResult::OutcomeUnknown)))
     }
 
     pub(crate) async fn cancel_operations(&self) -> Result<(), ()> {
-        self.request_command(None, |reply| CronCommand::CancelOperations { reply })
-            .await
-    }
-
-    async fn request_command<T>(
-        &self,
-        mut call: Option<CronCall>,
-        command: impl FnOnce(oneshot::Sender<T>) -> CronCommand,
-    ) -> Result<T, ()> {
         let (reply, response) = oneshot::channel();
-        if self.owner.send_command(command(reply)).await.is_err() {
-            if let Some(call) = &mut call {
-                call.finish(CallStatus::Rejected, Outcome::Unavailable)
-                    .await;
-            }
-            return Err(());
-        }
+        self.owner
+            .send_command(CronCommand::CancelOperations { reply })
+            .await
+            .map_err(|_| ())?;
         response.await.map_err(|_| ())
     }
 

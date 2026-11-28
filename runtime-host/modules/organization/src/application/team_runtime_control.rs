@@ -400,9 +400,15 @@ fn project_team_runtime_outcome(
             Ok(organization::TeamDeleteOutcome::OutcomeUnknown) => {
                 TeamRuntimeControlOutcome::Unknown(json!({ "teamId": team_id, "state": "outcome_unknown" }))
             }
-            Err(_) => TeamRuntimeControlOutcome::rejected(
-                "Team deletion was rejected.",
-            ),
+            Err(error) => match super::team_runtime::store_fault_status(&error) {
+                TeamRuntimeStatus::OutcomeUnknown => {
+                    TeamRuntimeControlOutcome::Unknown(json!({ "teamId": team_id, "state": "outcome_unknown" }))
+                }
+                TeamRuntimeStatus::Rejected => TeamRuntimeControlOutcome::rejected(
+                    "Team deletion was rejected.",
+                ),
+                TeamRuntimeStatus::Unavailable => unavailable(),
+            },
         },
         TeamRuntimeCommandOutcome::RunCreate { result, projection, creation_failure } => {
             let creation_failure = creation_failure.or_else(|| matches!(&result,

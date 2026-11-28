@@ -1700,7 +1700,7 @@ impl SessionLane {
         for (terminal, bodies) in terminals {
             if next.has_terminal_run(&terminal.run_id) { continue; }
             let run_id = terminal.run_id.clone();
-            let assistant_texts = bodies.texts();
+            let assistant_texts = bodies.previews();
             let cursor = next.cursor().checked_add(1)?;
             let binding = crate::state::SessionEventBinding::new(identity.clone(), None)
                 .expect("validated sync identity");
